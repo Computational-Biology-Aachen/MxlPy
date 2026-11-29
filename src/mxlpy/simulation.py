@@ -636,6 +636,82 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
         )
 
     @overload
+    def get_flux_contributions(  # type: ignore
+        self,
+        variable: str,
+        *,
+        normalise: float | ArrayLike | None = None,
+        concatenated: Literal[False],
+    ) -> list[pd.DataFrame]: ...
+
+    @overload
+    def get_flux_contributions(
+        self,
+        variable: str,
+        *,
+        normalise: float | ArrayLike | None = None,
+        concatenated: Literal[True],
+    ) -> pd.DataFrame: ...
+
+    @overload
+    def get_flux_contributions(
+        self,
+        variable: str,
+        *,
+        normalise: float | ArrayLike | None = None,
+        concatenated: bool = True,
+    ) -> pd.DataFrame: ...
+
+    def get_flux_contributions(
+        self,
+        variable: str,
+        *,
+        normalise: float | ArrayLike | None = None,
+        concatenated: bool = True,
+    ) -> pd.DataFrame | list[pd.DataFrame]:
+        """Contribution of every rate to the derivative of a variable over time.
+
+        One column per reaction, surrogate flux and term that changes
+        `variable`: its rate times its stoichiometric coefficient, with
+        dynamic stoichiometries evaluated along the trajectory. Positive
+        values produce, negative values consume, and the columns sum to
+        the variable's right-hand side. Unlike `get_term_contributions`,
+        which returns the raw value of every term, terms enter here with
+        their coefficient for `variable`.
+
+        Examples
+        --------
+            >>> res.get_flux_contributions("ATP")
+            Time        v_synthase   v_consumption
+            0.000000      1.000000       -0.500000
+
+        Parameters
+        ----------
+        variable
+            Name of the variable
+        normalise
+            Normalization factor or array.
+        concatenated
+            Whether to concatenate results into a single DataFrame.
+
+        Returns
+        -------
+        pd.DataFrame | list[pd.DataFrame]
+            Contributions by time and rate name
+
+        """
+        args_by_simulation = self._compute_args()
+        contributions = [
+            self.model.update_addressable(p).get_flux_contributions_time_course(
+                variable, args
+            )
+            for args, p in zip(args_by_simulation, self.raw_parameters, strict=True)
+        ]
+        return self._adjust_data(
+            contributions, normalise=normalise, concatenated=concatenated
+        )
+
+    @overload
     def get_producers(  # type: ignore
         self,
         variable: str,
@@ -680,7 +756,8 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
         variable
             Name of the variable to get producers for.
         scaled
-            Whether to scale fluxes by their stoichiometric coefficients.
+            Whether to scale fluxes by their stoichiometric coefficients,
+            evaluated along the trajectory (see `get_flux_contributions`).
         normalise
             Normalization factor or array.
         concatenated
@@ -694,18 +771,18 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
             if v > 0
         ]
 
-        fluxes: list[pd.DataFrame] = [
-            i.loc[:, names]
-            for i in self.get_fluxes(normalise=normalise, concatenated=False)
-        ]
-
         if scaled:
-            fluxes = [i.copy() for i in fluxes]
-            for v, p in zip(fluxes, self.raw_parameters, strict=True):
-                self.model.update_addressable(p)
-                stoichs = self.model.get_stoichiometries_of_variable(variable)
-                for k in names:
-                    v.loc[:, k] *= stoichs[k]
+            fluxes = [
+                i.loc[:, names]
+                for i in self.get_flux_contributions(
+                    variable, normalise=normalise, concatenated=False
+                )
+            ]
+        else:
+            fluxes = [
+                i.loc[:, names]
+                for i in self.get_fluxes(normalise=normalise, concatenated=False)
+            ]
 
         self.model.update_addressable(self.raw_parameters[-1])
         if concatenated:
@@ -757,7 +834,8 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
         variable
             Name of the variable to get consumers for.
         scaled
-            Whether to scale fluxes by their stoichiometric coefficients.
+            Whether to scale fluxes by their stoichiometric coefficients,
+            evaluated along the trajectory (see `get_flux_contributions`).
         normalise
             Normalization factor or array.
         concatenated
@@ -771,18 +849,18 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
             if v < 0
         ]
 
-        fluxes: list[pd.DataFrame] = [
-            i.loc[:, names]
-            for i in self.get_fluxes(normalise=normalise, concatenated=False)
-        ]
-
         if scaled:
-            fluxes = [i.copy() for i in fluxes]
-            for v, p in zip(fluxes, self.raw_parameters, strict=True):
-                self.model.update_addressable(p)
-                stoichs = self.model.get_stoichiometries_of_variable(variable)
-                for k in names:
-                    v.loc[:, k] *= -stoichs[k]
+            fluxes = [
+                -i.loc[:, names]
+                for i in self.get_flux_contributions(
+                    variable, normalise=normalise, concatenated=False
+                )
+            ]
+        else:
+            fluxes = [
+                i.loc[:, names]
+                for i in self.get_fluxes(normalise=normalise, concatenated=False)
+            ]
 
         self.model.update_addressable(self.raw_parameters[-1])
         if concatenated:
