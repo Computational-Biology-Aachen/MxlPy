@@ -28,6 +28,7 @@ from wadler_lindig import pformat
 from mxlpy import fit
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient
+from mxlpy.fit._problem import _has_no_squares
 from mxlpy.fit._single import _residual_for
 from mxlpy.fit.abstract import _joint_settings, _Settings
 from mxlpy.fit.losses import _is_likelihood
@@ -889,7 +890,7 @@ def condition_specific(
         Parameters (or initial values) of `p0` allowed to differ between
         conditions, with positive values
     loss_fn
-        A likelihood loss, e.g. `fit.GaussianNll(sigma)`
+        A likelihood loss, e.g. `fit.GaussianNll(noise)`
     reference
         Condition the fold-changes are relative to, the first by default
     regularisation
@@ -955,7 +956,7 @@ def condition_specific(
         ...      "mut": fit.FitSettings(model, df_mut)},
         ...     p0={"k1": 1.0, "k2": 0.5},
         ...     candidates=["k1", "k2"],
-        ...     loss_fn=fit.GaussianNll(sigma=0.05),
+        ...     loss_fn=fit.GaussianNll(0.05),
         ... )
         >>> res.selected
         {'mut': ['k2']}
@@ -1000,7 +1001,7 @@ def condition_specific(
     }
     for c, s in settings.items():
         if not _is_likelihood(s.loss_fn):
-            msg = f"Selecting condition-specific parameters needs a likelihood loss like fit.GaussianNll(sigma), not the one of condition {c!r}"
+            msg = f"Selecting condition-specific parameters needs a likelihood loss like fit.GaussianNll(noise), not the one of condition {c!r}"
             raise ValueError(msg)
         if missing := sorted(set(candidates) - set(s.p_names) - set(s.v_names)):
             msg = f"The model of condition {c!r} doesn't have the candidates {missing}"
@@ -1032,7 +1033,13 @@ def condition_specific(
         settings=list(settings.values()),
         conditions=order,
         theta=list(theta),
-        minimizer=fit.LeastSquaresMinimizer() if minimizer is None else minimizer,
+        minimizer=(
+            fit.LocalScipyMinimizer()
+            if any(_has_no_squares(s.loss_fn, s.data) for s in settings.values())
+            else fit.LeastSquaresMinimizer()
+        )
+        if minimizer is None
+        else minimizer,
         bounds=bounds,
         penalties=collect_penalties(prior, penalty, list(theta)),
         transform=transform,

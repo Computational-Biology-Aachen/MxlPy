@@ -18,7 +18,6 @@ from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit._gradient import GradientResidual, _log_names
 from mxlpy.fit._problem import check_estimable, make_parts
 from mxlpy.fit.abstract import _Settings, _split_p0, as_conditions
-from mxlpy.fit.losses import _sigma_array
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
     steady_state_residual,
@@ -29,13 +28,11 @@ from mxlpy.runners import default_runner
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from numpy.typing import NDArray
-
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.abstract import Data
-    from mxlpy.fit.losses import Sigma
+    from mxlpy.fit.losses import NoiseLike
     from mxlpy.types import Array
 
 __all__ = [
@@ -64,9 +61,15 @@ class FisherInformation:
     parameters
         Parameter values the information was evaluated at
     design
-        Weighted residual Jacobian `∂r/∂θ / sigma`, one row per data point
+        Weighted prediction Jacobian `∂y/∂θ / sigma`, one row per data point
+        (times the square root of the expected information of a censored
+        normal for observables with detection limits). With
+        `variance_term`, rows of the information sigma carries about the
+        parameters follow, and the rows get a last index level `term`
+        ("mean" or "variance")
     residuals
-        Weighted residuals `(prediction - data) / sigma`
+        Standardised residuals `(prediction - data) / sigma`, NaN for
+        censored entries
     residual_variance
         Noise variance the residuals were weighted with if it was estimated
         (`Σr² / (n - p)` of the unweighted residuals), else 1
@@ -113,13 +116,13 @@ class FisherInformation:
 
     @property
     def chi2(self) -> float:
-        """Sum of the squared weighted residuals."""
-        return float(np.square(self.residuals.to_numpy()).sum())
+        """Sum of the squared weighted residuals (without censored entries)."""
+        return float(np.nansum(np.square(self.residuals.to_numpy())))
 
     @property
     def dof(self) -> int:
-        """Degrees of freedom, data points minus parameters."""
-        return len(self.residuals) - len(self.parameters)
+        """Degrees of freedom, (uncensored) data points minus parameters."""
+        return int(self.residuals.notna().sum()) - len(self.parameters)
 
     def eigen(self) -> tuple[pd.Series, pd.DataFrame]:
         """Eigenvalues (descending) and eigenvectors (columns) of `F`.
@@ -216,20 +219,13 @@ def residual_fn(data: pd.Series | pd.DataFrame, protocol: pd.DataFrame | None) -
     return time_course_residual
 
 
-def _sigma_vector(
-    sigma: Sigma,
-    data: pd.Series | pd.DataFrame,
-    mask: NDArray[np.bool_],
-) -> Array:
-    return _sigma_array(sigma, data).ravel()[mask]
-
-
 def fisher_information(
     model: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder,
     data: Data,
     parameters: Mapping[str, float] | fit.Fit,
     *,
-    sigma: Sigma | None = None,
+    noise: NoiseLike | None = None,
+    variance_term: bool = False,
     y0: dict[str, float] | None = None,
     protocol: pd.DataFrame | None = None,
     runner: Any | None = None,
@@ -254,12 +250,18 @@ def fisher_information(
         rows are stacked (with a `condition` index level)
     parameters
         Values of the fitted parameters (and initial values), e.g. a fit result
-    sigma
-        Standard deviation of the measurement noise: a scalar, one value per
-        observable (Series) or per data point (DataFrame like `data`).
-        If None, the noise variance is estimated from the residuals as
-        `Σr² / (n - p)` and Wald intervals use the t distribution.
-        The sigma of a `fit.Condition` takes precedence
+    noise
+        Measurement noise: a `fit.Noise` or its standard deviation (a
+        scalar, one value per observable (Series) or per data point
+        (DataFrame like `data`)). sigma is evaluated on the prediction, and
+        observables with detection limits get the expected information of
+        a censored normal. If None, the noise variance is estimated from
+        the residuals as `Σr² / (n - p)` and Wald intervals use the t
+        distribution. The noise of a `fit.Condition` takes precedence
+    variance_term
+        Whether to add the information carried by a sigma that depends on the
+        prediction (relative noise), `2 (∂sigma/∂θ)² / sigma²`, i.e. the exact
+        Gaussian Fisher information instead of the Gauss-Newton one
     y0
         Initial conditions the fit used, if any. Variables in `parameters`
         are fitted initial values, as in the fit functions
@@ -279,7 +281,7 @@ def fisher_information(
     Examples
     --------
         >>> res = fit.time_course(model, p0=p0, data=data).unwrap_or_err()
-        >>> fim = identify.fisher_information(model, data, res, sigma=0.1)
+        >>> fim = identify.fisher_information(model, data, res, noise=0.1)
         >>> fim.wald_ci()
         >>> fim.non_identifiable()
 
@@ -296,9 +298,13 @@ def fisher_information(
         msg = f"Unknown parameters or variables: {unknown}"
         raise ValueError(msg)
     check_estimable(parts, list(values))
-    sigmas = [sigma if c.sigma is None else c.sigma for c in conditions.values()]
-    if any(i is None for i in sigmas) and not all(i is None for i in sigmas):
-        msg = "Pass sigma for all data sets or for none of them"
+    noises = [noise if c.noise is None else c.noise for c in conditions.values()]
+    if any(i is None for i in noises) and not all(i is None for i in noises):
+        msg = "Pass noise for all data sets or for none of them"
+        raise ValueError(msg)
+    estimated = all(i is None for i in noises)
+    if variance_term and estimated:
+        msg = "variance_term needs a known noise"
         raise ValueError(msg)
     resolved_runner: Any = default_runner(model) if runner is None else runner
     names = list(values)
@@ -306,8 +312,9 @@ def fisher_information(
     if not isinstance(model, SteadyStateModelBuilder):
         model_names |= set(model.get_variable_names())
     single = len(parts) == 1
-    r_parts, jac_parts, row_parts, weight_parts = [], [], [], []
-    for part, cond_sigma in zip(parts, sigmas, strict=True):
+    r_parts, row_parts = [], []
+    block_parts: list[list[Any]] = []
+    for part, cond_noise in zip(parts, noises, strict=True):
         m = model if single else deepcopy(model)
         if part.parameters:
             m.update_addressable(part.parameters)
@@ -321,22 +328,33 @@ def fisher_information(
             data=part.data,
             y0=part.y0,
             runner=resolved_runner,
-            loss_fn=fit.rmse,
+            loss_fn=fit.rmse if cond_noise is None else fit.GaussianNll(cond_noise),
             p_names=part_p,
             v_names=part_v,
             standard_scale=False,
             protocol=part.protocol,
         )
         residual = GradientResidual(residual_fn(part.data, part.protocol), settings)
-        r = residual.residuals(fitted)
-        if not np.isfinite(r).all():
+        pred = residual._pred_vector(residual._predict(fitted))  # noqa: SLF001
+        if not np.isfinite(pred).all():
             msg = "Simulation failed at the given parameters"
             raise ValueError(msg)
-        jac = np.zeros((len(r), len(names)))
+        jac = np.zeros((len(pred), len(names)))
         if sources:
-            jac[:, [names.index(v) for v in sources.values()]] = residual.jacobian(
-                fitted
+            jac[:, [names.index(v) for v in sources.values()]] = (
+                residual.prediction_jacobian(fitted)
             )
+        if (bound := residual.noise) is None:
+            r = pred - residual.data_vector
+            blocks = [jac]
+        else:
+            sigma, _ = bound.sigma(pred)
+            # censored entries have no residual, only a limit
+            r = np.where(bound.censored, np.nan, (pred - bound.y) / sigma)
+            blocks = [
+                w[:, None] * jac
+                for w in bound.fisher_weights(pred, variance_term=variance_term)
+            ]
         mask = residual.mask
         rows: pd.Index
         if isinstance(part.data, pd.DataFrame):
@@ -355,39 +373,46 @@ def fisher_information(
                 names=["condition", *level_names],
             )
         r_parts.append(r)
-        jac_parts.append(jac)
+        block_parts.append(blocks)
         row_parts.append(rows)
-        if cond_sigma is not None:
-            weight_parts.append(1 / _sigma_vector(cond_sigma, part.data, mask))
     r = np.concatenate(r_parts)
-    jac = np.vstack(jac_parts)
     rows = row_parts[0] if single else row_parts[0].append(row_parts[1:])
+    design = np.vstack([b[0] for b in block_parts])
 
     log = _log_names(values, transform)
-    jac = jac * np.array([values[k] * np.log(10) if k in log else 1.0 for k in values])
+    factors = np.array([values[k] * np.log(10) if k in log else 1.0 for k in values])
 
-    estimated = all(i is None for i in sigmas)
     if estimated:
-        n, p = jac.shape
+        n, p = design.shape
         if n <= p:
-            msg = "Estimating sigma needs more data points than parameters, pass sigma"
+            msg = "Estimating sigma needs more data points than parameters, pass noise"
             raise ValueError(msg)
         residual_variance = float(np.square(r).sum() / (n - p))
         if residual_variance == 0:
-            msg = "The residuals are zero, so the noise can't be estimated, pass sigma"
+            msg = "The residuals are zero, so the noise can't be estimated, pass noise"
             raise ValueError(msg)
         # Weighting with the estimated noise makes F⁻¹ the covariance as well
-        weights = np.full(n, 1 / np.sqrt(residual_variance))
+        scale = 1 / np.sqrt(residual_variance)
+        design, r = design * scale, r * scale
     else:
-        weights = np.concatenate(weight_parts)
         residual_variance = 1.0
+    design_rows: pd.Index = rows
+    if variance_term:
+        design = np.vstack([design, *(b[1] for b in block_parts)])
+        design_rows = _with_term(rows, "mean").append(_with_term(rows, "variance"))
 
     return FisherInformation(
         parameters=pd.Series(values, name="value"),
-        design=pd.DataFrame(jac * weights[:, None], index=rows, columns=list(values)),
-        residuals=pd.Series(r * weights, index=rows, name="residual"),
+        design=pd.DataFrame(design * factors, index=design_rows, columns=list(values)),
+        residuals=pd.Series(r, index=rows, name="residual"),
         residual_variance=residual_variance,
         sigma_estimated=estimated,
         log_parameters=log,
         rtol=rtol,
     )
+
+
+def _with_term(rows: pd.Index, term: str) -> pd.MultiIndex:
+    """`rows` with a last index level `term`."""
+    tuples = [(*(i if isinstance(i, tuple) else (i,)), term) for i in rows]
+    return pd.MultiIndex.from_tuples(tuples, names=[*rows.names, "term"])

@@ -27,14 +27,14 @@ print(res.summary())
 
 ## Numerical (practical) identifiability (`mxlpy.identify`)
 
-All `identify` functions take `data` as one data set or several (`fit.Data`: `{name: DataFrame | fit.Condition}`, fitted jointly, see [fitting](llms-fitting.txt)); `loss_fn` may be omitted if every `fit.Condition` has a `sigma`; `callback=` reports refits (`fit.FitEvent`). With several data sets a `Prediction` only uses its own `parameters`/`y0`/`protocol`/`local` (with one, it defaults to that data set's condition); `Prediction(local={"k1": "k1_mut"})` predicts in a condition with condition-specific estimates, including their uncertainty.
+All `identify` functions take `data` as one data set or several (`fit.Data`: `{name: DataFrame | fit.Condition}`, fitted jointly, see [fitting](llms-fitting.txt)); `loss_fn` may be omitted if every `fit.Condition` has a `noise`; `callback=` reports refits (`fit.FitEvent`). With several data sets a `Prediction` only uses its own `parameters`/`y0`/`protocol`/`local` (with one, it defaults to that data set's condition); `Prediction(local={"k1": "k1_mut"})` predicts in a condition with condition-specific estimates, including their uncertainty.
 
 `profile_likelihood` gives likelihood-ratio confidence intervals and classifies identifiability. For each parameter it steps away from the optimum in both directions, fixing the parameter and refitting all others (warm-started), with steps adapting to the profile; a side stops when the objective has increased by the threshold, at the end of the profiled range or after `max_steps` fits; without bounds the range is a factor 1000 either way for log10 steps, else ±1000·max(|value|, 1). Both sides of all parameters run in parallel.
 
 ```python
 from mxlpy import fit, identify, plot
 
-nll = fit.GaussianNll(sigma=0.01)               # likelihood loss -> threshold chi2.ppf(alpha, 1) / 2
+nll = fit.GaussianNll(0.01)               # likelihood loss -> threshold chi2.ppf(alpha, 1) / 2
 res = fit.time_course(model, p0=p0, data=data, loss_fn=nll,
                       minimizer=fit.LeastSquaresMinimizer()).unwrap_or_err()
 profiles = identify.profile_likelihood(
@@ -114,7 +114,7 @@ band = identify.prediction_band(model, data, res, prediction="x",   # str (fitte
 band.value, band.lower, band.upper            # Series indexed by time; band.lower_status/upper_status; band.profiles (pointwise only)
 fig, ax = plot.prediction_band(band)          # line + shaded band; plot.prediction_profile(pred)
 
-val = identify.validation_profile(model, data, res, prediction=pred_spec, sigma=0.05, loss_fn=nll)
+val = identify.validation_profile(model, data, res, prediction=pred_spec, noise=0.05, loss_fn=nll)
 val.validation_ci        # values of a new data point consistent with the model (wider than pred.ci by the noise)
 val.is_consistent(0.42)  # likelihood-ratio test of the data point
 val.delta (indexed by z), val.predicted, val.data_delta (exact prediction-profile points)
@@ -149,7 +149,8 @@ fim = identify.fisher_information(
     model,
     data,                    # Series: steady state, DataFrame: time course (+ protocol=...)
     fit_result,              # fit.Fit or {name: value}; variable names = fitted initial values
-    sigma=0.1,               # scalar, Series per observable, DataFrame per point; None = estimate noise variance Σr²/(n-p)
+    noise=0.1,               # fit.Noise or sigma (scalar, Series per observable, DataFrame per point); None = estimate Σr²/(n-p)
+    # variance_term=False: True adds 2(dsigma/dθ)²/sigma² of prediction-dependent (relative) noise, design gets a `term` level
     # y0=... (same as the fit), runner=None (its derivatives= picks forward / finite differences),
     # transform="log" (log10-unit uncertainties), rtol=1e-6 (relative singular value cutoff)
 )
@@ -182,7 +183,7 @@ selection = select.run(
     space,
     data,                    # Series: steady state, DataFrame: time course (+ protocol=...)
     {"k1": LogUniform(1e-2, 1e2), "k_fb": LogUniform(1e-3, 1e1), "kd": 0.1},  # p0: estimated params (+ initial values) with start distribution or fixed start; each candidate fits those its model has and doesn't fix; unknown names raise
-    loss_fn=fit.GaussianNll(sigma=0.05),
+    loss_fn=fit.GaussianNll(0.05),
     criterion="aicc",        # "aic" | "aicc" | "bic" | "lrt" (significance=0.05)
     method="adaptive",       # "forward" | "backward" | "adaptive" (forward/backward/swap, FAMoS-like) | "brute_force"
     n_starts=10,             # random starts per candidate, plus one warm start from the parent's optimum
@@ -218,7 +219,7 @@ res = select.condition_specific(
      "mut": fit.FitSettings(model_ko, df_mut)},    # Series: steady state, DataFrame: time course, protocol set: protocol time course
     p0={"k1": 1.0, "k2": LogUniform(1e-2, 1e2)},   # estimated values shared by all conditions: start value, or distribution for random starts (nominal = model value)
     candidates=["k1", "k2"],                       # may differ; positive p0; every condition's model needs them
-    loss_fn=fit.GaussianNll(sigma=0.05),           # likelihood loss required
+    loss_fn=fit.GaussianNll(0.05),           # likelihood loss required
     reference="wt",                                # default: first condition
     regularisation="l1",   # "adaptive" (weights 1/|fc_full|^gamma, gamma=1) | "elastic_net" (l1_ratio=0.5) | "group" (one norm per parameter: differs in all conditions or none) | "fused" (|fc_a - fc_b| over all pairs, fc_ref = 0: conditions can share a non-reference value)
     lambdas=20,            # number of strengths from 1.2 * lambda_max (all fc zero) to lambda_max/1000, or explicit strengths

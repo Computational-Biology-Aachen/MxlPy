@@ -21,7 +21,7 @@ import pandas as pd
 
 from mxlpy.adjoint_sensitivities import uses_adjoint
 from mxlpy.fit import losses
-from mxlpy.fit.losses import GaussianNll, _sigma_array
+from mxlpy.fit.losses import GaussianNll, _bind_noise, as_noise
 from mxlpy.fit.residuals import (
     _apply_updates,
     predicted,
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
     from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.fit.abstract import FitResidual, _Settings
+    from mxlpy.fit.losses import _BoundNoise
     from mxlpy.minimizers.abstract import Bounds, Residual
     from mxlpy.types import Array
 
@@ -62,10 +63,8 @@ def _loss_derivative(
 ) -> Callable[[Array], Array] | None:
     """Analytic d loss / d residual for the built-in losses, else None.
 
-    The residuals of a `GaussianNll` are already weighted by `1 / sigma`.
+    `GaussianNll` gradients come from its noise model instead.
     """
-    if isinstance(loss_fn, GaussianNll):
-        return lambda r: r
     if loss_fn is losses.mean_squared:
         return lambda r: 2 * r / n
     if loss_fn is losses.rmse:
@@ -117,10 +116,13 @@ class GradientResidual:
     """Residual of a single fit, additionally providing derivatives.
 
     The residual vector is the (standard-scaled, if enabled) prediction minus
-    the data, flattened, without missing data. For a `GaussianNll` loss it is
-    weighted by `1 / sigma` instead, so its sum of squares is twice the loss. Its Jacobian comes from the
-    runner's sensitivities if it provides them, else from central finite
-    differences of whole simulations.
+    the data, flattened, without missing data. For a `GaussianNll` loss it
+    comes from its noise model (`fit.Noise`) instead, with a sum of squares
+    of twice the loss: the standardised residuals, and for noise depending
+    on the prediction or censored data a second block of pseudo-residuals.
+    The prediction's Jacobian comes from the runner's sensitivities if it
+    provides them, else from central finite differences of whole
+    simulations; the residual Jacobian follows by the chain rule.
 
     If loss gradients come from adjoints, the loss and the predictions are
     taken from the same simulation as the gradient (the runner's pullback),
@@ -154,15 +156,20 @@ class GradientResidual:
         self.scaled = settings.scaled
         # Missing data and constant columns (zero std, so NaN when scaled) are
         # left out, as the scalar losses skip them as well
-        scaled = np.asarray(self._scale(data), dtype=float).ravel()
-        self.mask = np.isfinite(scaled)
-        self.data_vector = scaled[self.mask]
         loss_fn = settings.loss_fn
-        self.weights: Array | None = (
-            1 / _sigma_array(loss_fn.sigma, data).ravel()[self.mask]
-            if isinstance(loss_fn, GaussianNll)
-            else None
-        )
+        # Likelihoods: the entries their noise model observes (censored ones
+        # too, at their limit), compared unscaled
+        self.noise: _BoundNoise | None = None
+        if isinstance(loss_fn, GaussianNll):
+            bound = _bind_noise(as_noise(loss_fn.noise), data)
+            self.mask = bound.observed
+            self.noise = bound.select(self.mask)
+            self.data_vector = self.noise.y
+        else:
+            scaled = np.asarray(self._scale(data), dtype=float).ravel()
+            self.mask = np.isfinite(scaled)
+            self.data_vector = scaled[self.mask]
+        self.n_blocks = 1 if self.noise is None or self.noise.is_constant else 2
 
         self.forward = (reason := self._forward_problem()) is None
         if reason is not None:
@@ -176,6 +183,8 @@ class GradientResidual:
         self._pullback: Pullback | None = None
         self._jac_key: tuple[tuple[str, float], ...] | None = None
         self._jac: Array | None = None
+        self._pred_jac_key: tuple[tuple[str, float], ...] | None = None
+        self._pred_jac: Array | None = None
         self._adjoint_failed = False
 
     @staticmethod
@@ -266,14 +275,24 @@ class GradientResidual:
             return prediction.iloc[-1].loc[self.names]
         return _align_time(prediction, s.data.index).loc[:, self.names]
 
-    def _vector(self, prediction: pd.DataFrame | pd.Series | None) -> Array:
+    def _pred_vector(self, prediction: pd.DataFrame | pd.Series | None) -> Array:
+        """The compared entries of the (scaled) prediction, all `nan` if it failed."""
         if prediction is None:
             return np.full(int(self.mask.sum()), np.nan)
-        r = (
-            np.asarray(self._scale(prediction), dtype=float).ravel()[self.mask]
-            - self.data_vector
-        )
-        return r if self.weights is None else r * self.weights
+        return np.asarray(self._scale(prediction), dtype=float).ravel()[self.mask]
+
+    def _vector(self, prediction: pd.DataFrame | pd.Series | None) -> Array:
+        pred = self._pred_vector(prediction)
+        if self.noise is None:
+            return pred - self.data_vector
+        return self.noise.residuals(pred)[0]
+
+    def _chain(self, pred: Array, jac: Array) -> Array:
+        """Residual Jacobian from the prediction's Jacobian `jac`."""
+        if self.noise is None:
+            return jac
+        _, d_residuals = self.noise.residuals(pred)
+        return d_residuals[:, None] * np.vstack([jac] * self.n_blocks)
 
     def _predict(
         self, updates: dict[str, float], *, pullback: bool = False
@@ -317,14 +336,29 @@ class GradientResidual:
             return r
         return np.where(np.isfinite(r), r, 0.0)
 
+    def prediction_jacobian(self, updates: dict[str, float]) -> Array:
+        """Derivative of the compared (scaled) prediction entries, (n, n_parameters).
+
+        Rows of entries whose prediction isn't finite are 0.
+        """
+        key = tuple(updates.items())
+        if key == self._pred_jac_key and self._pred_jac is not None:
+            return self._pred_jac
+        jac = self._forward(updates) if self.forward else None
+        if jac is None:
+            jac = self._finite_difference(updates)
+        jac[~np.isfinite(self._pred_vector(self._predict(updates)))] = 0.0
+        self._pred_jac_key, self._pred_jac = key, jac
+        return jac
+
     def jacobian(self, updates: dict[str, float]) -> Array:
         """Derivative of the residual vector, (n_residuals, n_parameters)."""
         key = tuple(updates.items())
         if key == self._jac_key and self._jac is not None:
             return self._jac
-        jac = self._forward(updates) if self.forward else None
-        if jac is None:
-            jac = self._finite_difference(updates)
+        pred_jac = self.prediction_jacobian(updates)
+        pred = self._pred_vector(self._predict(updates))
+        jac = self._chain(np.where(np.isfinite(pred), pred, 0.0), pred_jac)
         # Rows of entries the losses skip, matching `residuals`
         jac[~np.isfinite(self._vector(self._predict(updates)))] = 0.0
         self._jac_key, self._jac = key, jac
@@ -336,21 +370,22 @@ class GradientResidual:
         From the runner's vector-Jacobian product if it uses adjoints, else
         from the residual Jacobian.
         """
-        r = self._vector(self._predict(updates, pullback=True))
-        valid = np.isfinite(r)
+        pred = self._pred_vector(self._predict(updates, pullback=True))
+        valid = np.isfinite(pred)
         if self._prediction is None or not valid.any():
             return np.full(len(updates), np.nan)
-        d_loss = self._d_loss(r[valid], valid)
+        d_pred = self._d_pred(pred, valid)
         # A Jacobian computed for this point anyway (e.g. for the Hessian)
         # gives the gradient for free
-        cached = tuple(updates.items()) == self._jac_key and self._jac is not None
+        key = tuple(updates.items())
+        cached = key == self._pred_jac_key and self._pred_jac is not None
         if (
             not cached
             and self._pullback is not None
-            and (grad := self._adjoint(updates, d_loss, valid)) is not None
+            and (grad := self._adjoint(updates, d_pred, valid)) is not None
         ):
             return grad
-        return d_loss @ self.jacobian(updates)[valid]
+        return d_pred @ self.prediction_jacobian(updates)[valid]
 
     def squares_factor(self) -> float | None:
         """`c` with loss = `c Σr² / 2` of the residual vector, None if it isn't one.
@@ -358,7 +393,7 @@ class GradientResidual:
         Least squares needs it to weight priors and penalties like the loss.
         """
         if isinstance(self.settings.loss_fn, GaussianNll):
-            return 1.0
+            return 1.0 if cast("_BoundNoise", self.noise).has_squares else None
         if self.settings.loss_fn is losses.mean_squared:
             return 2 / max(int(self.mask.sum()), 1)
         return None
@@ -370,7 +405,9 @@ class GradientResidual:
         None for losses other than `mean_squared` and `rmse`.
         """
         # Checked before simulating, so asking whether there is one is cheap
-        if _loss_hessian(self.settings.loss_fn, 1) is None:
+        if _loss_hessian(self.settings.loss_fn, 1) is None or (
+            self.noise is not None and not self.noise.has_squares
+        ):
             return None
         r = self._vector(self._predict(updates))
         valid = np.isfinite(r)
@@ -383,8 +420,14 @@ class GradientResidual:
     # Derivatives
     ###########################################################################
 
+    def _d_pred(self, pred: Array, valid: NDArray[np.bool_]) -> Array:
+        """D loss / d (valid entries of the scaled) prediction."""
+        if self.noise is not None:
+            return self.noise.select(valid).d_nll(pred[valid])
+        return self._d_loss(pred[valid] - self.data_vector[valid], valid)
+
     def _d_loss(self, r: Array, valid: NDArray[np.bool_]) -> Array:
-        """D loss / d residuals, analytic for the built-in losses.
+        """D loss / d residuals (prediction minus data), analytic for the built-in losses.
 
         `r` only contains the `valid` entries of the residual vector.
         """
@@ -405,7 +448,7 @@ class GradientResidual:
                     full.reshape(data.shape), index=data.index, columns=data.columns
                 )
             )
-            return self.settings.loss_fn(data, pred)
+            return self.settings.loss_fn(pred, data)
 
         out = np.empty_like(r)
         for i in range(len(r)):
@@ -446,18 +489,16 @@ class GradientResidual:
         )
 
     def _cotangents(
-        self, d_loss: Array, valid: NDArray[np.bool_]
+        self, d_pred: Array, valid: NDArray[np.bool_]
     ) -> pd.DataFrame | pd.Series:
-        """D loss / d prediction, from d loss / d (valid) residuals.
+        """D loss / d prediction, from d loss / d (valid, scaled) prediction entries.
 
         Replicates share time points, so their entries are summed.
         """
         s = self.settings
         full = np.zeros(self.mask.shape)
         positions = np.flatnonzero(self.mask)[valid]
-        full[positions] = (
-            d_loss if self.weights is None else d_loss * self.weights[valid]
-        )
+        full[positions] = d_pred
         data = s.data
         if isinstance(data, pd.Series):
             out: pd.DataFrame | pd.Series = pd.Series(full, index=self.names)
@@ -517,11 +558,11 @@ class GradientResidual:
         return pullback
 
     def _adjoint(
-        self, updates: dict[str, float], d_loss: Array, valid: NDArray[np.bool_]
+        self, updates: dict[str, float], d_pred: Array, valid: NDArray[np.bool_]
     ) -> Array | None:
         """Loss gradient from the pullback of the current prediction."""
         pullback = cast("Pullback", self._pullback)
-        res = pullback(self._cotangents(d_loss, valid))
+        res = pullback(self._cotangents(d_pred, valid))
         if isinstance(val := res.value, Exception):
             return None
         return val.gradient.loc[list(updates)].to_numpy(dtype=float)
@@ -559,16 +600,15 @@ class GradientResidual:
             if self.scaled:
                 d = d / s.scale
             columns.append(np.asarray(d, dtype=float).ravel()[self.mask])
-        jac = np.column_stack(columns)
-        return jac if self.weights is None else jac * self.weights[:, None]
+        return np.column_stack(columns)
 
     def _finite_difference(self, updates: dict[str, float]) -> Array:
-        base = self._vector(self._predict(updates))
+        base = self._pred_vector(self._predict(updates))
         columns = []
         for name, value in updates.items():
             h = self.displacement * abs(value) if value != 0 else self.displacement
-            up = self._vector(self._simulate(updates | {name: value + h}))
-            down = self._vector(self._simulate(updates | {name: value - h}))
+            up = self._pred_vector(self._simulate(updates | {name: value + h}))
+            down = self._pred_vector(self._simulate(updates | {name: value - h}))
             column = (up - down) / (2 * h)
             # One-sided differences if one of the perturbed simulations failed
             column = np.where(np.isfinite(column), column, (up - base) / h)

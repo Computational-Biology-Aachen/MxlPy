@@ -26,6 +26,7 @@ from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy.fit._gradient import GradientResidual, _TransformedGradient
 from mxlpy.fit.callbacks import untracked
+from mxlpy.fit.losses import GaussianNll, as_noise
 from mxlpy.fit.penalties import _Penalised
 from mxlpy.fit.residuals import _apply_updates
 from mxlpy.integrators._native import differentiate
@@ -321,11 +322,16 @@ def _build(
         # Constant columns are skipped by the losses, so they are missing data here
         values_y[:, ~(np.isfinite(scale) & (scale > 0))] = np.nan
         scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
-    elif isinstance(sigma := getattr(s.loss_fn, "sigma", None), pd.DataFrame):
-        msg = "sigma per data point can't be compiled"
-        raise _Unsupported(msg)
-    elif residual.weights is not None:
+    elif residual.noise is not None:
         # GaussianNll: residuals weighted by 1 / sigma per observable
+        noise = as_noise(cast(GaussianNll, s.loss_fn).noise)
+        sigma = noise.absolute
+        if not residual.noise.is_constant:
+            msg = "relative noise and detection limits can't be compiled"
+            raise _Unsupported(msg)
+        if isinstance(sigma, pd.DataFrame):
+            msg = "sigma per data point can't be compiled"
+            raise _Unsupported(msg)
         scale = (
             np.asarray(sigma.reindex(names), dtype=float)
             if isinstance(sigma, pd.Series)

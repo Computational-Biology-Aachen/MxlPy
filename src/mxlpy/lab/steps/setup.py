@@ -18,6 +18,7 @@ import pandas as pd
 from mxlpy import fns, mca
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy.fit.diagnostics import chi2_test, estimate_sigma
+from mxlpy.fit.losses import Noise
 from mxlpy.lab._core import (
     Current,
     LabState,
@@ -158,12 +159,10 @@ def _initial_scales(current: Current, added: list[str]) -> None:
             current.model.update_parameter(name, num / den)
 
 
-def _sigma(
-    cond: fit.Condition, given: Any
-) -> tuple[pd.Series | pd.DataFrame | float, str]:
+def _sigma(cond: fit.Condition, given: Any) -> tuple[fit.NoiseLike, str]:
     """Noise of a data set and where it came from."""
-    if cond.sigma is not None:
-        return cond.sigma, "condition"
+    if cond.noise is not None:
+        return cond.noise, "condition"
     if given is not None:
         return (
             pd.Series(given, dtype=float) if isinstance(given, dict) else given
@@ -276,10 +275,10 @@ def run(state: LabState) -> StepResult:
 
     sigmas, sources = {}, {}
     for name, cond in conditions.items():
-        sigmas[name], sources[name] = _sigma(cond, config.sigma.get(name))
+        sigmas[name], sources[name] = _sigma(cond, config.noise.get(name))
     _pool_estimates(sigmas, sources, conditions)
     with_sigma = {
-        name: replace(cond, sigma=sigmas[name]) for name, cond in conditions.items()
+        name: replace(cond, noise=sigmas[name]) for name, cond in conditions.items()
     }
 
     stiffness = _stiffness(model)
@@ -339,7 +338,11 @@ def run(state: LabState) -> StepResult:
         name: (
             {k: float(v) for k, v in s.items()}
             if isinstance(s, pd.Series)
-            else ("per data point" if isinstance(s, pd.DataFrame) else float(s))
+            else (
+                "per data point"
+                if isinstance(s, pd.DataFrame)
+                else ("noise model" if isinstance(s, Noise) else float(s))
+            )
         )
         for name, s in sigmas.items()
     }
@@ -409,7 +412,7 @@ def apply(
         value = (
             pd.Series(sigma, dtype=float) if isinstance(sigma, dict) else float(sigma)
         )
-        current.conditions[name] = replace(current.conditions[name], sigma=value)
+        current.conditions[name] = replace(current.conditions[name], noise=value)
     if (integrator := decision.get("integrator")) not in (
         None,
         result.proposal.get("integrator"),

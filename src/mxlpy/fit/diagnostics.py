@@ -150,7 +150,12 @@ class GoodnessOfFit:
 
 
 def chi2_test(nll: float, n_data: int, n_parameters: int) -> GoodnessOfFit:
-    """χ² test of a Gaussian negative log-likelihood `nll` (half the χ²)."""
+    """χ² test of a Gaussian negative log-likelihood `nll` (half the χ²).
+
+    Only meaningful for constant noise without censored data: with a
+    relative noise part or detection limits, `fit.GaussianNll` also contains
+    `log sigma` and censoring terms, so twice it isn't χ²-distributed.
+    """
     chi2 = 2 * nll
     dof = max(n_data - n_parameters, 1)
     p_value = float(stats.chi2.sf(chi2, dof)) if math.isfinite(chi2) else 0.0

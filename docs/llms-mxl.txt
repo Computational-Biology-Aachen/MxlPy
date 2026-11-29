@@ -161,7 +161,7 @@ model.update_addressable({"aug_W_0_0": 0.1})
 model.remove_hidden_states("aug")       # exactly the mechanistic model again
 
 # Staged training: scale, then weights only (Normal priors + correction penalty), then joint refinement
-res = fit.augmented_time_course(model, data=data, p0=mechanistic_fit.best_pars, sigma=0.05,
+res = fit.augmented_time_course(model, data=data, p0=mechanistic_fit.best_pars, noise=0.05,
                                 weight_prior_scale=0.1, correction_penalty=1e-2,
                                 joint_refinement=True, fit_h0=False).unwrap_or_err()
 res.model; res.best_pars; res.correction   # Δ of each block target over time, by data set

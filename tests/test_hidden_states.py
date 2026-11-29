@@ -364,7 +364,7 @@ def test_fit_weights() -> None:
         p0=p0,
         data=data,
         minimizer=fit.LocalScipyMinimizer(method="L-BFGS-B"),
-        loss_fn=fit.GaussianNll(sigma=0.01),
+        loss_fn=fit.GaussianNll(0.01),
     ).unwrap_or_err()
     assert res.loss < 1e-3
     assert res.best_pars["aug_W_0_0"] == pytest.approx(0.3, rel=1e-2)
@@ -438,7 +438,7 @@ def test_log_transform_leaves_weights_linear() -> None:
         p0={"k1": 1.0, "aug_W_0_0": 0.1},
         data=data,
         minimizer=fit.LocalScipyMinimizer(method="L-BFGS-B"),
-        loss_fn=fit.GaussianNll(sigma=0.01),
+        loss_fn=fit.GaussianNll(0.01),
         transform="log",
     ).unwrap_or_err()
     assert res.best_pars["aug_W_0_0"] == pytest.approx(-0.3, rel=1e-2)

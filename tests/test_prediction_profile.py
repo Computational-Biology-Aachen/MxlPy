@@ -115,8 +115,8 @@ def test_merged_data() -> None:
     values, loss = new_time  # type: ignore[misc]
     assert values.loc[8.0, "y"] == 0.1
     assert np.isnan(values.loc[8.0, "x"])
-    assert loss.sigma.loc[8.0, "y"] == 1e-3
-    assert loss.sigma.loc[data.index[0], "x"] == SIGMA
+    assert loss.noise.absolute.loc[8.0, "y"] == 1e-3
+    assert loss.noise.absolute.loc[data.index[0], "x"] == SIGMA
     # A flux isn't measured, so it gets a new column
     assert merged(identify.Prediction("v1", time=float(data.index[3]))) is not None
     # Measured entries, other conditions and steady states are simulated apart
@@ -141,7 +141,7 @@ def test_analytic_validation_interval() -> None:
         pd.Series({"x": 2.0}),
         {"p": 2.5},
         prediction=STEADY,
-        sigma=sigma,
+        noise=sigma,
         loss_fn=NLL,
         parallel=False,
     )
@@ -210,7 +210,7 @@ def test_band_close_to_linearised_band() -> None:
     # Nearly linear for small noise: close to the delta-method band
     data = _decay_data()
     res = _decay_fit(data, {"k1": 0.4, "k2": 1.5})
-    fim = identify.fisher_information(_decay(), data, res, sigma=SIGMA)
+    fim = identify.fisher_information(_decay(), data, res, noise=SIGMA)
     band = identify.prediction_band(
         _decay(),
         data,
@@ -399,9 +399,9 @@ def test_input_errors() -> None:
         identify.prediction_profile(
             _source(), data, {"p": 2.0}, prediction=STEADY, loss_fn=fit.rmse
         )
-    with pytest.raises(ValueError, match="sigma has to be positive"):
+    with pytest.raises(ValueError, match="noise has to be positive"):
         identify.validation_profile(
-            _source(), data, {"p": 2.0}, prediction=STEADY, sigma=0.0, loss_fn=NLL
+            _source(), data, {"p": 2.0}, prediction=STEADY, noise=0.0, loss_fn=NLL
         )
     with pytest.raises(ValueError, match="times="):
         identify.prediction_band(
@@ -431,7 +431,7 @@ def test_plots() -> None:
         data,
         {"p": 2.0},
         prediction=STEADY,
-        sigma=0.5,
+        noise=0.5,
         loss_fn=NLL,
         parallel=False,
     )
@@ -493,7 +493,7 @@ def test_inconclusive_validation_raises() -> None:
         pd.Series({"x": 2.0}),
         {"p": 2.5},
         prediction=STEADY,
-        sigma=0.5,
+        noise=0.5,
         loss_fn=NLL,
         max_steps=1,
         parallel=False,

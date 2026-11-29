@@ -40,7 +40,7 @@ def _data(model: KineticModelBuilder) -> pd.DataFrame:
 
 def test_known_sigma_matches_analytic_std_error() -> None:
     sigma = 0.05
-    fim = identify.fisher_information(_decay(), _data(_decay()), {"k": K}, sigma=sigma)
+    fim = identify.fisher_information(_decay(), _data(_decay()), {"k": K}, noise=sigma)
     # dx/dk = -t A exp(-k t)
     expected = sigma / np.sqrt(np.sum((T * A * np.exp(-K * T)) ** 2))
     assert fim.std_errors.to_dict()["k"] == pytest.approx(expected, rel=1e-5)
@@ -90,7 +90,7 @@ def test_estimated_sigma_uses_residual_variance() -> None:
 
 def test_non_identifiable_combination() -> None:
     values = {"k1": 0.5, "k2": 1.4}
-    fim = identify.fisher_information(_product(), _data(_product()), values, sigma=0.1)
+    fim = identify.fisher_information(_product(), _data(_product()), values, noise=0.1)
     assert fim.rank == 1
     null = fim.non_identifiable()
     assert len(null) == 1
@@ -104,7 +104,7 @@ def test_non_identifiable_combination() -> None:
     assert vectors.shape == (2, 2)
 
     log = identify.fisher_information(
-        _product(), _data(_product()), values, sigma=0.1, transform="log"
+        _product(), _data(_product()), values, noise=0.1, transform="log"
     )
     assert log.log_parameters == {"k1", "k2"}
     assert abs(log.non_identifiable().iloc[0].to_numpy() @ [1, -1]) == pytest.approx(
@@ -113,9 +113,9 @@ def test_non_identifiable_combination() -> None:
 
 
 def test_log_transform_gives_relative_uncertainty() -> None:
-    lin = identify.fisher_information(_decay(), _data(_decay()), {"k": K}, sigma=0.05)
+    lin = identify.fisher_information(_decay(), _data(_decay()), {"k": K}, noise=0.05)
     log = identify.fisher_information(
-        _decay(), _data(_decay()), {"k": K}, sigma=0.05, transform="log"
+        _decay(), _data(_decay()), {"k": K}, noise=0.05, transform="log"
     )
     assert log.std_errors.to_dict()["k"] == pytest.approx(
         lin.std_errors.to_dict()["k"] / (K * np.log(10)), rel=1e-8
@@ -138,7 +138,7 @@ def test_steady_state_with_sigma_per_observable() -> None:
     )
     data = pd.Series({"A": 1 / 3, "vf": 2 / 3})
     fim = identify.fisher_information(
-        model, data, {"kf": 2.0, "kr": 1.0}, sigma=pd.Series({"A": 0.01, "vf": 0.02})
+        model, data, {"kf": 2.0, "kr": 1.0}, noise=pd.Series({"A": 0.01, "vf": 0.02})
     )
     assert fim.rank == 2
     assert list(fim.design.index) == ["A", "vf"]
@@ -150,12 +150,12 @@ def test_validation_and_model_untouched() -> None:
     model = _decay()
     data = _data(model)
     with pytest.raises(ValueError, match="positive"):
-        identify.fisher_information(model, data, {"k": K}, sigma=-1.0)
+        identify.fisher_information(model, data, {"k": K}, noise=-1.0)
     with pytest.raises(ValueError, match="positive"):
-        identify.fisher_information(model, data, {"k": K}, sigma=pd.Series({"y": 0.1}))
+        identify.fisher_information(model, data, {"k": K}, noise=pd.Series({"y": 0.1}))
     with pytest.raises(ValueError, match="more data points"):
         identify.fisher_information(model, data.iloc[:1], {"k": K})
-    identify.fisher_information(model, data, {"k": 3.0}, sigma=0.1)
+    identify.fisher_information(model, data, {"k": 3.0}, noise=0.1)
     assert model.get_parameter_values()["k"] == K
 
 
@@ -179,7 +179,7 @@ def test_finite_differences_detect_non_identifiability() -> None:
             model,
             data,
             values,
-            sigma=0.1,
+            noise=0.1,
             runner=KineticRunner(derivatives=derivatives),
         )
         assert fim.rank == 2, derivatives
@@ -197,17 +197,17 @@ def test_initial_conditions_of_the_fit() -> None:
         .variables.loc[T, ["x"]]
     )
     fim = identify.fisher_information(
-        _decay(), data, {"k": K}, sigma=0.05, y0={"x": 5.0}
+        _decay(), data, {"k": K}, noise=0.05, y0={"x": 5.0}
     )
     assert fim.chi2 == pytest.approx(0.0, abs=1e-10)
 
     # Fitted initial values are variables in the parameters
-    fim = identify.fisher_information(_decay(), data, {"k": K, "x": 5.0}, sigma=0.05)
+    fim = identify.fisher_information(_decay(), data, {"k": K, "x": 5.0}, noise=0.05)
     assert fim.chi2 == pytest.approx(0.0, abs=1e-10)
     assert list(fim.std_errors.index) == ["k", "x"]
     assert np.isfinite(fim.std_errors).all()
     with pytest.raises(ValueError, match="Unknown"):
-        identify.fisher_information(_decay(), data, {"q": 1.0}, sigma=0.05)
+        identify.fisher_information(_decay(), data, {"q": 1.0}, noise=0.05)
 
 
 def test_more_validation() -> None:
@@ -216,5 +216,5 @@ def test_more_validation() -> None:
         identify.fisher_information(_decay(), data, {"k": K})
     with pytest.raises(ValueError, match="time course data"):
         identify.fisher_information(
-            _decay(), data.iloc[-1], {"k": K}, sigma=data.iloc[[-1]]
+            _decay(), data.iloc[-1], {"k": K}, noise=data.iloc[[-1]]
         )

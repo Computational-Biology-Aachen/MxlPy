@@ -30,7 +30,7 @@ Examples
     ...     switches={"feedback": select.free_parameter("k_fb", fixed_value=0.0)},
     ... )
     >>> selection = select.run(space, data, {"k1": 1.0, "k_fb": 0.1},
-    ...                        loss_fn=fit.GaussianNll(sigma=0.05))
+    ...                        loss_fn=fit.GaussianNll(0.05))
     >>> selection.table
 
 """
