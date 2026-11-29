@@ -114,7 +114,7 @@ from mxlpy.distributions import Laplace, LogNormal, Normal, SoftBounds
 res = fit.time_course(
     model, p0=p0, data=data,
     minimizer=fit.LeastSquaresMinimizer(),
-    loss_fn=fit.GaussianNll(sigma=0.05),   # scalar | Series per observable | DataFrame per point
+    loss_fn=fit.GaussianNll(0.05),   # scalar | Series per observable | DataFrame per point
     prior={                                 # same mapping as fit.mcmc_*
         "km": LogNormal(mean=np.log(0.5), sigma=0.2),
         "vmax": SoftBounds(lower=1e-2, upper=1e2, scale=0.2, log=True),  # scale in decades
@@ -126,7 +126,7 @@ res.loss, res.penalty, res.objective   # data loss, prior term, loss + penalty
 
 - Every point fit (single, group, ensemble, carousel, joint, joint_mixed) and `identify.profile_likelihood` take `prior=` and minimise `loss + Σ penalty`; parameters without a prior are unpenalised. Prior names must be in `p0` (`ValueError` otherwise).
 - Penalty = negative log density on the distribution's own scale: `log(θ)` for `LogNormal`, `LogUniform`, `SoftBounds(log=True)` (so `LogNormal(log 0.5, s)` pulls to 0.5, `LogUniform` is flat), shifted to 0 at its minimum (`mxlpy.distributions.prior_penalty`). `SoftBounds`: flat inside, Gaussian tails outside. `Laplace`: L1. Independent of `transform`.
-- Proper MAP only with a likelihood loss: `fit.GaussianNll(sigma)` = Σ((pred - data)/sigma)²/2 (chi²/2, ignores `standard_scale`, least squares weights residuals by 1/sigma; native LM supports scalar/per-observable sigma). With heuristic losses (`rmse`, ...) priors regularise; weight them with `penalty=fit.PriorPenalty(prior, weight=w)`. Likelihood losses carry `is_likelihood = True` (class attribute, set it on custom likelihood losses): fits never standard-scale them and `identify.profile_likelihood` uses it for its chi² threshold.
+- Proper MAP only with a likelihood loss: `fit.GaussianNll(noise)` = Σ((pred - data)/sigma)²/2 for constant noise (chi²/2, ignores `standard_scale`, least squares weights residuals by 1/sigma; native LM supports scalar/per-observable sigma), see "Measurement noise" below for relative noise and detection limits. With heuristic losses (`rmse`, ...) priors regularise; weight them with `penalty=fit.PriorPenalty(prior, weight=w)`. Likelihood losses carry `is_likelihood = True` (class attribute, set it on custom likelihood losses): fits never standard-scale them and `identify.profile_likelihood` uses it for its chi² threshold.
 - `LeastSquaresMinimizer` appends prior pseudo-residuals `r` (r²/2 = penalty, distributions' `penalty_residual`), scaled so it minimizes exactly `loss + penalty`; this needs a sum-of-squares loss (`GaussianNll` or `mean_squared`, `TypeError` for `rmse`/`mae`/custom losses: use `LocalScipyMinimizer` there); gradients and Gauss-Newton Hessians include the priors. The native backend falls back to scipy when priors/penalties are present.
 - Sparsity: `fit.L1Penalty(names, weight, *, scales, matrix, l1_ratio, smoothing=1e-3)` (smoothed lasso / adaptive / elastic net / fused via `matrix` rows) and `fit.GroupL1Penalty({group: names}, weight)` (smoothed group lasso), with residuals + Jacobians; used by `select.condition_specific` (see [advanced](llms-advanced.txt)).
 - Custom penalties: objects with `names` and `__call__(values) -> float` (`fit.Penalty`), optionally `residuals(values)` (Σr²/2 == value) and `jacobian(values)` for least squares / Newton methods; pass via `penalty=` (one or a sequence).
@@ -145,11 +145,34 @@ fit.group_time_course(model, p0=starts, data=data, minimizer=..., callback=fit.J
 
 `fit.JsonlCallback(path, interval=1.0, kinds=..., fields={})` appends one JSON object per event (single O_APPEND write, safe across processes); plain evaluations at most every `interval` s per start, improvements and ends always. An in-memory sink like `events.append` only works with `parallel=False`.
 
+### Measurement noise (`fit.Noise`)
+
+One known noise model drives `fit.GaussianNll(noise)`, `fit.Condition(noise=)`, `fit.mcmc_*(noise=)`, `fit.augmented_*(noise=)`, `identify.fisher_information(noise=)` and `identify.validation_profile(noise=)`. Wherever a noise is taken, a plain sigma (float / Series per observable / DataFrame per point) means `Noise(absolute=sigma)`.
+
+```python
+noise = fit.Noise(
+    absolute={"x": 0.05, "y": 0.1},   # a: float, mapping/Series per observable, DataFrame per point
+    relative=0.1,                     # b, given like absolute
+    form="variance",                  # sigma² = a² + b²ŷ² (default, smooth at 0); "sd": sigma = a + b|ŷ|
+    lower_limit={"pERK": 0.05},       # detection limit (LoD); None for none
+    upper_limit=None,                 # saturation limit
+    censored=None,                    # bool DataFrame like the data; default: data <= lower / >= upper
+)
+fit.time_course(model, p0=p0, data=data, loss_fn=fit.GaussianNll(noise), minimizer=fit.LeastSquaresMinimizer())
+noise.sigma(prediction)               # sigma per entry, evaluated on a prediction
+```
+
+- sigma is evaluated on the **prediction**, never the data (works without data, e.g. for designs). Nothing is estimated (`fit.estimate_sigma` gives a data-based starting value).
+- NLL = Σ [½z² + log(sigma/a)] over observed entries (log term relative to the absolute part, 1 where a = 0; constant noise reproduces the old chi²/2 exactly) + Σ −log Φ(u) over censored entries, u = (L − ŷ)/sigma (lower) or (ŷ − U)/sigma (upper). Censored entries may be NaN in the data if marked in `censored`.
+- Least squares: residuals = standardised z (√(−2 log Φ) for censored entries) plus a second block sign(ŷ)·√(2 log(sigma/a)) for the log term, so Σr²/2 = NLL exactly; Jacobians by the chain rule from the prediction's sensitivities. Relative noise **without** an absolute part has no least-squares form: `TypeError`, use `LocalScipyMinimizer` (its gradient is dNLL/dŷ directly, adjoints included). The native compiled LM falls back to scipy for relative noise / limits.
+- `identify.fisher_information(..., noise=, variance_term=False)`: expected information, design rows `J/sigma(ŷ)` times √w for observables with detection limits (w = expected information of a censored normal, Tobit: 1 far from the limit, → 0 deep below it); `variance_term=True` adds rows √2·sigma'/sigma·J (exact Gaussian FIM for prediction-dependent sigma) and a last index level `term` ("mean"/"variance") to `design`.
+- Losses are called `loss_fn(prediction, data)` (as documented by `(y_pred, y_true)`); custom losses should follow this order.
+
 ### Several data sets (`fit.Condition`)
 
-`fit.Condition(data, *, y0=None, protocol=None, parameters=None, local=None, sigma=None)` is a data set plus its condition. `fit.Data` = Series | DataFrame | Condition | `{name: Series | DataFrame | Condition}`.
+`fit.Condition(data, *, y0=None, protocol=None, parameters=None, local=None, noise=None)` is a data set plus its condition. `fit.Data` = Series | DataFrame | Condition | `{name: Series | DataFrame | Condition}`.
 
-- `sigma` (scalar / per observable / per point): the condition's loss is `GaussianNll(sigma)`, overriding `loss_fn` (which then may be omitted).
+- `noise` (`fit.Noise`, or sigma: scalar / per observable / per point): the condition's loss is `GaussianNll(noise)`, overriding `loss_fn` (which then may be omitted).
 - `parameters`: fixed values in this condition (not fitted there); a parameter set by every condition can't be estimated (`ValueError`).
 - `local={"k1": "k1_mut"}`: in this condition model parameter `k1` takes the estimated value `k1_mut` (put `k1_mut` in `p0` / the fitted values like a parameter); condition-specific estimates.
 - `y0`: initial values of the condition; fitted initial values still override them. Function-level `y0` / `protocol` apply to conditions without their own.
@@ -158,7 +181,7 @@ fit.group_time_course(model, p0=starts, data=data, minimizer=..., callback=fit.J
 
 ## Fitting lab (`mxlpy.lab`)
 
-Guided, checkpointed pipeline: one model, one or several time-course data sets. `lab.FittingLab(model, data, run_dir, *, parameters=None, max_parameters=None, time_budget=None ("2h", "30min", seconds), observables=None ({col: lab.Observable(target, scale=False, offset=False)} or {col: target}), sigma=None ({data set: sigma}), bounds=None, variants=None ({name: fn(model) -> model}), runner=None, **settings)`; settings are `lab.LabConfig` fields (`n_starts=10`, `n_samples=20`, `spread=10`, `collinearity=0.1`, `rank_rtol=1e-3`, `significance=0.05`, `converged=0.5`, `max_hidden=3`, `hidden_layers=(4,)`, `structure_search=True`, `delay_stages=2`, `spline_knots=6`, `n_pull_fits=5`, `profile="all"|"flagged"`, `prediction_times=20`, `mcmc=False`, `seed=0`, `parallel=True`, `max_workers`).
+Guided, checkpointed pipeline: one model, one or several time-course data sets. `lab.FittingLab(model, data, run_dir, *, parameters=None, max_parameters=None, time_budget=None ("2h", "30min", seconds), observables=None ({col: lab.Observable(target, scale=False, offset=False)} or {col: target}), noise=None ({data set: sigma or {observable: sigma}}), bounds=None, variants=None ({name: fn(model) -> model}), runner=None, **settings)`; settings are `lab.LabConfig` fields (`n_starts=10`, `n_samples=20`, `spread=10`, `collinearity=0.1`, `rank_rtol=1e-3`, `significance=0.05`, `converged=0.5`, `max_hidden=3`, `hidden_layers=(4,)`, `structure_search=True`, `delay_stages=2`, `spline_knots=6`, `n_pull_fits=5`, `profile="all"|"flagged"`, `prediction_times=20`, `mcmc=False`, `seed=0`, `parallel=True`, `max_workers`).
 
 Steps (each returns a `lab.StepResult`: `passed`, `summary` (JSON-able), `proposal`, `messages`, `artifacts`, `duration`, `skipped`):
 
@@ -181,9 +204,9 @@ Web UI (`pip install "mxlpy[lab]"`, Starlette + uvicorn; prebuilt SvelteKit fron
 
 ## Bayesian posterior sampling (`fit.mcmc_*`)
 
-Sample the posterior of parameters (or initial conditions) instead of a point estimate, for credible intervals, parameter correlations and prediction uncertainty. `fit.mcmc_steady_state` / `fit.mcmc_time_course` / `fit.mcmc_protocol_time_course` take `(model, *, data, prior, sigma, ...)` and return `Result[McmcResult]`.
+Sample the posterior of parameters (or initial conditions) instead of a point estimate, for credible intervals, parameter correlations and prediction uncertainty. `fit.mcmc_steady_state` / `fit.mcmc_time_course` / `fit.mcmc_protocol_time_course` take `(model, *, data, prior, noise, ...)` and return `Result[McmcResult]`.
 
-- Likelihood: Gaussian on the **unscaled** data with known noise `sigma` (float; `pd.Series` per column / steady-state entry; `pd.DataFrame` per point). NaN data are ignored. No `loss_fn` / `standard_scale`.
+- Likelihood: Gaussian on the **unscaled** data with known `noise` (`fit.Noise` incl. relative part and detection limits, or sigma: float; `pd.Series` per column / steady-state entry; `pd.DataFrame` per point). NaN data are ignored. No `loss_fn` / `standard_scale`.
 - `prior`: `{name: Distribution}` from `mxlpy.distributions` (each has `log_pdf(x)` and `positive_support`, the `distributions.Prior` protocol). Its keys are the sampled names; every sampled name needs a prior.
 - Positive-support priors (`LogNormal`, `LogUniform`, `Beta`, `Uniform` with `lower_bound >= 0`) are sampled in log space; results are always in natural units.
 - `x0` (optional, subset of `prior`) is the chains' start, default the model's current values (e.g. pass `fit.best_pars`); chains start slightly jittered around it. A non-finite posterior at `x0` returns an `Err`.
@@ -197,7 +220,7 @@ from mxlpy.distributions import LogNormal
 res = fit.mcmc_time_course(
     model, data=df,
     prior={"k1": LogNormal(0, 1), "k2": LogNormal(0, 1)},
-    sigma=0.05, n_samples=2000, n_chains=4, seed=0,
+    noise=0.05, n_samples=2000, n_chains=4, seed=0,
 ).unwrap_or_err()
 
 res.chains            # (n_chains, n_samples, n_params), names in res.parameter_names

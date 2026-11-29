@@ -540,7 +540,7 @@ def _check_args(
     y0: dict[str, float] | None,
 ) -> None:
     if not is_likelihood(condition_losses(data, loss_fn)):
-        msg = "Model selection needs a likelihood loss like fit.GaussianNll(sigma), or a sigma for every condition"
+        msg = "Model selection needs a likelihood loss like fit.GaussianNll(noise), or a noise for every condition"
         raise ValueError(msg)
     if n_starts < 0:
         msg = f"n_starts can't be negative, got {n_starts}"
@@ -745,7 +745,7 @@ def run[M: _Model](
         keep their values in the model. Names in none of the base model and
         the models with one switch on raise an error (typos)
     loss_fn
-        A likelihood loss, e.g. `fit.GaussianNll(sigma)`, whose negative is
+        A likelihood loss, e.g. `fit.GaussianNll(noise)`, whose negative is
         the log-likelihood of the criteria
     criterion
         `aic`, `aicc` (default), `bic` or `lrt` (likelihood-ratio tests,
@@ -823,7 +823,7 @@ def run[M: _Model](
         ... )
         >>> selection = select.run(
         ...     space, data, {"k1": LogUniform(1e-2, 1e2), "k_fb": LogUniform(1e-2, 1e2)},
-        ...     loss_fn=fit.GaussianNll(sigma=0.05), criterion="aicc",
+        ...     loss_fn=fit.GaussianNll(0.05), criterion="aicc",
         ... )
         >>> selection.table
         >>> selection.best_model
@@ -968,7 +968,7 @@ def compare[M: _Model](
         random starts are drawn from, or a fixed start value. Each model
         estimates those of them it has; names no model has raise an error
     loss_fn
-        A likelihood loss, e.g. `fit.GaussianNll(sigma)`
+        A likelihood loss, e.g. `fit.GaussianNll(noise)`
     criterion
         `aic`, `aicc` (default) or `bic`
     n_starts
@@ -981,7 +981,7 @@ def compare[M: _Model](
         >>> selection = select.compare(
         ...     {"base": m0, "+feedback": m1}, data,
         ...     {"k1": LogUniform(1e-2, 1e2), "k_fb": LogUniform(1e-2, 1e2)},
-        ...     loss_fn=fit.GaussianNll(sigma=0.05), criterion="bic",
+        ...     loss_fn=fit.GaussianNll(0.05), criterion="bic",
         ... )
         >>> selection.table
 

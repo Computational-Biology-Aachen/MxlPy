@@ -149,7 +149,7 @@ def _sample(**kwargs: object) -> McmcResult:
     settings: dict = {
         "data": _data(),
         "prior": _PRIOR,
-        "sigma": 0.05,
+        "noise": 0.05,
         "n_samples": 500,
         "n_chains": 2,
         "seed": 0,
@@ -212,7 +212,7 @@ def test_linear_priors_can_be_negative() -> None:
         model,
         data=_data(),
         prior={"offset": Normal(0, 1)},
-        sigma=0.05,
+        noise=0.05,
         n_samples=300,
         n_chains=1,
         seed=0,
@@ -229,7 +229,7 @@ def test_missing_data_is_ignored() -> None:
 
 
 def test_per_column_sigma() -> None:
-    res = _sample(sigma=pd.Series({"x": 0.05}), n_samples=50)
+    res = _sample(noise=pd.Series({"x": 0.05}), n_samples=50)
     np.testing.assert_allclose(res.chains, _sample(n_samples=50).chains)
 
 
@@ -239,7 +239,7 @@ def test_steady_state() -> None:
         _model(),
         data=pd.Series({"x": 2.0}),
         prior={"k_in": LogNormal(0, 1)},
-        sigma=0.1,
+        noise=0.1,
         n_samples=500,
         n_chains=2,
         seed=0,
@@ -262,7 +262,7 @@ def test_protocol_time_course() -> None:
         data=data,
         protocol=protocol,
         prior={"k_out": LogNormal(0, 1)},
-        sigma=0.05,
+        noise=0.05,
         n_samples=300,
         n_chains=1,
         seed=0,
@@ -280,14 +280,14 @@ def test_protocol_time_course() -> None:
         ({"x0": {"k_other": 1.0}}, "without a prior"),
         ({"prior": {"nope": LogNormal(0, 1)}}, "neither a parameter nor a variable"),
         ({"x0": {"k_in": -1.0}}, "starting point isn't finite"),
-        ({"sigma": 0.0}, "sigma has to be positive"),
+        ({"noise": 0.0}, "sigma has to be positive"),
     ],
 )
 def test_invalid_input_is_an_err(kwargs: dict, match: str) -> None:
     settings: dict = {
         "data": _data(),
         "prior": _PRIOR,
-        "sigma": 0.05,
+        "noise": 0.05,
         "n_samples": 10,
         "n_chains": 1,
         "parallel": False,
@@ -329,7 +329,7 @@ def test_protocol_data_between_protocol_steps() -> None:
         data=data,
         protocol=protocol,
         prior={"k_out": LogNormal(0, 1)},
-        sigma=0.05,
+        noise=0.05,
         n_samples=50,
         n_chains=1,
         seed=0,
@@ -346,7 +346,7 @@ def test_protocol_data_between_protocol_steps() -> None:
         # A data column the model doesn't have
         ({"rename": {"x": "unknown"}}, {}, "isn't finite"),
         # Per-point sigma for steady-state data
-        ({"steady_state": True}, {"sigma": pd.DataFrame({"x": [0.1]})}, "time course"),
+        ({"steady_state": True}, {"noise": pd.DataFrame({"x": [0.1]})}, "time course"),
     ],
 )
 def test_more_invalid_input_is_an_err(
@@ -357,7 +357,7 @@ def test_more_invalid_input_is_an_err(
         data = data.rename(columns=rename)
     settings: dict = {
         "prior": {"k_in": LogNormal(0, 1)},
-        "sigma": 0.05,
+        "noise": 0.05,
         "n_samples": 10,
         "n_chains": 1,
         "parallel": False,
@@ -388,7 +388,7 @@ def test_linear_parameters_at_zero_do_not_warn() -> None:
             model,
             data=_data(),
             prior={"offset": Normal(0, 1)},
-            sigma=0.05,
+            noise=0.05,
             n_samples=5,
             n_chains=1,
             seed=0,

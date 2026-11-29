@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.fit._gradient import Transform
-    from mxlpy.fit.losses import Sigma
+    from mxlpy.fit.losses import NoiseLike
     from mxlpy.minimizers.abstract import Bounds, LossFn
     from mxlpy.runners import SteadyStateRunner
 
@@ -104,14 +104,14 @@ class Condition:
         (key) takes the value of the estimated name (value), e.g.
         `{"k1": "k1_mut"}` estimates `k1` separately for a mutant. The name
         has to be estimated (in `p0` / the fitted values) like a parameter
-    sigma
-        Standard deviation of the measurement noise (scalar, per observable
-        or per data point). If set, the condition's loss is
-        `GaussianNll(sigma)`, regardless of the function's `loss_fn`
+    noise
+        Measurement noise: a `fit.Noise` or a standard deviation (scalar,
+        per observable or per data point). If set, the condition's loss is
+        `GaussianNll(noise)`, regardless of the function's `loss_fn`
 
     Examples
     --------
-        >>> fit.Condition(df_inhibited, parameters={"I": 10.0}, sigma=0.05)
+        >>> fit.Condition(df_inhibited, parameters={"I": 10.0}, noise=0.05)
         >>> fit.Condition(df_mutant, local={"k1": "k1_mut"})
 
     """
@@ -122,14 +122,21 @@ class Condition:
     protocol: pd.DataFrame | None = None
     parameters: Mapping[str, float] | None = None
     local: Mapping[str, str] | None = None
-    sigma: Sigma | None = None
+    noise: NoiseLike | None = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle, also of conditions from before `sigma` became `noise`."""
+        if "sigma" in state:
+            state = dict(state)
+            state["noise"] = state.pop("sigma")
+        self.__dict__.update(state)
 
     def loss(self, loss_fn: LossFn | None) -> LossFn:
-        """Loss of the condition: `GaussianNll(sigma)` if it has a sigma, else `loss_fn`."""
-        if self.sigma is not None:
-            return GaussianNll(self.sigma)
+        """Loss of the condition: `GaussianNll(noise)` if it has a noise, else `loss_fn`."""
+        if self.noise is not None:
+            return GaussianNll(self.noise)
         if loss_fn is None:
-            msg = "Pass loss_fn, or a sigma for every condition"
+            msg = "Pass loss_fn, or a noise for every condition"
             raise ValueError(msg)
         return loss_fn
 
@@ -375,8 +382,8 @@ class _Settings[M: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuild
         # The standard deviation of fewer than two data points is undefined.
         # Likelihoods compare in data units, as their sigma is in data units
         if self.scaled:
-            return self.loss_fn(self.data_scaled, (prediction - self.mean) / self.scale)
-        return self.loss_fn(self.data, prediction)
+            return self.loss_fn((prediction - self.mean) / self.scale, self.data_scaled)
+        return self.loss_fn(prediction, self.data)
 
 
 @dataclass

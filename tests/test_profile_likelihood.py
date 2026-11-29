@@ -160,7 +160,7 @@ def test_time_course_matches_wald_intervals() -> None:
     pl = identify.profile_likelihood(
         _decay(), data, res, loss_fn=fit.GaussianNll(SIGMA)
     )
-    wald = identify.fisher_information(_decay(), data, res, sigma=SIGMA).wald_ci()
+    wald = identify.fisher_information(_decay(), data, res, noise=SIGMA).wald_ci()
     ci = pl.ci
     assert list(ci.columns) == ["value", "lower", "upper", "identifiability"]
     assert (ci["identifiability"] == "identifiable").all()

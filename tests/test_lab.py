@@ -240,7 +240,7 @@ def test_inputs_are_checked(tmp_path: Path) -> None:
     with pytest.raises(TypeError, match="time courses"):
         run.step0_setup()
     with pytest.raises(KeyError, match="unknown data sets"):
-        lab.FittingLab(_decay(), _data(_decay(), 4), tmp_path / "c", sigma={"x": 1.0})
+        lab.FittingLab(_decay(), _data(_decay(), 4), tmp_path / "c", noise={"x": 1.0})
     with pytest.raises(FileNotFoundError):
         lab.FittingLab.resume(tmp_path / "missing")
 

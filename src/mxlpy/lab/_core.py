@@ -112,7 +112,7 @@ def parse_duration(value: str | float | None) -> float | None:
 
 
 _STEP_SETTINGS: dict[str, tuple[str, ...]] = {
-    "setup": ("parameters", "observables", "sigma"),
+    "setup": ("parameters", "observables", "noise"),
     "parameters": (
         "max_parameters",
         "time_budget",
@@ -168,8 +168,9 @@ class LabConfig:
         parameters and starts; None for no limit
     observables
         How data columns that aren't model outputs are computed
-    sigma
-        Measurement noise per data set (scalar or per observable), estimated
+    noise
+        Measurement noise per data set (standard deviation, scalar or per
+        observable), estimated
         from the data where missing (and not given by a `fit.Condition`)
     bounds
         Bounds of estimated values
@@ -224,7 +225,7 @@ class LabConfig:
     max_parameters: int | None = None
     time_budget: float | None = None
     observables: dict[str, Observable] = field(default_factory=dict)
-    sigma: dict[str, Any] = field(default_factory=dict)
+    noise: dict[str, Any] = field(default_factory=dict)
     bounds: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
     spread: float = 10.0
     n_samples: int = 20
@@ -264,6 +265,8 @@ class LabConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> LabConfig:
         """Restore a config written by `to_dict`."""
         values = dict(data)
+        if "sigma" in values:  # run directories written before the rename
+            values["noise"] = values.pop("sigma")
         values["observables"] = {
             k: Observable(**v) for k, v in values.get("observables", {}).items()
         }

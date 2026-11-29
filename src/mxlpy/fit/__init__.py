@@ -60,7 +60,7 @@ penalty on the corrections, then optionally jointly.
 Bayesian posterior sampling (MCMC)
 ----------------------------------
 Instead of a point estimate, sample the posterior distribution of the
-parameters given the data, a Gaussian measurement noise `sigma` and a prior
+parameters given the data, a known measurement `noise` and a prior
 per parameter, e.g. for credible intervals.
 
 - `mcmc_steady_state`
@@ -104,8 +104,12 @@ missing dynamics).
 Loss functions
 --------------
 - rmse, mean_squared, mae, ... (heuristic, compared after standard scaling)
-- GaussianNll: negative log-likelihood of Gaussian noise with known sigma,
+- GaussianNll: negative log-likelihood of known Gaussian measurement noise,
   making fits maximum-likelihood (or, with a `prior`, MAP) estimates
+- Noise: the measurement noise model, sigma from an absolute and a relative
+  part (evaluated on the prediction) plus detection limits (censored data).
+  The same object drives `GaussianNll`, `Condition(noise=)`, `mcmc_*(noise=)`
+  and `identify.fisher_information(noise=)`
 
 """
 
@@ -166,7 +170,8 @@ from .callbacks import Callback, FitEvent, JsonlCallback
 from .diagnostics import check_residuals, chi2_test, estimate_sigma
 from .losses import (
     GaussianNll,
-    Sigma,
+    Noise,
+    NoiseLike,
     cosine_similarity,
     mae,
     mean,
@@ -211,8 +216,9 @@ __all__: list[str] = [
     "OptimisationState",
     "Penalty",
     "PriorPenalty",
+    "Noise",
+    "NoiseLike",
     "Residual",
-    "Sigma",
     "augmented_protocol_time_course",
     "augmented_time_course",
     "carousel_protocol_time_course",

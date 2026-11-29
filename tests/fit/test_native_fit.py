@@ -357,7 +357,7 @@ def _noisy_data() -> pd.DataFrame:
 
 def test_gaussian_nll_per_observable_sigma(caplog: pytest.LogCaptureFixture) -> None:
     data = _noisy_data()
-    loss = fit.GaussianNll(sigma=pd.Series({"x": 0.01, "y": 0.05}))
+    loss = fit.GaussianNll(pd.Series({"x": 0.01, "y": 0.05}))
     native = _fit(caplog, data=data, loss_fn=loss, transform="log")
     _assert_native(caplog)
     scipy = fit.time_course(
@@ -382,6 +382,13 @@ def test_gaussian_nll_per_point_sigma_falls_back(
     sigma = pd.DataFrame(0.02, index=data.index, columns=data.columns)
     res = _fit(caplog, data=data, loss_fn=fit.GaussianNll(sigma), transform="log")
     assert "sigma per data point" in caplog.text
+    assert np.isfinite(res.loss)
+
+
+def test_relative_noise_falls_back(caplog: pytest.LogCaptureFixture) -> None:
+    loss = fit.GaussianNll(fit.Noise(absolute=0.01, relative=0.05))
+    res = _fit(caplog, data=_noisy_data(), loss_fn=loss, transform="log")
+    assert "relative noise and detection limits can't be compiled" in caplog.text
     assert np.isfinite(res.loss)
 
 

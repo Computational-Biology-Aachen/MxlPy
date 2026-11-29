@@ -246,8 +246,9 @@ class FittingLab:
     observables
         How data columns that aren't model outputs are computed:
         `{column: Observable(...)}` or `{column: target}`
-    sigma
-        Measurement noise per data set, estimated where missing
+    noise
+        Measurement noise (standard deviation) per data set: a number or
+        `{observable: number}`, estimated where missing
     bounds
         Bounds of estimated values
     variants
@@ -269,15 +270,15 @@ class FittingLab:
         max_parameters: int | None = None,
         time_budget: str | float | None = None,
         observables: Mapping[str, Observable | str] | None = None,
-        sigma: Mapping[str, Any] | None = None,
+        noise: Mapping[str, Any] | None = None,
         bounds: Mapping[str, tuple[float | None, float | None]] | None = None,
         variants: Mapping[str, Callable[[Any], Any]] | None = None,
         runner: Any | None = None,
         **settings: Any,
     ) -> None:
         conditions = as_conditions(data)
-        if sigma and (unknown := sorted(set(sigma) - set(conditions))):
-            msg = f"sigma of unknown data sets {unknown}"
+        if noise and (unknown := sorted(set(noise) - set(conditions))):
+            msg = f"noise of unknown data sets {unknown}"
             raise KeyError(msg)
         config = LabConfig(
             parameters=None if parameters is None else list(parameters),
@@ -287,7 +288,7 @@ class FittingLab:
                 k: Observable(v) if isinstance(v, str) else v
                 for k, v in (observables or {}).items()
             },
-            sigma=dict(sigma or {}),
+            noise=dict(noise or {}),
             bounds={k: tuple(v) for k, v in (bounds or {}).items()},  # type: ignore[misc]
             **settings,
         )

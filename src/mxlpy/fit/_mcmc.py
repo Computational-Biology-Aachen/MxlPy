@@ -3,7 +3,7 @@
 """Bayesian posterior sampling of model parameters by MCMC.
 
 The log posterior is a Gaussian log likelihood of the (unscaled) data with a
-given noise level `sigma`, plus the log density of each parameter's prior.
+known measurement noise `noise` (`fit.Noise` or a sigma), plus the log density of each parameter's prior.
 Parameters whose prior lives on (0, inf) are sampled as their logarithm, which
 mixes much better across orders of magnitude; all results are reported in
 natural units.
@@ -27,7 +27,7 @@ from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit import losses
 from mxlpy.fit._single import _check_y0
 from mxlpy.fit.abstract import _Settings, _split_p0
-from mxlpy.fit.losses import Sigma, _sigma_array
+from mxlpy.fit.losses import NoiseLike, _bind_noise, as_noise
 from mxlpy.fit.residuals import _apply_updates
 from mxlpy.parallel import parallelise
 from mxlpy.runners import DynamicRunner, SteadyStateRunner, default_runner
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from mxlpy.distributions import Prior
     from mxlpy.fit.abstract import PostprocessFn
+    from mxlpy.fit.losses import _BoundNoise
     from mxlpy.plot import FigAxs
     from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 
@@ -49,7 +50,6 @@ __all__ = [
     "McmcChain",
     "McmcResult",
     "McmcSampler",
-    "Sigma",
     "mcmc_protocol_time_course",
     "mcmc_steady_state",
     "mcmc_time_course",
@@ -362,10 +362,7 @@ class _Posterior:
     names: list[str]
     priors: list[Prior]
     log_scaled: NDArray[np.bool_]
-    observed: NDArray[np.bool_]
-    data: Array
-    inv_sigma: Array
-    log_norm: float
+    noise: _BoundNoise
 
     def to_natural(self, z: Array) -> Array:
         theta = np.array(z, dtype=float)
@@ -403,10 +400,12 @@ class _Posterior:
             pred = prediction.reindex(index=data.index, columns=data.columns).to_numpy(
                 dtype=float
             )
-        residual = (pred - self.data)[self.observed] * self.inv_sigma[self.observed]
-        if not np.isfinite(residual).all():
+        pred = pred.ravel()[self.noise.observed]
+        if not np.isfinite(pred).all():
             return -np.inf
-        return self.log_norm - 0.5 * float(np.sum(residual**2))
+        noise = self.noise.select(self.noise.observed)
+        value = noise.log_likelihood(pred)
+        return value if np.isfinite(value) else -np.inf
 
     def log_posterior(self, theta: Array) -> float:
         if not np.isfinite(lp := self.log_prior(theta)):
@@ -425,25 +424,15 @@ def _make_posterior(
     settings: _Settings[Any],
     simulate: Callable[[_Settings[Any]], Result[Any]],
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
 ) -> _Posterior:
-    data = settings.data
-    values = data.to_numpy(dtype=float)
-    observed = np.isfinite(values)
-    sigma_values = _sigma_array(sigma, data)
     return _Posterior(
         settings=settings,
         simulate=simulate,
         names=list(prior),
         priors=list(prior.values()),
         log_scaled=np.array([p.positive_support for p in prior.values()]),
-        observed=observed,
-        data=values,
-        inv_sigma=np.where(observed, 1 / np.where(observed, sigma_values, 1.0), 0.0),
-        log_norm=float(
-            -np.sum(np.log(sigma_values[observed]))
-            - 0.5 * observed.sum() * np.log(2 * np.pi)
-        ),
+        noise=_bind_noise(as_noise(noise), settings.data),
     )
 
 
@@ -473,7 +462,7 @@ def _sample(
     simulate: Callable[[_Settings[Any]], Result[Any]],
     *,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     x0: dict[str, float] | None,
     n_samples: int,
     n_chains: int,
@@ -502,7 +491,7 @@ def _sample(
         )
 
     try:
-        posterior = _make_posterior(settings, simulate, prior, sigma)
+        posterior = _make_posterior(settings, simulate, prior, noise)
         z0 = posterior.to_sampling(theta0)
         start_density = posterior(z0)
     except Exception as e:  # noqa: BLE001
@@ -603,7 +592,7 @@ def mcmc_steady_state(
     *,
     data: pd.Series,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -625,7 +614,7 @@ def mcmc_steady_state(
     *,
     data: pd.Series,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -647,7 +636,7 @@ def mcmc_steady_state(
     *,
     data: pd.Series,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -667,7 +656,7 @@ def mcmc_steady_state[M: _Model](
     *,
     data: pd.Series,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -692,10 +681,11 @@ def mcmc_steady_state[M: _Model](
     prior
         Prior distribution of every sampled parameter (or variable), e.g.
         `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    sigma
-        Standard deviation of the Gaussian measurement noise: one for all data,
-        a Series per column (time courses) or entry (steady states), or a
-        DataFrame per data point
+    noise
+        Measurement noise: a `fit.Noise` (absolute and relative parts,
+        detection limits) or the standard deviation of the Gaussian noise:
+        one for all data, a Series per column (time courses) or entry
+        (steady states), or a DataFrame per data point
     n_samples
         Number of samples per chain, after the sampler's warm-up
     n_chains
@@ -742,7 +732,7 @@ def mcmc_steady_state[M: _Model](
         ),
         _simulate_steady_state,
         prior=prior,
-        sigma=sigma,
+        noise=noise,
         x0=x0,
         n_samples=n_samples,
         n_chains=n_chains,
@@ -759,7 +749,7 @@ def mcmc_time_course[M: KineticModelBuilder | OdeModelBuilder](
     *,
     data: pd.DataFrame,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -781,7 +771,7 @@ def mcmc_time_course[M: KineticModelBuilder | OdeModelBuilder](
         ...     model,
         ...     data=data,
         ...     prior={"k1": LogNormal(0, 1)},
-        ...     sigma=0.1,
+        ...     noise=0.1,
         ... ).unwrap_or_err()
         >>> res.credible_intervals()
 
@@ -794,10 +784,11 @@ def mcmc_time_course[M: KineticModelBuilder | OdeModelBuilder](
     prior
         Prior distribution of every sampled parameter (or variable), e.g.
         `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    sigma
-        Standard deviation of the Gaussian measurement noise: one for all data,
-        a Series per column (time courses) or entry (steady states), or a
-        DataFrame per data point
+    noise
+        Measurement noise: a `fit.Noise` (absolute and relative parts,
+        detection limits) or the standard deviation of the Gaussian noise:
+        one for all data, a Series per column (time courses) or entry
+        (steady states), or a DataFrame per data point
     n_samples
         Number of samples per chain, after the sampler's warm-up
     n_chains
@@ -843,7 +834,7 @@ def mcmc_time_course[M: KineticModelBuilder | OdeModelBuilder](
         ),
         _simulate_time_course,
         prior=prior,
-        sigma=sigma,
+        noise=noise,
         x0=x0,
         n_samples=n_samples,
         n_chains=n_chains,
@@ -861,7 +852,7 @@ def mcmc_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
     data: pd.DataFrame,
     protocol: pd.DataFrame,
     prior: Mapping[str, Prior],
-    sigma: Sigma,
+    noise: NoiseLike,
     n_samples: int = 1000,
     n_chains: int = 4,
     sampler: McmcSampler | None = None,
@@ -890,10 +881,11 @@ def mcmc_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
     prior
         Prior distribution of every sampled parameter (or variable), e.g.
         `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    sigma
-        Standard deviation of the Gaussian measurement noise: one for all data,
-        a Series per column (time courses) or entry (steady states), or a
-        DataFrame per data point
+    noise
+        Measurement noise: a `fit.Noise` (absolute and relative parts,
+        detection limits) or the standard deviation of the Gaussian noise:
+        one for all data, a Series per column (time courses) or entry
+        (steady states), or a DataFrame per data point
     n_samples
         Number of samples per chain, after the sampler's warm-up
     n_chains
@@ -939,7 +931,7 @@ def mcmc_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
         ),
         _simulate_protocol_time_course,
         prior=prior,
-        sigma=sigma,
+        noise=noise,
         x0=x0,
         n_samples=n_samples,
         n_chains=n_chains,

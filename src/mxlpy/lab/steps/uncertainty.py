@@ -110,7 +110,7 @@ def run(state: LabState) -> StepResult:
                 current.model,
                 data=cast(pd.DataFrame, cond.data),
                 prior=_priors(current),
-                sigma=cond.sigma if cond.sigma is not None else 1.0,
+                noise=cond.noise if cond.noise is not None else 1.0,
                 n_samples=config.mcmc_samples,
                 x0=dict(current.estimates),
                 y0=dict(cond.y0) if cond.y0 else None,

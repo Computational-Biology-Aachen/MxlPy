@@ -43,9 +43,9 @@ def _data(seed: int, *, k2: float = 2.0, x0: float = 2.0) -> pd.DataFrame:
 @pytest.fixture(scope="module")
 def conditions() -> dict[str, fit.Condition]:
     return {
-        "low": fit.Condition(_data(1, k2=1.0), parameters={"k2": 1.0}, sigma=SIGMA),
+        "low": fit.Condition(_data(1, k2=1.0), parameters={"k2": 1.0}, noise=SIGMA),
         "high": fit.Condition(
-            _data(2, k2=4.0, x0=3.0), parameters={"k2": 4.0}, y0={"x": 3.0}, sigma=SIGMA
+            _data(2, k2=4.0, x0=3.0), parameters={"k2": 4.0}, y0={"x": 3.0}, noise=SIGMA
         ),
     }
 
@@ -68,18 +68,18 @@ def test_as_conditions_forms() -> None:
 
 def test_condition_loss() -> None:
     assert isinstance(
-        fit.Condition(_data(0), sigma=0.1).loss(fit.rmse), fit.GaussianNll
+        fit.Condition(_data(0), noise=0.1).loss(fit.rmse), fit.GaussianNll
     )
     assert fit.Condition(_data(0)).loss(fit.rmse) is fit.rmse
-    with pytest.raises(ValueError, match="sigma for every condition"):
+    with pytest.raises(ValueError, match="noise for every condition"):
         fit.Condition(_data(0)).loss(None)
 
 
 def test_fisher_information_of_copies_adds_up() -> None:
     df = _data(0)
     pars = {"k1": 0.5, "k2": 2.0}
-    one = identify.fisher_information(_decay(), df, pars, sigma=SIGMA)
-    two = identify.fisher_information(_decay(), {"a": df, "b": df}, pars, sigma=SIGMA)
+    one = identify.fisher_information(_decay(), df, pars, noise=SIGMA)
+    two = identify.fisher_information(_decay(), {"a": df, "b": df}, pars, noise=SIGMA)
     np.testing.assert_allclose(two.matrix, 2 * one.matrix, rtol=1e-8)
     assert two.design.index.names == ["condition", "time", "observable"]
     assert set(two.design.index.get_level_values("condition")) == {"a", "b"}
@@ -94,7 +94,7 @@ def test_fisher_information_condition_parameters(
     with pytest.raises(ValueError, match="all data sets or for none"):
         identify.fisher_information(
             _decay(),
-            {"a": _data(0), "b": fit.Condition(_data(1), sigma=SIGMA)},
+            {"a": _data(0), "b": fit.Condition(_data(1), noise=SIGMA)},
             {"k1": 0.5},
         )
 
@@ -145,14 +145,14 @@ def test_unknown_condition_parameters_raise() -> None:
     with pytest.raises(ValueError, match="unknown parameters"):
         identify.profile_likelihood(
             _decay(),
-            {"a": fit.Condition(_data(0), parameters={"nope": 1.0}, sigma=SIGMA)},
+            {"a": fit.Condition(_data(0), parameters={"nope": 1.0}, noise=SIGMA)},
             {"k1": 0.5},
             parallel=False,
         )
 
 
 def test_missing_loss_raises() -> None:
-    with pytest.raises(ValueError, match="sigma for every condition"):
+    with pytest.raises(ValueError, match="noise for every condition"):
         identify.profile_likelihood(
             _decay(), {"a": _data(0), "b": _data(1)}, {"k1": 0.5}, parallel=False
         )
@@ -199,8 +199,8 @@ def test_select_compare_with_conditions(conditions: dict[str, fit.Condition]) ->
 
 def test_local_estimates_differ_per_condition() -> None:
     conds = {
-        "wt": fit.Condition(_data(1), sigma=SIGMA),
-        "mut": fit.Condition(_data(2, k2=4.0), local={"k2": "k2_mut"}, sigma=SIGMA),
+        "wt": fit.Condition(_data(1), noise=SIGMA),
+        "mut": fit.Condition(_data(2, k2=4.0), local={"k2": "k2_mut"}, noise=SIGMA),
     }
     fim = identify.fisher_information(
         _decay(), conds, {"k1": 0.5, "k2": 2.0, "k2_mut": 4.0}
@@ -220,8 +220,8 @@ def test_local_estimates_differ_per_condition() -> None:
 
 def test_local_names_have_to_be_estimated() -> None:
     conds = {
-        "wt": fit.Condition(_data(1), sigma=SIGMA),
-        "mut": fit.Condition(_data(2), local={"k2": "k2_mut"}, sigma=SIGMA),
+        "wt": fit.Condition(_data(1), noise=SIGMA),
+        "mut": fit.Condition(_data(2), local={"k2": "k2_mut"}, noise=SIGMA),
     }
     with pytest.raises(ValueError, match="aren't estimated"):
         identify.profile_likelihood(_decay(), conds, {"k1": 0.5}, parallel=False)

@@ -32,7 +32,13 @@ from mxlpy.fit.abstract import (
     without_weights,
 )
 from mxlpy.fit.callbacks import failed, failure_message, finished, tagged, tracked
-from mxlpy.fit.losses import GaussianNll, _is_likelihood, _sigma_array
+from mxlpy.fit.losses import (
+    GaussianNll,
+    _bind_noise,
+    _is_likelihood,
+    _merge_noise,
+    as_noise,
+)
 from mxlpy.fit.penalties import collect_penalties, fix_penalties, penalised
 from mxlpy.minimizers.abstract import OptimisationState
 from mxlpy.runners import default_runner, precompile
@@ -162,9 +168,16 @@ def _no_loss(updates: dict[str, float]) -> float:  # noqa: ARG001
     return math.nan
 
 
-def _is_squares(loss_fn: LossFn) -> bool:
+def _is_squares(loss_fn: LossFn, data: pd.Series | pd.DataFrame) -> bool:
     """Whether a loss is a sum of squares (residual vectors for least squares)."""
-    return isinstance(loss_fn, GaussianNll) or loss_fn is losses.mean_squared
+    if isinstance(loss_fn, GaussianNll):
+        return _bind_noise(as_noise(loss_fn.noise), data).has_squares
+    return loss_fn is losses.mean_squared
+
+
+def _has_no_squares(loss_fn: LossFn, data: pd.Series | pd.DataFrame) -> bool:
+    """Whether a likelihood has no least-squares form (relative noise only)."""
+    return isinstance(loss_fn, GaussianNll) and not _is_squares(loss_fn, data)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -669,16 +682,17 @@ class _Problem:
         ):
             return None
         data = part.data
-        sigma_values = _sigma_array(part.loss_fn.sigma, data)
+        noise = as_noise(part.loss_fn.noise)
         if isinstance(data, pd.Series):
             if prediction.time is not None or (
                 target in data.index and np.isfinite(data[target])
             ):
                 return None
-            sigma = pd.Series(sigma_values, index=data.index, dtype=float)
             merged = data.copy()
-            merged[target], sigma[target] = constraint.z, constraint.sigma
-            return merged, GaussianNll(sigma)
+            merged[target] = constraint.z
+            return merged, GaussianNll(
+                _merge_noise(noise, data, merged, {target: constraint.sigma})
+            )
         time = prediction.time
         if time is None:
             return None
@@ -689,18 +703,16 @@ class _Problem:
             measured = np.asarray(data.loc[[time], target], dtype=float)
             if np.isfinite(measured).any():
                 return None
-        sigma = pd.DataFrame(sigma_values, index=data.index, columns=data.columns)
         merged = data.copy()
         if target not in merged.columns:
             merged[target] = np.nan
-            sigma[target] = np.nan
         if time not in merged.index:
             merged.loc[time] = np.nan
-            sigma.loc[time] = np.nan
-            merged, sigma = merged.sort_index(), sigma.sort_index()
+            merged = merged.sort_index(kind="mergesort")
         merged.loc[time, target] = constraint.z
-        sigma.loc[time, target] = constraint.sigma
-        return merged, GaussianNll(sigma)
+        return merged, GaussianNll(
+            _merge_noise(noise, data, merged, {(time, target): constraint.sigma})
+        )
 
     def fit_constrained(
         self,
@@ -803,7 +815,7 @@ class _Problem:
 
 
 def condition_losses(data: Data, loss_fn: LossFn | None) -> list[LossFn]:
-    """The loss of every data set: its `GaussianNll` if it has a sigma, else `loss_fn`."""
+    """The loss of every data set: its `GaussianNll` if it has a noise, else `loss_fn`."""
     return [c.loss(loss_fn) for c in as_conditions(data).values()]
 
 
@@ -818,7 +830,7 @@ def likelihood_threshold(
     """Likelihood-ratio threshold `chi2.ppf(alpha, df) / 2` of likelihood losses."""
     if not is_likelihood(losses):
         msg = (
-            f"{what} need a likelihood loss like fit.GaussianNll (or a sigma for "
+            f"{what} need a likelihood loss like fit.GaussianNll (or a noise for "
             "every condition), pass threshold= for other losses"
         )
         raise ValueError(msg)
@@ -898,18 +910,21 @@ def pick_minimizer(
 ) -> MinimizerProtocol:
     """Least squares by default, quasi-Newton if residual vectors can't be stacked.
 
-    Joint residual vectors need sum-of-squares losses.
+    Joint residual vectors need sum-of-squares losses, and likelihoods of
+    purely relative noise have no residual vectors at all.
     """
     joint = len(parts) > 1 or any(p.local for p in parts)
-    squares = all(_is_squares(p.loss_fn) for p in parts)
+    squares = all(_is_squares(p.loss_fn, p.data) for p in parts)
     if minimizer is None:
-        if joint and not squares:
+        if (joint and not squares) or any(
+            _has_no_squares(p.loss_fn, p.data) for p in parts
+        ):
             return fit.LocalScipyMinimizer()
         return fit.LeastSquaresMinimizer()
     if joint and not squares and isinstance(minimizer, fit.LeastSquaresMinimizer):
         msg = (
             "LeastSquaresMinimizer fits several data sets only with sum-of-squares "
-            "losses (GaussianNll, mean_squared or a sigma per condition); use "
+            "losses (GaussianNll, mean_squared or a noise per condition); use "
             "LocalScipyMinimizer for others"
         )
         raise ValueError(msg)

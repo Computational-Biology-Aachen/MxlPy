@@ -19,7 +19,7 @@ The correction penalty is `correction_penalty * Σ (Δ / s)²` over the data
 time points, Δ the contribution of a block to a target and s the RMS of the
 target's mechanistic value: zero-valued pseudo-observations of the
 contributions under the same Gaussian likelihood as the data
-(`GaussianNll(sigma)`).
+(`GaussianNll(noise)`).
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from mxlpy.distributions import Normal
 from mxlpy.fit._joint import joint_protocol_time_course, joint_time_course
 from mxlpy.fit.abstract import Condition, FitSettings, as_conditions
 from mxlpy.fit.callbacks import Callback, tagged
-from mxlpy.fit.losses import GaussianNll
+from mxlpy.fit.losses import GaussianNll, Noise, NoiseLike, _merge_noise, as_noise
 from mxlpy.fit.penalties import PriorPenalty
 from mxlpy.fit.residuals import predicted
 from mxlpy.minimizers._scipy import LocalScipyMinimizer
@@ -64,7 +64,6 @@ __all__ = [
 ]
 
 type _Model = KineticModelBuilder | OdeModelBuilder
-type Sigma = float | pd.Series | pd.DataFrame
 
 
 @dataclass(kw_only=True)
@@ -230,23 +229,15 @@ def _local_h0(model: _Model, blocks: Sequence[str], name: str) -> dict[str, floa
     return out
 
 
-def _sigma_of(
-    sigma: Sigma | Mapping[str, Any], name: str, data_sets: Mapping[str, Any]
-) -> Sigma:
-    """Sigma of one data set: a mapping by data set name, or one for all."""
-    if isinstance(sigma, Mapping) and not isinstance(sigma, pd.Series):
-        if set(sigma) <= set(data_sets):
-            return cast(Sigma, sigma[name])
-        return pd.Series(sigma, dtype=float)
-    return cast(Sigma, sigma)
-
-
-def _noise(sigma: Sigma, data: pd.DataFrame) -> pd.Series | pd.DataFrame:
-    if isinstance(sigma, pd.DataFrame):
-        return sigma.reindex(index=data.index, columns=data.columns)
-    if isinstance(sigma, pd.Series):
-        return sigma.reindex(data.columns)
-    return pd.Series(float(sigma), index=data.columns)
+def _noise_of(
+    noise: NoiseLike | Mapping[str, Any], name: str, data_sets: Mapping[str, Any]
+) -> Noise:
+    """Noise of one data set: a mapping by data set name, or one for all."""
+    if isinstance(noise, Mapping) and not isinstance(noise, pd.Series):
+        if set(noise) <= set(data_sets):
+            return as_noise(cast(NoiseLike, noise[name]))
+        return as_noise(pd.Series(noise, dtype=float))
+    return as_noise(cast(NoiseLike, noise))
 
 
 def _augmented(
@@ -255,7 +246,7 @@ def _augmented(
     protocol: pd.DataFrame | Mapping[str, pd.DataFrame] | None,
     *,
     p0: Mapping[str, float],
-    sigma: Sigma | Mapping[str, Any],
+    noise: NoiseLike | Mapping[str, Any],
     blocks: Sequence[str] | None,
     weight_prior_scale: float,
     correction_penalty: float,
@@ -328,7 +319,7 @@ def _augmented(
     weights = [w for b in blocks for w in raw[b].weight_names(b)]
 
     settings: list[FitSettings[Any]] = []
-    noises: dict[str, pd.Series | pd.DataFrame] = {}
+    noises: dict[str, Noise] = {}
     local: dict[str, float] = {}
     for name, df in data_sets.items():
         cond = conditions[name]
@@ -336,25 +327,29 @@ def _augmented(
         if fit_h0:
             local |= _local_h0(part, blocks, name)
         observed = df.copy()
-        noise = noises[name] = _noise(
-            _sigma_of(sigma, name, data_sets) if cond.sigma is None else cond.sigma,
-            df,
+        data_noise = noises[name] = (
+            _noise_of(noise, name, data_sets)
+            if cond.noise is None
+            else as_noise(cond.noise)
         )
         if correction_penalty > 0:
-            penalty_sigma = {
-                t: scales[t] / math.sqrt(2 * correction_penalty) for t in terms
-            }
+            # the corrections as pseudo observations of zero
             for t in terms:
                 observed[t] = 0.0
-            if isinstance(noise, pd.DataFrame):
-                noise = noise.assign(**penalty_sigma)
-            else:
-                noise = pd.concat([noise, pd.Series(penalty_sigma)])
+            data_noise = _merge_noise(
+                data_noise,
+                df,
+                observed,
+                {
+                    (slice(None), t): scales[t] / math.sqrt(2 * correction_penalty)
+                    for t in terms
+                },
+            )
         settings.append(
             FitSettings(
                 model=part,
                 data=observed,
-                loss_fn=GaussianNll(sigma=noise),
+                loss_fn=GaussianNll(data_noise),
                 protocol=protocols.get(name),
                 runner=runner,
             )
@@ -419,7 +414,7 @@ def _augmented(
         prediction.index = df.index
         predictions[name] = prediction
         residuals[name] = df - prediction
-        loss += GaussianNll(sigma=noises[name])(prediction, df)
+        loss += GaussianNll(noises[name])(prediction, df)
         corrections.append(combined.loc[:, terms])
     correction = pd.concat(corrections, keys=list(data_sets), names=["data", "time"])
     if fit_h0 and len(data_sets) == 1:
@@ -450,7 +445,7 @@ def augmented_time_course(
     *,
     data: pd.DataFrame | Condition | Mapping[str, pd.DataFrame | Condition],
     p0: Mapping[str, float],
-    sigma: Sigma | Mapping[str, Any] = 1.0,
+    noise: NoiseLike | Mapping[str, Any] = 1.0,
     blocks: Sequence[str] | None = None,
     weight_prior_scale: float = 0.1,
     correction_penalty: float = 1e-2,
@@ -473,7 +468,7 @@ def augmented_time_course(
         >>> model.add_hidden_states("aug", n_hidden=1, targets=["S"],
         ...                         mechanism="additive")
         >>> res = fit.augmented_time_course(
-        ...     model, data=data, p0=mechanistic_fit.best_pars, sigma=0.05
+        ...     model, data=data, p0=mechanistic_fit.best_pars, noise=0.05
         ... ).unwrap_or_err()
         >>> res.correction          # when and where dynamics were missing
 
@@ -483,16 +478,17 @@ def augmented_time_course(
         Model with hidden-state blocks
     data
         Time course, or time courses (or `fit.Condition`s with their own
-        initial values, parameters, protocol and sigma) by data set name, all
+        initial values, parameters, protocol and noise) by data set name, all
         fitted jointly with the same weights. Parameters a condition sets
         can't be in `p0`, and conditions can't have condition-specific
         (`local`) names
     p0
         Fitted mechanistic parameters (and initial values), the start
-    sigma
-        Measurement noise of the data: scalar, per observable (Series or
-        mapping) or per data point (DataFrame), or a mapping of these by
-        data set name. The sigma of a `fit.Condition` takes precedence
+    noise
+        Measurement noise of the data: a `fit.Noise` or a standard deviation
+        (scalar, per observable (Series or mapping) or per data point
+        (DataFrame)), or a mapping of these by data set name. The noise of a
+        `fit.Condition` takes precedence
     blocks
         Blocks to train, all by default; the weights of the others are fixed
     weight_prior_scale
@@ -534,7 +530,7 @@ def augmented_time_course(
         data,
         None,
         p0=p0,
-        sigma=sigma,
+        noise=noise,
         blocks=blocks,
         weight_prior_scale=weight_prior_scale,
         correction_penalty=correction_penalty,
@@ -556,7 +552,7 @@ def augmented_protocol_time_course(
     data: pd.DataFrame | Condition | Mapping[str, pd.DataFrame | Condition],
     protocol: pd.DataFrame | Mapping[str, pd.DataFrame],
     p0: Mapping[str, float],
-    sigma: Sigma | Mapping[str, Any] = 1.0,
+    noise: NoiseLike | Mapping[str, Any] = 1.0,
     blocks: Sequence[str] | None = None,
     weight_prior_scale: float = 0.1,
     correction_penalty: float = 1e-2,
@@ -585,7 +581,7 @@ def augmented_protocol_time_course(
         Protocol, or protocols by data set name
     p0
         Fitted mechanistic parameters (and initial values), the start
-    sigma
+    noise
         Measurement noise of the data, see `augmented_time_course`
     blocks
         Blocks to train, all by default
@@ -624,7 +620,7 @@ def augmented_protocol_time_course(
         data,
         protocol,
         p0=p0,
-        sigma=sigma,
+        noise=noise,
         blocks=blocks,
         weight_prior_scale=weight_prior_scale,
         correction_penalty=correction_penalty,

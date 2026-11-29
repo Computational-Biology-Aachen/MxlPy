@@ -53,7 +53,7 @@ def _mechanistic_fit() -> fit.Fit:
         p0={"k": 1.0},
         data=_data(),
         minimizer=fit.LocalScipyMinimizer(method="L-BFGS-B"),
-        loss_fn=fit.GaussianNll(sigma=SIGMA),
+        loss_fn=fit.GaussianNll(SIGMA),
     ).unwrap_or_err()
 
 
@@ -65,7 +65,7 @@ def test_recovers_missing_delay(mechanism: Literal["additive", "relative"]) -> N
         "aug", n_hidden=1, layers=(4,), targets=["P"], mechanism=mechanism
     )
     res = fit.augmented_time_course(
-        model, data=_data(), p0=mechanistic.best_pars, sigma=SIGMA
+        model, data=_data(), p0=mechanistic.best_pars, noise=SIGMA
     ).unwrap_or_err()
     assert set(res.stages) == {"weights", "joint"}
     # the hidden state explains most of what the mechanism alone can't
@@ -88,7 +88,7 @@ def test_scales_and_options() -> None:
         model,
         data=data,
         p0={"k": 1.0},
-        sigma={"a": SIGMA, "b": pd.Series({"S": SIGMA, "P": 2 * SIGMA})},
+        noise={"a": SIGMA, "b": pd.Series({"S": SIGMA, "P": 2 * SIGMA})},
         joint_refinement=False,
         fit_h0=True,
     ).unwrap_or_err()
@@ -131,7 +131,7 @@ def test_protocol_variant_and_plot() -> None:
         data=_data().iloc[::2],
         protocol=protocol,
         p0={"k": 1.0},
-        sigma=SIGMA,
+        noise=SIGMA,
         joint_refinement=False,
     ).unwrap_or_err()
     fig, axs = plot.correction(res)
@@ -158,11 +158,11 @@ def test_review_fixes() -> None:
         model,
         data=data,
         p0={"k": 0.6},
-        sigma=SIGMA,
+        noise=SIGMA,
         joint_refinement=False,
         correction_penalty=10.0,
     ).unwrap_or_err()
-    nll = fit.GaussianNll(sigma=SIGMA)(res.predictions["data"], data)
+    nll = fit.GaussianNll(SIGMA)(res.predictions["data"], data)
     assert res.loss == pytest.approx(nll)
     assert res.loss < res.stages["weights"].loss
 
@@ -182,11 +182,11 @@ def test_conditions_set_initial_values_parameters_and_sigma() -> None:
     res = fit.augmented_time_course(
         model,
         data={
-            "a": fit.Condition(_data(), sigma=SIGMA),
-            "b": fit.Condition(data2, y0={"S": 2.0}, sigma=SIGMA),
+            "a": fit.Condition(_data(), noise=SIGMA),
+            "b": fit.Condition(data2, y0={"S": 2.0}, noise=SIGMA),
         },
         p0={"k": 1.0},
-        sigma=123.0,  # ignored, every condition has its own
+        noise=123.0,  # ignored, every condition has its own
         joint_refinement=False,
         minimizer=fit.FixedNMinimizer(n_steps=3),
     ).unwrap_or_err()

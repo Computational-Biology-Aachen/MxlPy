@@ -35,6 +35,7 @@ from mxlpy.fit._problem import (
     setup_problem,
     start_values,
 )
+from mxlpy.fit.losses import Noise
 from mxlpy.identify._profile import SideStatus, Step, crossing, march
 from mxlpy.parallel import parallelise
 
@@ -739,7 +740,7 @@ def validation_profile(
     parameters: fit.Fit | Mapping[str, float],
     *,
     prediction: Prediction,
-    sigma: float,
+    noise: float | Noise,
     loss_fn: LossFn | None = None,
     alpha: float = 0.95,
     threshold: float | None = None,
@@ -782,8 +783,10 @@ def validation_profile(
         Fitted parameters (and initial values), e.g. a fit result
     prediction
         What the new data point measures, see `Prediction`
-    sigma
-        Measurement error (standard deviation) of the new data point
+    noise
+        Measurement error of the new data point: its standard deviation sigma,
+        or a `fit.Noise` evaluated at the fit's prediction (detection limits
+        don't apply)
     loss_fn
         Loss of the fits, a likelihood (`fit.GaussianNll`) unless
         `threshold` is given
@@ -826,14 +829,14 @@ def validation_profile(
     Examples
     --------
         >>> val = identify.validation_profile(
-        ...     model, data, res, loss_fn=fit.GaussianNll(0.05), sigma=0.05,
+        ...     model, data, res, loss_fn=fit.GaussianNll(0.05), noise=0.05,
         ...     prediction=identify.Prediction("x", time=30.0))
         >>> val.is_consistent(0.42)
         True
 
     """
-    if not (math.isfinite(sigma) and sigma > 0):
-        msg = f"sigma has to be positive, got {sigma}"
+    if not isinstance(noise, Noise) and not (math.isfinite(noise) and noise > 0):
+        msg = f"noise has to be positive, got {noise}"
         raise ValueError(msg)
     setup = _setup(
         model,
@@ -856,6 +859,21 @@ def validation_profile(
         standard_scale=standard_scale,
         callback=callback,
     )
+    if isinstance(noise, Noise):
+        value = predicted_values(setup.problem, prediction, setup.optimum)
+        target: pd.Series | pd.DataFrame = (
+            pd.Series({prediction.target: float(value[0])})
+            if prediction.time is None
+            else pd.DataFrame(
+                {prediction.target: [float(value[0])]}, index=[prediction.time]
+            )
+        )
+        sigma = float(noise.sigma(target).to_numpy().ravel()[0])
+        if not (math.isfinite(sigma) and sigma > 0):
+            msg = f"The noise at the prediction {float(value[0])} isn't positive"
+            raise ValueError(msg)
+    else:
+        sigma = float(noise)
     _, start, ((lower, lower_status), (upper, upper_status)) = _profile_sides(
         setup,
         prediction,
