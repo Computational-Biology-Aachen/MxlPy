@@ -218,3 +218,103 @@ def test_more_validation() -> None:
         identify.fisher_information(
             _decay(), data.iloc[-1], {"k": K}, noise=data.iloc[[-1]]
         )
+
+
+def test_prior_adds_posterior_precision() -> None:
+    from mxlpy.distributions import LogNormal, Normal  # noqa: PLC0415
+
+    data = _data(_decay())
+    plain = identify.fisher_information(_decay(), data, {"k": K}, noise=0.1)
+    with_prior = identify.fisher_information(
+        _decay(), data, {"k": K}, noise=0.1, prior={"k": Normal(K, 0.2)}
+    )
+    f_data = float(plain.matrix.iloc[0, 0])
+    assert float(with_prior.likelihood_matrix.iloc[0, 0]) == pytest.approx(f_data)
+    assert float(with_prior.matrix.iloc[0, 0]) == pytest.approx(
+        f_data + 1 / 0.2**2, rel=1e-6
+    )
+    assert with_prior.design.index.get_level_values("term")[-1] == "prior"
+    assert with_prior.std_errors.loc["k"] < plain.std_errors.loc["k"]  # type: ignore[operator]
+    # A log-scale prior in log10 units: precision 1 / (s / ln 10)²
+    log = identify.fisher_information(
+        _decay(),
+        data,
+        {"k": K},
+        noise=0.1,
+        prior={"k": LogNormal(np.log(K), 0.2)},
+        transform="log",
+    )
+    plain_log = identify.fisher_information(
+        _decay(), data, {"k": K}, noise=0.1, transform="log"
+    )
+    assert float(log.matrix.iloc[0, 0]) == pytest.approx(
+        float(plain_log.matrix.iloc[0, 0]) + (np.log(10) / 0.2) ** 2, rel=1e-6
+    )
+
+
+def test_prior_makes_non_identifiable_parameters_identifiable() -> None:
+    from mxlpy.distributions import Normal  # noqa: PLC0415
+
+    model = _product()
+    data = _data(model)
+    values = {"k1": 0.5, "k2": 1.4}
+    plain = identify.fisher_information(model, data, values, noise=0.01)
+    assert len(plain.non_identifiable()) == 1
+    with_prior = identify.fisher_information(
+        model, data, values, noise=0.01, prior={"k1": Normal(0.5, 0.05)}
+    )
+    assert with_prior.non_identifiable().empty
+    assert np.isfinite(with_prior.std_errors).all()
+    with pytest.raises(ValueError, match="aren't estimated"):
+        identify.fisher_information(
+            model, data, values, noise=0.01, prior={"nope": Normal(0, 1)}
+        )
+
+
+def test_prior_rows_from_penalties_and_their_errors() -> None:
+    from mxlpy.distributions import Laplace, Normal  # noqa: PLC0415
+
+    data = _data(_decay())
+    weighted = identify.fisher_information(
+        _decay(),
+        data,
+        {"k": K},
+        noise=0.1,
+        penalty=fit.PriorPenalty({"k": Normal(K, 0.2)}, weight=4.0),
+    )
+    plain = identify.fisher_information(_decay(), data, {"k": K}, noise=0.1)
+    assert float(weighted.matrix.iloc[0, 0]) == pytest.approx(
+        float(plain.matrix.iloc[0, 0]) + 4.0 / 0.2**2, rel=1e-6
+    )
+    with pytest.raises(ValueError, match="Laplace priors"):
+        identify.fisher_information(
+            _decay(), data, {"k": K}, noise=0.1, prior={"k": Laplace(K, 0.2)}
+        )
+
+    class NoResiduals:
+        names = ("k",)
+
+        def __call__(self, values: np.ndarray) -> float:
+            return float(values[0] ** 2)
+
+    with pytest.raises(TypeError, match="pseudo-residuals"):
+        identify.fisher_information(
+            _decay(), data, {"k": K}, noise=0.1, penalty=NoResiduals()
+        )
+    # several conditions, a variance term and an estimated noise
+    both = identify.fisher_information(
+        _decay(),
+        {"a": data, "b": data},
+        {"k": K},
+        noise=fit.Noise(0.05, relative=0.05),
+        variance_term=True,
+        prior={"k": Normal(K, 0.2)},
+    )
+    terms = both.design.index.get_level_values("term")
+    assert set(terms) == {"mean", "variance", "prior"}
+    assert both.design.index.get_level_values("observable")[-1] == "k"
+    estimated = identify.fisher_information(
+        _decay(), data * 1.01, {"k": K}, prior={"k": Normal(K, 0.2)}
+    )
+    assert estimated.sigma_estimated
+    assert np.isfinite(estimated.std_errors["k"])

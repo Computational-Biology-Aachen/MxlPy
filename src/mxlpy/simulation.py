@@ -74,6 +74,9 @@ def _align_time(prediction: pd.DataFrame, time_points: ArrayLike) -> pd.DataFram
         or not prediction.index.is_unique
     ):
         return prediction
+    if index.isin(prediction.index).all():
+        # Exactly the simulated time points, the usual case
+        return prediction.reindex(index=time_points)
     scale = max(
         1.0, float(np.abs(np.asarray(time_points, dtype=float)).max(initial=0.0))
     )

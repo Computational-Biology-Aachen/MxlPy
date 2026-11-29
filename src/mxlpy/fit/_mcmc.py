@@ -2,8 +2,9 @@
 
 """Bayesian posterior sampling of model parameters by MCMC.
 
-The log posterior is a Gaussian log likelihood of the (unscaled) data with a
-known measurement noise `noise` (`fit.Noise` or a sigma), plus the log density of each parameter's prior.
+The log posterior is the Gaussian log likelihood of the (unscaled) data, one
+or several data sets, under their known measurement noise (`fit.Noise` or a
+sigma), plus the log density of each parameter's prior.
 Parameters whose prior lives on (0, inf) are sampled as their logarithm, which
 mixes much better across orders of magnitude; all results are reported in
 natural units.
@@ -11,10 +12,9 @@ natural units.
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Protocol, overload
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 import pandas as pd
@@ -24,14 +24,11 @@ from wadler_lindig import pformat
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
-from mxlpy.fit import losses
-from mxlpy.fit._single import _check_y0
-from mxlpy.fit.abstract import _Settings, _split_p0
-from mxlpy.fit.losses import NoiseLike, _bind_noise, as_noise
-from mxlpy.fit.residuals import _apply_updates
+from mxlpy.fit._gradient import GradientResidual
+from mxlpy.fit._problem import _Problem, setup_problem
+from mxlpy.fit.abstract import as_conditions
+from mxlpy.fit.losses import GaussianNll, NoiseLike
 from mxlpy.parallel import parallelise
-from mxlpy.runners import DynamicRunner, SteadyStateRunner, default_runner
-from mxlpy.simulator import _normalise_protocol_index
 from mxlpy.types import Array, Result
 
 if TYPE_CHECKING:
@@ -40,19 +37,16 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from mxlpy.distributions import Prior
-    from mxlpy.fit.abstract import PostprocessFn
+    from mxlpy.fit.abstract import Data, PostprocessFn
     from mxlpy.fit.losses import _BoundNoise
     from mxlpy.plot import FigAxs
-    from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 
 __all__ = [
     "AdaptiveMetropolis",
     "McmcChain",
     "McmcResult",
     "McmcSampler",
-    "mcmc_protocol_time_course",
-    "mcmc_steady_state",
-    "mcmc_time_course",
+    "mcmc",
 ]
 
 type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
@@ -355,14 +349,18 @@ class McmcResult:
 
 @dataclass
 class _Posterior:
-    """Log posterior density in sampling space; picklable for parallel chains."""
+    """Log posterior density in sampling space; picklable for parallel chains.
 
-    settings: _Settings[Any]
-    simulate: Callable[[_Settings[Any]], Result[Any]]
+    The log-likelihood sums the normalised Gaussian log-likelihoods (with
+    the noise model of each data set) of all data sets, each simulated in
+    its own condition.
+    """
+
     names: list[str]
     priors: list[Prior]
     log_scaled: NDArray[np.bool_]
-    noise: _BoundNoise
+    residuals: list[GradientResidual]
+    sources: list[dict[str, str]]
 
     def to_natural(self, z: Array) -> Array:
         theta = np.array(z, dtype=float)
@@ -380,32 +378,24 @@ class _Posterior:
             sum(p.log_pdf(float(t)) for p, t in zip(self.priors, theta, strict=True))
         )
 
-    def log_likelihood(self, theta: Array) -> float:
-        _apply_updates(
-            dict(zip(self.names, theta.tolist(), strict=True)), self.settings
-        )
-        match res := self.simulate(self.settings).value:
-            case Exception():
-                return -np.inf
-            case _:
-                prediction = res.get_combined(include_terms=True)
-        if (postprocess := self.settings.postprocess_fn) is not None:
-            prediction = postprocess(prediction)
-        # Aligned by label, like the fit residuals; anything the prediction
-        # lacks becomes NaN and makes the likelihood -inf
-        data = self.settings.data
-        if isinstance(data, pd.Series):
-            pred = prediction.iloc[-1].reindex(data.index).to_numpy(dtype=float)
-        else:
-            pred = prediction.reindex(index=data.index, columns=data.columns).to_numpy(
-                dtype=float
+    def log_likelihoods(self, theta: Array) -> Array:
+        """Normalised log-likelihood of every data set."""
+        values = dict(zip(self.names, theta.tolist(), strict=True))
+        out = np.full(len(self.residuals), -np.inf)
+        for i, (residual, sources) in enumerate(
+            zip(self.residuals, self.sources, strict=True)
+        ):
+            pred = residual.prediction_vector(
+                {k: values[v] for k, v in sources.items()}
             )
-        pred = pred.ravel()[self.noise.observed]
-        if not np.isfinite(pred).all():
-            return -np.inf
-        noise = self.noise.select(self.noise.observed)
-        value = noise.log_likelihood(pred)
-        return value if np.isfinite(value) else -np.inf
+            # A prediction lacking data entries (or a failed simulation) is
+            # impossible, rather than skipping those data
+            if np.isfinite(pred).all():
+                out[i] = cast("_BoundNoise", residual.noise).log_likelihood(pred)
+        return np.where(np.isfinite(out), out, -np.inf)
+
+    def log_likelihood(self, theta: Array) -> float:
+        return float(np.sum(self.log_likelihoods(theta)))
 
     def log_posterior(self, theta: Array) -> float:
         if not np.isfinite(lp := self.log_prior(theta)):
@@ -418,22 +408,6 @@ class _Posterior:
         if not np.isfinite(lp := self.log_posterior(theta)):
             return -np.inf
         return lp + float(np.sum(z[self.log_scaled]))
-
-
-def _make_posterior(
-    settings: _Settings[Any],
-    simulate: Callable[[_Settings[Any]], Result[Any]],
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-) -> _Posterior:
-    return _Posterior(
-        settings=settings,
-        simulate=simulate,
-        names=list(prior),
-        priors=list(prior.values()),
-        log_scaled=np.array([p.positive_support for p in prior.values()]),
-        noise=_bind_noise(as_noise(noise), settings.data),
-    )
 
 
 def _run_chain(
@@ -457,43 +431,176 @@ def _run_chain(
     return sampler(posterior, start, n_samples, rng)
 
 
-def _sample(
-    settings: _Settings[Any],
-    simulate: Callable[[_Settings[Any]], Result[Any]],
+def _start_values(
+    problem: _Problem, names: list[str], y0: Mapping[str, float] | None
+) -> dict[str, float]:
+    """Current values of the sampled names in the model and the conditions.
+
+    A condition-specific name starts at the value of the parameter it
+    renames, a variable at its value in `y0` (or the model).
+    """
+    model = problem.model
+    current = dict(model.get_addressable_values())
+    if not isinstance(model, SteadyStateModelBuilder):
+        current |= dict(model.get_initial_conditions()) | dict(y0 or {})
+    for part in problem.parts:
+        current |= {v: current[k] for k, v in part.local.items() if k in current}
+    return {k: float(current[k]) for k in names}
+
+
+def _check_inputs(
+    model: _Model, data: Data, noise: NoiseLike | None, y0: Mapping[str, float] | None
+) -> None:
+    conditions = as_conditions(data)
+    if noise is None and (
+        missing := [k for k, c in conditions.items() if c.noise is None]
+    ):
+        msg = f"MCMC needs a noise, or one for every fit.Condition (missing for {missing})"
+        raise ValueError(msg)
+    if isinstance(model, SteadyStateModelBuilder):
+        return
+    known = set(model.get_variable_names())
+    for name, c in {"": None, **conditions}.items():
+        values = y0 if c is None else c.y0
+        if unknown := sorted(set(values or {}) - known):
+            where = "y0" if c is None else f"y0 of {name!r}"
+            msg = f"{where} has unknown variables {unknown}"
+            raise ValueError(msg)
+
+
+def mcmc(
+    model: _Model,
+    data: Data,
     *,
     prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    x0: dict[str, float] | None,
-    n_samples: int,
-    n_chains: int,
-    sampler: McmcSampler | None,
-    seed: int | None,
-    parallel: bool,
-    max_workers: int | None,
-    timeout: float | None,
+    noise: NoiseLike | None = None,
+    n_samples: int = 1000,
+    n_chains: int = 4,
+    sampler: McmcSampler | None = None,
+    x0: dict[str, float] | None = None,
+    y0: dict[str, float] | None = None,
+    protocol: pd.DataFrame | None = None,
+    runner: Any | None = None,
+    postprocess_fn: PostprocessFn | None = None,
+    seed: int | None = None,
+    parallel: bool = True,
+    max_workers: int | None = None,
+    timeout: float | None = None,
 ) -> Result[McmcResult]:
+    """Sample the posterior of model parameters given one or several data sets.
+
+    The log posterior is the Gaussian log-likelihood of the (unscaled) data
+    under its known measurement noise, summed over all data sets, plus the
+    log density of each parameter's prior. Like the fit functions, `data`
+    determines what is simulated: a Series a steady state, a DataFrame
+    (indexed by time) a time course, with `protocol` a protocol time course,
+    and a mapping of names to data or `fit.Condition`s several data sets,
+    each in its own condition (initial values, protocol, parameters and
+    condition-specific names, see `fit.Condition`).
+
+    Parameters
+    ----------
+    model
+        Model whose parameters (or initial conditions) are sampled, which
+        isn't modified
+    data
+        Experimental data, see above. Missing values (NaN) are ignored.
+    prior
+        Prior distribution of every sampled parameter, variable or
+        condition-specific name, e.g. `{"k1": LogNormal(0, 1)}`. Its keys
+        are the sampled names.
+    noise
+        Measurement noise of the data sets without one of their own
+        (`fit.Condition(noise=)`): a `fit.Noise` (absolute and relative
+        parts, detection limits) or the standard deviation (one for all
+        data, a Series per column (time courses) or entry (steady states),
+        or a DataFrame per data point)
+    n_samples
+        Number of samples per chain, after the sampler's warm-up
+    n_chains
+        Number of independent chains
+    sampler
+        MCMC sampler, defaults to `AdaptiveMetropolis()`
+    x0
+        Starting point of the chains, defaults to the model's current values
+    y0
+        Initial conditions of all data sets without their own
+    protocol
+        Protocol of all data sets without their own
+    runner
+        How the model is simulated, see `mxlpy.runners`
+    postprocess_fn
+        Applied to the simulation before it is compared with the data
+    seed
+        Seed of the random number generator
+    parallel
+        Whether to run the chains in parallel processes
+    max_workers
+        Maximum number of worker processes
+    timeout
+        Maximum time per chain in seconds, only with `parallel`; chains that
+        don't finish in time are dropped
+
+    Returns
+    -------
+    Result[McmcResult]
+        Samples, log posterior and diagnostics of all chains
+
+    Examples
+    --------
+        >>> res = fit.mcmc(
+        ...     model,
+        ...     {"wt": data_wt, "ko": fit.Condition(data_ko, parameters={"k2": 0.0})},
+        ...     prior={"k1": LogNormal(0, 1)},
+        ...     noise=0.1,
+        ... ).unwrap_or_err()
+        >>> res.credible_intervals()
+
+    """
     if not prior:
         return Result(ValueError("prior is empty, so there is nothing to sample"))
     if unknown := set(x0 or {}) - set(prior):
         return Result(ValueError(f"x0 has entries without a prior: {sorted(unknown)}"))
-
-    model = settings.model
-    current = model.get_addressable_values() | (
-        {}
-        if isinstance(model, SteadyStateModelBuilder)
-        else dict(model.get_initial_conditions()) | (settings.y0 or {})
-    )
+    names = list(prior)
     try:
-        theta0 = np.array([(x0 or {}).get(k, current[k]) for k in prior], dtype=float)
-    except KeyError as e:
-        return Result(
-            ValueError(f"{e.args[0]!r} is neither a parameter nor a variable")
+        _check_inputs(model, data, noise, y0)
+        problem = setup_problem(
+            model,
+            data,
+            dict.fromkeys(names, 1.0),
+            loss_fn=None if noise is None else GaussianNll(noise),
+            minimizer=None,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds=None,
+            prior=None,
+            penalty=None,
+            transform=None,
+            postprocess_fn=postprocess_fn,
+            standard_scale=False,
         )
-
-    try:
-        posterior = _make_posterior(settings, simulate, prior, noise)
+        theta0 = np.array(
+            list((_start_values(problem, names, y0) | (x0 or {})).values()),
+            dtype=float,
+        )
+        parts, sources = problem._settings(problem.model, names, {})  # noqa: SLF001
+        posterior = _Posterior(
+            names=names,
+            priors=list(prior.values()),
+            log_scaled=np.array([p.positive_support for p in prior.values()]),
+            residuals=[GradientResidual(fn, settings) for fn, settings in parts],
+            sources=sources,
+        )
         z0 = posterior.to_sampling(theta0)
-        start_density = posterior(z0)
+        try:
+            start_density = posterior(z0)
+        except KeyError as e:
+            msg = (
+                f"Simulating the starting point failed with KeyError {e} (e.g. a "
+                "data column the model doesn't output)"
+            )
+            raise ValueError(msg) from e
     except Exception as e:  # noqa: BLE001
         return Result(e)
     if not np.isfinite(start_density):
@@ -537,407 +644,4 @@ def _sample(
             log_posterior=np.array([c.log_density for c in chains]) - jacobian,
             acceptance_rates=np.array([c.acceptance_rate for c in chains]),
         )
-    )
-
-
-def _settings[M: _Model](
-    model: M,
-    *,
-    data: pd.Series | pd.DataFrame,
-    prior: Mapping[str, Prior],
-    y0: dict[str, float] | None,
-    runner: SteadyStateRunner[M, Any] | None,
-    postprocess_fn: PostprocessFn | None,
-    protocol: pd.DataFrame | None,
-    as_deepcopy: bool,
-) -> _Settings[M]:
-    if as_deepcopy:
-        model = deepcopy(model)
-    p_names, v_names = _split_p0(model, dict.fromkeys(prior, 0.0))
-    return _Settings(
-        model=model,
-        data=data,
-        y0=y0,
-        runner=default_runner(model) if runner is None else runner,
-        loss_fn=losses.rmse,  # unused: the likelihood replaces the loss
-        p_names=p_names,
-        v_names=v_names,
-        standard_scale=False,
-        protocol=protocol,
-        postprocess_fn=postprocess_fn,
-    )
-
-
-def _simulate_steady_state(settings: _Settings[Any]) -> Result[Any]:
-    return settings.runner.steady_state(settings.model)
-
-
-def _simulate_time_course(settings: _Settings[Any]) -> Result[Any]:
-    runner: DynamicRunner[Any, Any] = settings.runner  # type: ignore[assignment]
-    return runner.time_course(settings.model, list(settings.data.index))
-
-
-def _simulate_protocol_time_course(settings: _Settings[Any]) -> Result[Any]:
-    runner: DynamicRunner[Any, Any] = settings.runner  # type: ignore[assignment]
-    return runner.protocol_time_course(
-        settings.model,
-        settings.protocol,  # type: ignore[arg-type]
-        settings.data.index,
-    )
-
-
-@overload
-def mcmc_steady_state(
-    model: KineticModelBuilder,
-    *,
-    data: pd.Series,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    y0: dict[str, float] | None = None,
-    runner: SteadyStateRunner[KineticModelBuilder, Simulation] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]: ...
-
-
-@overload
-def mcmc_steady_state(
-    model: OdeModelBuilder,
-    *,
-    data: pd.Series,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    y0: dict[str, float] | None = None,
-    runner: SteadyStateRunner[OdeModelBuilder, OdeSimulation] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]: ...
-
-
-@overload
-def mcmc_steady_state(
-    model: SteadyStateModelBuilder,
-    *,
-    data: pd.Series,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    runner: SteadyStateRunner[SteadyStateModelBuilder, Evaluation] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]: ...
-
-
-def mcmc_steady_state[M: _Model](
-    model: M,
-    *,
-    data: pd.Series,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    y0: dict[str, float] | None = None,
-    runner: SteadyStateRunner[M, Any] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]:
-    """Sample the posterior of model parameters given steady-state data.
-
-    Parameters
-    ----------
-    model
-        Model whose parameters (or initial conditions) are sampled
-    data
-        Experimental data. Missing values (NaN) are ignored.
-    prior
-        Prior distribution of every sampled parameter (or variable), e.g.
-        `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    noise
-        Measurement noise: a `fit.Noise` (absolute and relative parts,
-        detection limits) or the standard deviation of the Gaussian noise:
-        one for all data, a Series per column (time courses) or entry
-        (steady states), or a DataFrame per data point
-    n_samples
-        Number of samples per chain, after the sampler's warm-up
-    n_chains
-        Number of independent chains
-    sampler
-        MCMC sampler, defaults to `AdaptiveMetropolis()`
-    x0
-        Starting point of the chains, defaults to the model's current values
-    y0
-        Initial conditions as {variable_name: value}
-    runner
-        How the model is simulated, see `mxlpy.runners`
-    postprocess_fn
-        Applied to the combined simulation result before it is compared with
-        the data. Its output has to contain the data columns.
-    seed
-        Seed of the chains' random number generators, for reproducible samples
-    parallel
-        Whether to run the chains in parallel
-    max_workers
-        Maximum number of parallel workers
-    timeout
-        Timeout in seconds for each parallel worker; chains that don't finish
-        are dropped. Ignored if not `parallel`.
-    as_deepcopy
-        Whether to copy the model to avoid overwriting its state
-
-    Returns
-    -------
-        Result containing the posterior samples
-
-    """
-    _check_y0(model, y0)
-    return _sample(
-        _settings(
-            model,
-            data=data,
-            prior=prior,
-            y0=y0,
-            runner=runner,
-            postprocess_fn=postprocess_fn,
-            protocol=None,
-            as_deepcopy=as_deepcopy,
-        ),
-        _simulate_steady_state,
-        prior=prior,
-        noise=noise,
-        x0=x0,
-        n_samples=n_samples,
-        n_chains=n_chains,
-        sampler=sampler,
-        seed=seed,
-        parallel=parallel,
-        max_workers=max_workers,
-        timeout=timeout,
-    )
-
-
-def mcmc_time_course[M: KineticModelBuilder | OdeModelBuilder](
-    model: M,
-    *,
-    data: pd.DataFrame,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    y0: dict[str, float] | None = None,
-    runner: DynamicRunner[M, Any] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]:
-    """Sample the posterior of model parameters given time course data.
-
-    Examples
-    --------
-        >>> res = fit.mcmc_time_course(
-        ...     model,
-        ...     data=data,
-        ...     prior={"k1": LogNormal(0, 1)},
-        ...     noise=0.1,
-        ... ).unwrap_or_err()
-        >>> res.credible_intervals()
-
-    Parameters
-    ----------
-    model
-        Model whose parameters (or initial conditions) are sampled
-    data
-        Experimental data. Missing values (NaN) are ignored.
-    prior
-        Prior distribution of every sampled parameter (or variable), e.g.
-        `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    noise
-        Measurement noise: a `fit.Noise` (absolute and relative parts,
-        detection limits) or the standard deviation of the Gaussian noise:
-        one for all data, a Series per column (time courses) or entry
-        (steady states), or a DataFrame per data point
-    n_samples
-        Number of samples per chain, after the sampler's warm-up
-    n_chains
-        Number of independent chains
-    sampler
-        MCMC sampler, defaults to `AdaptiveMetropolis()`
-    x0
-        Starting point of the chains, defaults to the model's current values
-    y0
-        Initial conditions as {variable_name: value}
-    runner
-        How the model is simulated, see `mxlpy.runners`
-    postprocess_fn
-        Applied to the combined simulation result before it is compared with
-        the data. Its output has to contain the data columns.
-    seed
-        Seed of the chains' random number generators, for reproducible samples
-    parallel
-        Whether to run the chains in parallel
-    max_workers
-        Maximum number of parallel workers
-    timeout
-        Timeout in seconds for each parallel worker; chains that don't finish
-        are dropped. Ignored if not `parallel`.
-    as_deepcopy
-        Whether to copy the model to avoid overwriting its state
-
-    Returns
-    -------
-        Result containing the posterior samples
-
-    """
-    return _sample(
-        _settings(
-            model,
-            data=data,
-            prior=prior,
-            y0=y0,
-            runner=runner,
-            postprocess_fn=postprocess_fn,
-            protocol=None,
-            as_deepcopy=as_deepcopy,
-        ),
-        _simulate_time_course,
-        prior=prior,
-        noise=noise,
-        x0=x0,
-        n_samples=n_samples,
-        n_chains=n_chains,
-        sampler=sampler,
-        seed=seed,
-        parallel=parallel,
-        max_workers=max_workers,
-        timeout=timeout,
-    )
-
-
-def mcmc_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
-    model: M,
-    *,
-    data: pd.DataFrame,
-    protocol: pd.DataFrame,
-    prior: Mapping[str, Prior],
-    noise: NoiseLike,
-    n_samples: int = 1000,
-    n_chains: int = 4,
-    sampler: McmcSampler | None = None,
-    x0: dict[str, float] | None = None,
-    y0: dict[str, float] | None = None,
-    runner: DynamicRunner[M, Any] | None = None,
-    postprocess_fn: PostprocessFn | None = None,
-    seed: int | None = None,
-    parallel: bool = True,
-    max_workers: int | None = None,
-    timeout: float | None = None,
-    as_deepcopy: bool = True,
-) -> Result[McmcResult]:
-    """Sample the posterior of model parameters given protocol time course data.
-
-    Time points of the protocol time course are taken from the data.
-
-    Parameters
-    ----------
-    model
-        Model whose parameters (or initial conditions) are sampled
-    data
-        Experimental data. Missing values (NaN) are ignored.
-    protocol
-        Protocol of parameter changes over time
-    prior
-        Prior distribution of every sampled parameter (or variable), e.g.
-        `{"k1": LogNormal(0, 1)}`. Its keys are the sampled names.
-    noise
-        Measurement noise: a `fit.Noise` (absolute and relative parts,
-        detection limits) or the standard deviation of the Gaussian noise:
-        one for all data, a Series per column (time courses) or entry
-        (steady states), or a DataFrame per data point
-    n_samples
-        Number of samples per chain, after the sampler's warm-up
-    n_chains
-        Number of independent chains
-    sampler
-        MCMC sampler, defaults to `AdaptiveMetropolis()`
-    x0
-        Starting point of the chains, defaults to the model's current values
-    y0
-        Initial conditions as {variable_name: value}
-    runner
-        How the model is simulated, see `mxlpy.runners`
-    postprocess_fn
-        Applied to the combined simulation result before it is compared with
-        the data. Its output has to contain the data columns.
-    seed
-        Seed of the chains' random number generators, for reproducible samples
-    parallel
-        Whether to run the chains in parallel
-    max_workers
-        Maximum number of parallel workers
-    timeout
-        Timeout in seconds for each parallel worker; chains that don't finish
-        are dropped. Ignored if not `parallel`.
-    as_deepcopy
-        Whether to copy the model to avoid overwriting its state
-
-    Returns
-    -------
-        Result containing the posterior samples
-
-    """
-    return _sample(
-        _settings(
-            model,
-            data=data,
-            prior=prior,
-            y0=y0,
-            runner=runner,
-            postprocess_fn=postprocess_fn,
-            protocol=_normalise_protocol_index(protocol),
-            as_deepcopy=as_deepcopy,
-        ),
-        _simulate_protocol_time_course,
-        prior=prior,
-        noise=noise,
-        x0=x0,
-        n_samples=n_samples,
-        n_chains=n_chains,
-        sampler=sampler,
-        seed=seed,
-        parallel=parallel,
-        max_workers=max_workers,
-        timeout=timeout,
     )

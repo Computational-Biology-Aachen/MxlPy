@@ -337,7 +337,7 @@ def test_condition_noise_and_validation_profile() -> None:
 def test_mcmc_with_noise_model() -> None:
     noise = fit.Noise(absolute=0.02, relative=0.1, lower_limit=0.2)
     data = _noisy(noise, seed=9)
-    res = fit.mcmc_time_course(
+    res = fit.mcmc(
         _decay(),
         data=data,
         prior={"k": LogNormal(np.log(K), 0.5)},

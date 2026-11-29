@@ -151,6 +151,8 @@ fim = identify.fisher_information(
     fit_result,              # fit.Fit or {name: value}; variable names = fitted initial values
     noise=0.1,               # fit.Noise or sigma (scalar, Series per observable, DataFrame per point); None = estimate Σr²/(n-p)
     # variance_term=False: True adds 2(dsigma/dθ)²/sigma² of prediction-dependent (relative) noise, design gets a `term` level
+    # prior={...} / penalty=...: prior pseudo-residual Jacobian rows (term "prior"): fim.matrix / covariance = Laplace
+    #   posterior precision / covariance, fim.likelihood_matrix = data only (log-scale priors act on log θ)
     # y0=... (same as the fit), runner=None (its derivatives= picks forward / finite differences),
     # transform="log" (log10-unit uncertainties), rtol=1e-6 (relative singular value cutoff)
 )

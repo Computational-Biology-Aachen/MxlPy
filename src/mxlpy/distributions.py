@@ -20,7 +20,7 @@ Each distribution class provides:
     - Consistent interface through the sample() method
     - Optional random number generator (RNG) control
     - Reproducible results via seed parameter
-    - `log_pdf`, so it can be used as a prior (`mxlpy.fit.mcmc_*`, and the
+    - `log_pdf`, so it can be used as a prior (`mxlpy.fit.mcmc`, and the
       `prior` of the point-estimate fits, see `Prior`)
 
 """
@@ -68,7 +68,7 @@ _LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
 class Prior(Protocol):
     """A distribution usable as a Bayesian prior.
 
-    Used by `mxlpy.fit.mcmc_*` and, as a penalty, by the point-estimate fits
+    Used by `mxlpy.fit.mcmc` and, as a penalty, by the point-estimate fits
     (`prior=` of e.g. `mxlpy.fit.time_course`, see `prior_penalty`).
 
     Optional members refine the penalty of a point-estimate fit:
@@ -98,7 +98,7 @@ def prior_penalty(prior: Prior, x: float) -> float:
     `log(x)` for distributions defined on a log scale (`log_scale`), so that
     e.g. `LogNormal(log(0.5), s)` pulls towards 0.5 and `LogUniform` is flat.
     For the built-in log-scale priors this is the mode of the posterior in the
-    log space `mxlpy.fit.mcmc_*` samples them in (MCMC also samples other
+    log space `mxlpy.fit.mcmc` samples them in (MCMC also samples other
     priors with `positive_support`, like `Uniform(0, ...)`, in log space, but
     they are penalised on `x`). Shifted to be zero at its minimum if the prior
     provides a `penalty_residual`, else up to a constant.
