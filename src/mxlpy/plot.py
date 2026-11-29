@@ -41,7 +41,7 @@ from matplotlib.colors import (
 )
 from matplotlib.figure import Figure
 from matplotlib.legend import Legend
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 from mpl_toolkits.mplot3d import Axes3D
 from wadler_lindig import pformat
 
@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from mxlpy._kinetic_builder import KineticModelBuilder
+    from mxlpy.compare import TrajectorySimilarity
     from mxlpy.fit import AugmentedFit
     from mxlpy.identify import (
         IdentifiabilityTest,
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     )
     from mxlpy.linear_label_map import LinearLabelMapper
     from mxlpy.select import ConditionSpecific, InformationCriterion, Selection
+    from mxlpy.simulation import OdeSimulation, Simulation
     from mxlpy.types import Array, ArrayLike
 
 
@@ -84,6 +86,7 @@ __all__ = [
     "condition_specific_path",
     "context",
     "correction",
+    "flux_contributions",
     "grid_labels",
     "grid_layout",
     "heatmap",
@@ -108,6 +111,7 @@ __all__ = [
     "shade_protocol",
     "show",
     "trajectories_2d",
+    "trajectory_similarity",
     "two_axes",
     "violins",
     "violins_from_2d_idx",
@@ -1730,6 +1734,183 @@ def correction(
     if len(data_sets) > 1:
         axs[0].legend()
     return fig, axs
+
+
+def flux_contributions(
+    res: Simulation,
+    variable: str,
+    *,
+    relative: bool = False,
+    threshold: float = 0.0,
+    protocol: pd.Series | None = None,
+    ax: Axes | None = None,
+    grid: bool = True,
+) -> FigAx:
+    """Plot how every rate contributes to the change of a variable over time.
+
+    Production (stoichiometry times flux > 0) is stacked above zero, consumption
+    below, one colour per reaction, surrogate flux or term. A reversible
+    reaction appears on whichever side its contribution has at each time.
+    The net rate of change is drawn as a line on top.
+
+    Parameters
+    ----------
+    res
+        Simulation result, e.g. of a time course or protocol time course
+    variable
+        Name of the variable
+    relative
+        Whether to show fractions of the total production and consumption
+        at each time point (stacks to ±1, no net line) instead of rates
+    threshold
+        Merge contributors whose share of the total turnover never reaches
+        this fraction into "other (n)"
+    protocol
+        Protocol values to shade, e.g. one column of the protocol DataFrame
+    ax
+        Axis to plot on. Created if None.
+    grid
+        Whether to add a grid
+
+    Returns
+    -------
+    FigAx
+        Figure and Axes objects.
+
+    """
+    contributions = res.get_flux_contributions(variable)
+    # colours by position among all rates, so a rate keeps its colour
+    # across plots of different variables
+    rates = res.model.get_arg_names(
+        include_time=False,
+        include_variables=False,
+        include_parameters=False,
+        include_derived_parameters=False,
+        include_derived_variables=False,
+        include_reactions=True,
+        include_surrogate_variables=False,
+        include_surrogate_fluxes=True,
+        include_readouts=False,
+        include_terms=True,
+    )
+    color_of = {k: f"C{i % 10}" for i, k in enumerate(rates)}
+    contributions = contributions.loc[:, (contributions != 0).any(axis=0)]
+    turnover = contributions.abs().sum(axis=1)
+    share = contributions.abs().div(turnover.where(turnover > 0), axis=0)
+    small = [k for k in contributions.columns if not share[k].max() >= threshold]
+    if len(small) > 1:
+        other = contributions.loc[:, small].sum(axis=1)
+        contributions = contributions.drop(columns=small)
+        contributions[f"other ({len(small)})"] = other
+        color_of[f"other ({len(small)})"] = "0.6"
+
+    production = contributions.clip(lower=0)
+    consumption = contributions.clip(upper=0)
+    if relative:
+        total = production.sum(axis=1)
+        production = production.div(total.where(total > 0), axis=0).fillna(0)
+        total = -consumption.sum(axis=1)
+        consumption = consumption.div(total.where(total > 0), axis=0).fillna(0)
+
+    fig, ax = _default_fig_ax(ax=ax, grid=grid)
+    time = contributions.index.to_numpy(dtype=float)
+    names = [str(k) for k in contributions.columns]
+    colors = [color_of.get(k, "0.3") for k in names]
+    if len(names) > 0:
+        ax.stackplot(time, production.to_numpy().T, colors=colors, labels=names)
+        ax.stackplot(time, consumption.to_numpy().T, colors=colors)
+    ax.axhline(0, color="0.2", linewidth=0.8)
+    if not relative:
+        ax.plot(time, contributions.sum(axis=1), color="black", label="net")
+    if protocol is not None:
+        shade_protocol(protocol, ax=ax, add_legend=False)
+    ax.set(
+        xlabel="time",
+        ylabel="fraction of production / consumption"
+        if relative
+        else f"contribution to d{variable}/dt",
+        title=variable,
+    )
+    if ax.get_legend_handles_labels()[1]:
+        ax.legend(loc="best")
+    return fig, ax
+
+
+def trajectory_similarity(
+    similarity: TrajectorySimilarity
+    | Simulation
+    | OdeSimulation
+    | pd.DataFrame
+    | Iterable[Simulation | OdeSimulation | pd.DataFrame],
+    *,
+    threshold: float = 0.99,
+    variables: list[str] | None = None,
+    annotate: bool = False,
+    ax: Axes | None = None,
+    cmap: str = "viridis",
+) -> tuple[Figure, Axes, QuadMesh]:
+    """Plot the pairwise linear similarity of trajectories as a heatmap.
+
+    Cells show the R² of regressing one trajectory onto another (minimum
+    over all results), ordered by hierarchical clustering so similar
+    trajectories form blocks. Pairs with R² ≥ `threshold`, candidates for
+    lumping, are outlined. NaN (constant in every result) is left blank.
+
+    Parameters
+    ----------
+    similarity
+        Result of `mxlpy.compare.trajectory_similarity`, or one or several
+        simulation results to compute it from
+    threshold
+        Minimal R² to outline a pair
+    variables
+        Names of the trajectories to compare, if `similarity` are results
+    annotate
+        Whether to annotate cells with values
+    ax
+        Axis to plot on. Created if None.
+    cmap
+        Colormap name
+
+    Returns
+    -------
+    tuple[Figure, Axes, QuadMesh]
+        Figure, Axes, and QuadMesh objects.
+
+    """
+    from mxlpy.compare import (  # noqa: PLC0415
+        TrajectorySimilarity,
+        trajectory_similarity,
+    )
+
+    if not isinstance(similarity, TrajectorySimilarity):
+        similarity = trajectory_similarity(similarity, variables=variables)
+    elif variables is not None:
+        msg = "variables can only be given with results"
+        raise ValueError(msg)
+    order = similarity.order
+    df = similarity.r2.loc[order, order]
+    fig, ax, hm = _create_heatmap(
+        ax=ax,
+        df=df,
+        title="trajectory similarity (R²)",
+        xlabel="",
+        ylabel="",
+        xticklabels=order,
+        yticklabels=order,
+        norm=Normalize(vmin=0, vmax=1),
+        annotate=annotate,
+        cmap=cmap,
+    )
+    values = df.to_numpy()
+    for i, j in zip(
+        *np.nonzero(np.nan_to_num(values, nan=0.0) >= threshold), strict=True
+    ):
+        if i != j:
+            ax.add_patch(
+                Rectangle((j, i), 1, 1, fill=False, edgecolor="C3", linewidth=1.5)
+            )
+    return fig, ax, hm
 
 
 def profile_likelihood(

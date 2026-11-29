@@ -3775,11 +3775,60 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         rhs_by_time = {}
         for time, variables in args.iterrows():
             rhs_by_time[time] = self._get_right_hand_side(
-                args=cast(dict, variables.to_dict()),
+                args=cast(dict, {"time": time} | variables.to_dict()),
                 var_names=var_names,
                 cache=cache,
             )
         return pd.DataFrame(rhs_by_time).T
+
+    def get_flux_contributions_time_course(
+        self, variable: str, args: pd.DataFrame
+    ) -> pd.DataFrame:
+        """Contribution of every rate to the derivative of one variable.
+
+        Each column is a reaction, surrogate flux or term times its
+        coefficient for `variable`, with dynamic coefficients evaluated at
+        every time point. The columns sum to the variable's right-hand side.
+
+        Parameters
+        ----------
+        variable
+            Name of the variable
+        args
+            DataFrame where each row contains the model arguments at a time
+            point, as returned by `get_args_time_course`.
+
+        Returns
+        -------
+        pd.DataFrame
+            Contributions by time and rate name
+
+        """
+        if (cache := self._cache) is None:
+            cache = self._create_cache()
+        if variable not in cache.var_names:
+            msg = f"'{variable}' is not a variable of the model"
+            raise KeyError(msg)
+
+        if "time" not in args.columns:
+            args = args.assign(time=args.index.to_numpy(dtype=float))
+        contributions: dict[str, np.ndarray] = {}
+        for static, dynamic in (
+            (cache.stoich_by_cpds, cache.dyn_stoich_by_cpds),
+            (cache.term_stoich_by_cpds, cache.term_dyn_stoich_by_cpds),
+        ):
+            for name, n in static.get(variable, {}).items():
+                contributions[name] = n * args[name].to_numpy(dtype=float)
+            for name, dv in dynamic.get(variable, {}).items():
+                n = np.array(
+                    [
+                        dv.fn(*row)
+                        for row in args.loc[:, dv.args].itertuples(index=False)
+                    ],
+                    dtype=float,
+                )
+                contributions[name] = n * args[name].to_numpy(dtype=float)
+        return pd.DataFrame(contributions, index=args.index)
 
     ##########################################################################
     # Check units
