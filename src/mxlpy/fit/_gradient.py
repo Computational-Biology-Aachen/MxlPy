@@ -281,6 +281,14 @@ class GradientResidual:
             return np.full(int(self.mask.sum()), np.nan)
         return np.asarray(self._scale(prediction), dtype=float).ravel()[self.mask]
 
+    def prediction_vector(self, updates: dict[str, float]) -> Array:
+        """The compared (scaled) prediction entries at `updates`, uncached.
+
+        All `nan` if the simulation failed; entries the prediction lacks are
+        `nan` as well.
+        """
+        return self._pred_vector(self._simulate(updates))
+
     def _vector(self, prediction: pd.DataFrame | pd.Series | None) -> Array:
         pred = self._pred_vector(prediction)
         if self.noise is None:

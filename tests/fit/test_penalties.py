@@ -264,9 +264,9 @@ def test_least_squares_needs_penalty_residuals() -> None:
 
 
 def test_prior_needs_fitted_parameter() -> None:
-    with pytest.raises(ValueError, match="aren't in p0"):
+    with pytest.raises(ValueError, match="aren't estimated"):
         collect_penalties({"k": Normal(0, 1)}, None, ["p"])
-    with pytest.raises(ValueError, match="aren't in p0"):
+    with pytest.raises(ValueError, match="aren't estimated"):
         fit.steady_state(
             _source_model(),
             p0={"p": 3.0},

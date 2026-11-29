@@ -209,7 +209,7 @@ class LabConfig:
     prediction_times
         Time points of the prediction bands of step 5
     mcmc
-        Whether step 5 samples the posterior (single data set only)
+        Whether step 5 samples the posterior (all data sets)
     mcmc_samples
         Posterior samples per chain
     seed

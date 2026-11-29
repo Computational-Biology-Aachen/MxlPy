@@ -115,7 +115,7 @@ res = fit.time_course(
     model, p0=p0, data=data,
     minimizer=fit.LeastSquaresMinimizer(),
     loss_fn=fit.GaussianNll(0.05),   # scalar | Series per observable | DataFrame per point
-    prior={                                 # same mapping as fit.mcmc_*
+    prior={                                 # same mapping as fit.mcmc
         "km": LogNormal(mean=np.log(0.5), sigma=0.2),
         "vmax": SoftBounds(lower=1e-2, upper=1e2, scale=0.2, log=True),  # scale in decades
         "k_deg": Normal(loc=0.1, scale=0.02),
@@ -147,7 +147,7 @@ fit.group_time_course(model, p0=starts, data=data, minimizer=..., callback=fit.J
 
 ### Measurement noise (`fit.Noise`)
 
-One known noise model drives `fit.GaussianNll(noise)`, `fit.Condition(noise=)`, `fit.mcmc_*(noise=)`, `fit.augmented_*(noise=)`, `identify.fisher_information(noise=)` and `identify.validation_profile(noise=)`. Wherever a noise is taken, a plain sigma (float / Series per observable / DataFrame per point) means `Noise(absolute=sigma)`.
+One known noise model drives `fit.GaussianNll(noise)`, `fit.Condition(noise=)`, `fit.mcmc(noise=)`, `fit.augmented_*(noise=)`, `identify.fisher_information(noise=)` and `identify.validation_profile(noise=)`. Wherever a noise is taken, a plain sigma (float / Series per observable / DataFrame per point) means `Noise(absolute=sigma)`.
 
 ```python
 noise = fit.Noise(
@@ -202,25 +202,31 @@ Gate options: every `StepResult.options` maps proposal keys to a `lab.Option(kin
 
 Web UI (`pip install "mxlpy[lab]"`, Starlette + uvicorn; prebuilt SvelteKit frontend shipped in the package, sources in `web/lab`): `mxlpy lab serve RUN_DIR [--host 127.0.0.1] [--port 8765] [--no-token] [--no-browser] [--watch] [--auto]`, `mxlpy lab status RUN_DIR`, `mxlpy lab report RUN_DIR`; from Python `server = run.serve(host=, port=, token=True, open_browser=True, watch=False, auto=False)` → `LabServer` (`.url` with token, `.wait()`, `.stop()`; non-blocking, works in notebooks). Unless `watch` (CLI `--watch`), the server runs the steps in a thread (`run(wait=True)`), and again after the end or an error once a decision changes (e.g. a reopened gate). Localhost by default, token in the URL (then a SameSite cookie) or `Authorization: Bearer`, Host/Origin checked; remote use via `ssh -L 8765:localhost:8765`. API under `/api`: `GET overview`, `GET steps/{step}` (result, options, decision, `charts` + `tables`), `POST steps/{step}/decision` `{"values": {...}}`, `DELETE steps/{step}/decision`, `GET progress/{step}` (loss traces + waterfalls per fit group), `GET live/{step}` (data with the best fit so far), `POST pause|unpause|run`, `GET report`, `GET events` (SSE). The chart/table JSON comes from `mxlpy.lab.views` (`overview(lab)`, `step_view(lab, step)`, `Progress`, `live_fit(current, parameters)`).
 
-## Bayesian posterior sampling (`fit.mcmc_*`)
+## Bayesian posterior sampling (`fit.mcmc`)
 
-Sample the posterior of parameters (or initial conditions) instead of a point estimate, for credible intervals, parameter correlations and prediction uncertainty. `fit.mcmc_steady_state` / `fit.mcmc_time_course` / `fit.mcmc_protocol_time_course` take `(model, *, data, prior, noise, ...)` and return `Result[McmcResult]`.
+Sample the posterior of parameters (or initial conditions) instead of a point estimate, for credible intervals, parameter correlations and prediction uncertainty. `fit.mcmc(model, data, *, prior, noise=None, ...)` returns `Result[McmcResult]`. Like `identify.*` it takes any `fit.Data`: a Series (steady state), a DataFrame (time course; with `protocol=` a protocol time course) or `{name: data | fit.Condition}` for several data sets, each simulated in its condition (`y0`, `protocol`, `parameters`, `local` condition-specific names — sample those names like parameters, they start at the value of the parameter they rename). Built on the same shared problem as fits/identify (`fit._problem`), so data handling is identical. (Replaces `mcmc_steady_state` / `mcmc_time_course` / `mcmc_protocol_time_course`.)
 
-- Likelihood: Gaussian on the **unscaled** data with known `noise` (`fit.Noise` incl. relative part and detection limits, or sigma: float; `pd.Series` per column / steady-state entry; `pd.DataFrame` per point). NaN data are ignored. No `loss_fn` / `standard_scale`.
+- Likelihood: normalised Gaussian log-likelihood on the **unscaled** data, summed over data sets, with known `noise` (`fit.Noise` incl. relative part and detection limits, or sigma: float; `pd.Series` per column / steady-state entry; `pd.DataFrame` per point); `fit.Condition(noise=)` overrides it per data set, every data set needs one. NaN data are ignored; a prediction lacking a data entry (or a failed simulation) is impossible (−inf). No `loss_fn` / `standard_scale`.
 - `prior`: `{name: Distribution}` from `mxlpy.distributions` (each has `log_pdf(x)` and `positive_support`, the `distributions.Prior` protocol). Its keys are the sampled names; every sampled name needs a prior.
 - Positive-support priors (`LogNormal`, `LogUniform`, `Beta`, `Uniform` with `lower_bound >= 0`) are sampled in log space; results are always in natural units.
 - `x0` (optional, subset of `prior`) is the chains' start, default the model's current values (e.g. pass `fit.best_pars`); chains start slightly jittered around it. A non-finite posterior at `x0` returns an `Err`.
 - `sampler=fit.AdaptiveMetropolis(n_warmup=None, adaptation_interval=100, initial_scale=0.1)` (default): adapts the proposal covariance during warm-up (default = `n_samples` steps, discarded), then samples with it frozen. Custom samplers follow `fit.McmcSampler`.
-- Also: `n_samples` (per chain, after warm-up), `n_chains=4`, `seed` (reproducible, independent of `parallel`), `parallel`, `max_workers`, `timeout`, `y0`, `runner`, `postprocess_fn`, `as_deepcopy`.
+- Also: `n_samples` (per chain, after warm-up), `n_chains=4`, `seed` (reproducible, independent of `parallel`), `parallel`, `max_workers`, `timeout`, `y0` / `protocol` (single data set), `runner`, `postprocess_fn`. The model isn't modified.
 
 ```python
 from mxlpy import fit
 from mxlpy.distributions import LogNormal
 
-res = fit.mcmc_time_course(
-    model, data=df,
+res = fit.mcmc(
+    model, df,
     prior={"k1": LogNormal(0, 1), "k2": LogNormal(0, 1)},
     noise=0.05, n_samples=2000, n_chains=4, seed=0,
+).unwrap_or_err()
+# several conditions, with a condition-specific estimate
+res = fit.mcmc(
+    model, {"wt": df_wt, "ko": fit.Condition(df_ko, local={"k2": "k2_ko"})},
+    prior={"k1": LogNormal(0, 1), "k2": LogNormal(0, 1), "k2_ko": LogNormal(0, 1)},
+    noise=fit.Noise(absolute=0.01, relative=0.1),
 ).unwrap_or_err()
 
 res.chains            # (n_chains, n_samples, n_params), names in res.parameter_names

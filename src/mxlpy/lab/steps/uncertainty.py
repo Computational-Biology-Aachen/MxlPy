@@ -97,34 +97,24 @@ def run(state: LabState) -> StepResult:
     artifacts: dict[str, Any] = {"bands": bands}
 
     if config.mcmc:
-        if len(current.conditions) > 1 or any(
-            c.protocol is not None or c.local or c.parameters
-            for c in current.conditions.values()
-        ):
-            messages.append(
-                "MCMC skipped: only a single data set without settings is supported"
-            )
+        res = fit.mcmc(
+            current.model,
+            dict(current.conditions),
+            prior=_priors(current),
+            noise=1.0,
+            n_samples=config.mcmc_samples,
+            x0=dict(current.estimates),
+            runner=current.runner,
+            seed=config.seed,
+            parallel=config.parallel,
+            max_workers=config.max_workers,
+        ).value
+        if isinstance(res, Exception):
+            messages.append(f"MCMC failed: {res}")
         else:
-            ((name, cond),) = current.conditions.items()
-            res = fit.mcmc_time_course(
-                current.model,
-                data=cast(pd.DataFrame, cond.data),
-                prior=_priors(current),
-                noise=cond.noise if cond.noise is not None else 1.0,
-                n_samples=config.mcmc_samples,
-                x0=dict(current.estimates),
-                y0=dict(cond.y0) if cond.y0 else None,
-                runner=current.runner,
-                seed=config.seed,
-                parallel=config.parallel,
-                max_workers=config.max_workers,
-            ).value
-            if isinstance(res, Exception):
-                messages.append(f"MCMC failed: {res}")
-            else:
-                artifacts["mcmc"] = res
-                summary["mcmc"] = {"name": name, "summary": str(res)}
-                messages.append("Posterior sampled with MCMC")
+            artifacts["mcmc"] = res
+            summary["mcmc"] = {"summary": str(res)}
+            messages.append("Posterior sampled with MCMC")
     return StepResult(
         step="uncertainty",
         passed=None,

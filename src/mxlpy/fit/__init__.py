@@ -63,16 +63,15 @@ Instead of a point estimate, sample the posterior distribution of the
 parameters given the data, a known measurement `noise` and a prior
 per parameter, e.g. for credible intervals.
 
-- `mcmc_steady_state`
-- `mcmc_time_course`
-- `mcmc_protocol_time_course`
+- `mcmc`: one or several data sets (steady states, time courses, protocol
+  time courses, `Condition`s), like the identify functions
 
 Samplers: `AdaptiveMetropolis`
 
 Priors and penalties (MAP estimation, regularisation)
 -----------------------------------------------------
 All point-estimate fits take `prior={name: distribution}` (the same mapping
-as `mcmc_*`) and further `penalty=` terms (`Penalty`, `PriorPenalty`), and
+as `mcmc`) and further `penalty=` terms (`Penalty`, `PriorPenalty`), and
 minimise `loss + penalty`. With the `GaussianNll` loss this is a
 maximum-a-posteriori estimate. `Fit.loss` is the loss of the data alone,
 `Fit.penalty` the penalty at the optimum. `L1Penalty` (lasso, elastic net,
@@ -108,7 +107,7 @@ Loss functions
   making fits maximum-likelihood (or, with a `prior`, MAP) estimates
 - Noise: the measurement noise model, sigma from an absolute and a relative
   part (evaluated on the prediction) plus detection limits (censored data).
-  The same object drives `GaussianNll`, `Condition(noise=)`, `mcmc_*(noise=)`
+  The same object drives `GaussianNll`, `Condition(noise=)`, `mcmc(noise=)`
   and `identify.fisher_information(noise=)`
 
 """
@@ -151,9 +150,7 @@ from ._mcmc import (
     McmcChain,
     McmcResult,
     McmcSampler,
-    mcmc_protocol_time_course,
-    mcmc_steady_state,
-    mcmc_time_course,
+    mcmc,
 )
 from ._single import loss_gradient, protocol_time_course, steady_state, time_course
 from .abstract import (
@@ -240,9 +237,7 @@ __all__: list[str] = [
     "joint_time_course",
     "loss_gradient",
     "mae",
-    "mcmc_protocol_time_course",
-    "mcmc_steady_state",
-    "mcmc_time_course",
+    "mcmc",
     "mean",
     "mean_absolute_percentage",
     "mean_squared",

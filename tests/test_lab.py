@@ -522,3 +522,15 @@ def test_waiting_run_goes_on_after_decisions(tmp_path: Path) -> None:
     assert not thread.is_alive()
     # the lock is released once the run returns
     lab.FittingLab.resume(tmp_path / "run").step1_select_parameters()
+
+
+def test_mcmc_samples_all_data_sets(tmp_path: Path) -> None:
+    data = {
+        "a": _data(_decay(), 11),
+        "b": fit.Condition(_data(_decay(), 12, x0=3.0), y0={"x": 3.0}),
+    }
+    settings: dict[str, Any] = {**FAST, "mcmc": True, "mcmc_samples": 30}
+    run = lab.FittingLab(_decay(), data, tmp_path / "run", **settings)
+    res = run.step5_uncertainty()
+    assert "Posterior sampled with MCMC" in res.messages
+    assert set(res.artifacts["mcmc"].parameter_names) >= {"k1", "k2"}

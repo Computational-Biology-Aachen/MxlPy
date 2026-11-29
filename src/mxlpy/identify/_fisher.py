@@ -15,9 +15,17 @@ from scipy import stats
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.distributions import Laplace
 from mxlpy.fit._gradient import GradientResidual, _log_names
 from mxlpy.fit._problem import check_estimable, make_parts
 from mxlpy.fit.abstract import _Settings, _split_p0, as_conditions
+from mxlpy.fit.penalties import (
+    Penalty,
+    PriorPenalty,
+    _penalty_jacobian,
+    _residual_capable,
+    collect_penalties,
+)
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
     steady_state_residual,
@@ -26,10 +34,11 @@ from mxlpy.fit.residuals import (
 from mxlpy.runners import default_runner
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
+    from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.abstract import Data
     from mxlpy.fit.losses import NoiseLike
@@ -65,8 +74,9 @@ class FisherInformation:
         (times the square root of the expected information of a censored
         normal for observables with detection limits). With
         `variance_term`, rows of the information sigma carries about the
-        parameters follow, and the rows get a last index level `term`
-        ("mean" or "variance")
+        parameters follow, with priors their pseudo-residual Jacobian rows;
+        then the rows get a last index level `term` ("mean", "variance" or
+        "prior")
     residuals
         Standardised residuals `(prediction - data) / sigma`, NaN for
         censored entries
@@ -109,10 +119,20 @@ class FisherInformation:
 
     @property
     def matrix(self) -> pd.DataFrame:
-        """Fisher information matrix `F = SᵀS`."""
+        """Fisher information matrix `F = SᵀS`, with priors the posterior precision."""
         s = self.design.to_numpy()
         names = self.design.columns
         return pd.DataFrame(s.T @ s, index=names, columns=names)
+
+    @property
+    def likelihood_matrix(self) -> pd.DataFrame:
+        """Information of the data alone, without the rows of priors."""
+        s = self.design
+        if "term" in s.index.names:
+            s = s[s.index.get_level_values("term") != "prior"]
+        values = s.to_numpy()
+        names = s.columns
+        return pd.DataFrame(values.T @ values, index=names, columns=names)
 
     @property
     def chi2(self) -> float:
@@ -226,6 +246,8 @@ def fisher_information(
     *,
     noise: NoiseLike | None = None,
     variance_term: bool = False,
+    prior: Mapping[str, Prior] | None = None,
+    penalty: Penalty | Sequence[Penalty] | None = None,
     y0: dict[str, float] | None = None,
     protocol: pd.DataFrame | None = None,
     runner: Any | None = None,
@@ -262,6 +284,17 @@ def fisher_information(
         Whether to add the information carried by a sigma that depends on the
         prediction (relative noise), `2 (∂sigma/∂θ)² / sigma²`, i.e. the exact
         Gaussian Fisher information instead of the Gauss-Newton one
+    prior
+        Priors of the parameters, as in the fit functions. Their
+        pseudo-residual Jacobians add rows (`term` "prior") to the design,
+        so `matrix` is the posterior precision of the Laplace approximation
+        (the prior's curvature at the given values) and `covariance` the
+        posterior covariance; `likelihood_matrix` is the data's part.
+        Uniform priors and soft bounds add nothing inside their bounds,
+        Laplace priors raise (no curvature)
+    penalty
+        Further penalties with pseudo-residuals, e.g. `fit.PriorPenalty`
+        with a weight, added like `prior`
     y0
         Initial conditions the fit used, if any. Variables in `parameters`
         are fitted initial values, as in the fit functions
@@ -397,9 +430,17 @@ def fisher_information(
     else:
         residual_variance = 1.0
     design_rows: pd.Index = rows
+    extra_rows, extra_labels = [], []
     if variance_term:
-        design = np.vstack([design, *(b[1] for b in block_parts)])
-        design_rows = _with_term(rows, "mean").append(_with_term(rows, "variance"))
+        extra_rows.append(np.vstack([b[1] for b in block_parts]))
+        extra_labels.append(_with_term(rows, "variance"))
+    if penalties := collect_penalties(prior, penalty, names):
+        prior_rows, prior_labels = _prior_rows(penalties, values, rows)
+        extra_rows.append(prior_rows)
+        extra_labels.append(prior_labels)
+    if extra_rows:
+        design = np.vstack([design, *extra_rows])
+        design_rows = _with_term(rows, "mean").append(extra_labels)
 
     return FisherInformation(
         parameters=pd.Series(values, name="value"),
@@ -410,6 +451,49 @@ def fisher_information(
         log_parameters=log,
         rtol=rtol,
     )
+
+
+def _prior_rows(
+    penalties: list[Penalty], values: dict[str, float], rows: pd.Index
+) -> tuple[Array, pd.MultiIndex]:
+    """Pseudo-residual Jacobian rows of the penalties and their labels.
+
+    A row is labelled with its parameter (or penalty and position) in the
+    observable level, the other data levels empty.
+    """
+    names = list(values)
+    blocks, labels = [], []
+    for p in penalties:
+        if isinstance(p, PriorPenalty) and (
+            laplace := [k for k, v in p.prior.items() if isinstance(v, Laplace)]
+        ):
+            msg = (
+                f"Laplace priors (of {laplace}) aren't differentiable at their "
+                "location and have no curvature elsewhere, so they have no "
+                "Laplace approximation; leave them out of the Fisher information"
+            )
+            raise ValueError(msg)
+        if not _residual_capable(p):
+            msg = (
+                "The Fisher information needs penalties with pseudo-residuals, "
+                f"{type(p).__name__} has none"
+            )
+            raise TypeError(msg)
+        jac = _penalty_jacobian(p, np.array([values[k] for k in p.names], dtype=float))
+        block = np.zeros((jac.shape[0], len(names)))
+        block[:, [names.index(k) for k in p.names]] = jac
+        blocks.append(block)
+        labels += (
+            list(p.names)
+            if isinstance(p, PriorPenalty)
+            else [f"{type(p).__name__}[{i}]" for i in range(jac.shape[0])]
+        )
+    empty = (np.nan,) * (rows.nlevels - 1)
+    index = pd.MultiIndex.from_tuples(
+        [(*empty, label, "prior") for label in labels],
+        names=[*rows.names, "term"],
+    )
+    return np.vstack(blocks), index
 
 
 def _with_term(rows: pd.Index, term: str) -> pd.MultiIndex:

@@ -484,7 +484,7 @@ def collect_penalties(
     fitted = set(names)
     for p in out:
         if unknown := sorted(set(p.names) - fitted):
-            msg = f"Priors and penalties need fitted parameters, these aren't in p0: {unknown}"
+            msg = f"Priors and penalties need fitted parameters, these aren't estimated (in p0 / the fitted values): {unknown}"
             raise ValueError(msg)
     return out
 

@@ -301,7 +301,7 @@ def group_steady_state[M: _Model](
         Prior per fitted parameter (`mxlpy.distributions`), whose negative log
         densities are added to the loss (maximum a posteriori with a
         `GaussianNll` loss, regularisation with others). Parameters without
-        one are unpenalised. Same mapping as for `mcmc_*`
+        one are unpenalised. Same mapping as for `mcmc`
     penalty
         Further penalties added to the loss, see `mxlpy.fit.Penalty`, e.g.
         `PriorPenalty(prior, weight=...)` to weight priors against a
@@ -418,7 +418,7 @@ def group_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Prior per fitted parameter (`mxlpy.distributions`), whose negative log
         densities are added to the loss (maximum a posteriori with a
         `GaussianNll` loss, regularisation with others). Parameters without
-        one are unpenalised. Same mapping as for `mcmc_*`
+        one are unpenalised. Same mapping as for `mcmc`
     penalty
         Further penalties added to the loss, see `mxlpy.fit.Penalty`, e.g.
         `PriorPenalty(prior, weight=...)` to weight priors against a
@@ -537,7 +537,7 @@ def group_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Prior per fitted parameter (`mxlpy.distributions`), whose negative log
         densities are added to the loss (maximum a posteriori with a
         `GaussianNll` loss, regularisation with others). Parameters without
-        one are unpenalised. Same mapping as for `mcmc_*`
+        one are unpenalised. Same mapping as for `mcmc`
     penalty
         Further penalties added to the loss, see `mxlpy.fit.Penalty`, e.g.
         `PriorPenalty(prior, weight=...)` to weight priors against a
