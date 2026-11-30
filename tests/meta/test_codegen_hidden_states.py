@@ -18,7 +18,11 @@ from mxlpy.meta import (
     generate_model_code_latex,
     generate_mxlpy_code,
 )
-from mxlpy.meta.codegen_latex import generate_latex_code, to_tex_export
+from mxlpy.meta.codegen_latex import (
+    generate_latex_code,
+    get_model_tex_diff,
+    to_tex_export,
+)
 from mxlpy.types import InitialAssignment
 
 if TYPE_CHECKING:
@@ -278,3 +282,22 @@ def test_latex_diff_of_blocks() -> None:
     _assert_balanced(tex)
     assert r"Output scales $s^{\mathrm{aug}}$ & $2, 1$" in tex
     assert generate_latex_diff(old, old, only_changes=True).full() == ""
+
+
+def test_latex_glossary_renames_blocks() -> None:
+    gls = {"S": "substrate", "v2": "rtwo", "sc": "scl"}
+    tex = generate_latex_code(_augmented(), gls)
+    _assert_balanced(tex)
+    for target in (r"\acrfull{substrate}", r"\acrfull{rtwo}"):
+        term = (
+            rf"\mathrm{{scl}} \cdot s^{{\mathrm{{aug}}}}_{{\mathrm{{{target}}}}}\, "
+            rf"\left(W_{{\mathrm{{aug}}}}\, h_{{\mathrm{{aug}}}}\right)"
+            rf"_{{\mathrm{{{target}}}}}"
+        )
+        assert term + r" + 1\right)" in tex
+    assert r"Inputs $u_{\mathrm{aug}}$ & $\mathrm{substrate}, \mathrm{P}$" in tex
+    new = _augmented().update_hidden_states("aug", output_scales={"S": 2.0})
+    diff = get_model_tex_diff(_augmented(), new, gls)
+    _assert_balanced(diff)
+    assert r"Targets & $\mathrm{\acrfull{substrate}}, \mathrm{\acrfull{rtwo}}$" in diff
+    assert r"Scale & $\mathrm{scl}$" in diff

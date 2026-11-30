@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 import sympy
@@ -641,7 +641,22 @@ class TexExport:
                 )
                 for k, v in self.terms.items()
             },
-            hidden_states=self.hidden_states,
+            hidden_states=[
+                replace(
+                    b,
+                    states=[gls.get(i, i) for i in b.states],
+                    inputs=[gls.get(i, i) for i in b.inputs],
+                    input_scales={gls.get(k, k): v for k, v in b.input_scales.items()},
+                    # matched against the renamed reactions and diff_eqs
+                    targets=[_add_gls_if_found(i) for i in b.targets],
+                    output_scales={
+                        _add_gls_if_found(k): v for k, v in b.output_scales.items()
+                    },
+                    scale=None if b.scale is None else gls.get(b.scale, b.scale),
+                    h0={gls.get(k, k): v for k, v in b.h0.items()},
+                )
+                for b in self.hidden_states
+            ],
         )
 
     def _corrections(
