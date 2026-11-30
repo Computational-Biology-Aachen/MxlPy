@@ -1813,6 +1813,8 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         positive: bool = False,
         monotone: bool = False,
         initial_slope: float | None = None,
+        unit: sympy.Expr | None = None,
+        display_name: str | None = None,
     ) -> Self:
         """Add a time-dependent input as a cubic spline with fitted knot values.
 
@@ -1821,11 +1823,21 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         interpolating them over time (`fns_input.cubic_spline`). Fit the knot
         parameters to estimate an unknown input from downstream data.
 
+        To replace an existing parameter or derived value by a spline, remove
+        it first. Everything reading `name` then reads the spline, in
+        simulations, fits and sensitivities.
+
         Examples
         --------
             >>> model.add_spline_input("light", knots=[0, 10, 20, 40], initial=100.0,
             ...                        positive=True)
             >>> fit.time_course(model, p0={"light_0": 100.0, ...}, data=data, ...)
+
+            Replace the constant parameter `light` by a spline
+
+            >>> model.remove_parameter("light").add_spline_input(
+            ...     "light", knots=[0, 10, 20, 40], initial=100.0
+            ... )
 
         Parameters
         ----------
@@ -1841,6 +1853,11 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             Monotone spline without overshoot between knots
         initial_slope
             Fixed first derivative at the first knot, e.g. 0
+        unit
+            Unit of the input, also the unit of its knot values
+        display_name
+            Human-readable name of the input. The knot values are named
+            `"{display_name} (t = {knot})"`.
 
         Returns
         -------
@@ -1858,6 +1875,8 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             positive=positive,
             monotone=monotone,
             initial_slope=initial_slope,
+            unit=unit,
+            display_name=display_name,
         )
 
     def get_derived_parameter_names(self) -> list[str]:

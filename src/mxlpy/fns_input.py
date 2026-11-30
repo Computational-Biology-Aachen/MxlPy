@@ -437,9 +437,18 @@ def _add_spline_input[M](
     positive: bool,
     monotone: bool,
     initial_slope: float | None,
+    unit: sympy.Expr | None,
+    display_name: str | None,
 ) -> M:
     """Implementation of the builders' `add_spline_input`."""
     names = spline_parameter_names(name, len(knots))
+    if taken := [k for k in (name, *names) if k in model.ids]:  # type: ignore[attr-defined]
+        msg = (
+            f"Spline input {name!r}: the names {taken} already exist. To replace "
+            "a parameter or derived value by a spline, remove it first, e.g. "
+            f"model.remove_parameter({name!r}).add_spline_input({name!r}, ...)"
+        )
+        raise NameError(msg)
     values = (
         [float(cast("float", initial))] * len(knots)
         if np.ndim(initial) == 0
@@ -454,6 +463,16 @@ def _add_spline_input[M](
     fn = cubic_spline(
         knots, positive=positive, monotone=monotone, initial_slope=initial_slope
     )
-    model.add_parameters(dict(zip(names, values, strict=True)))  # type: ignore[attr-defined]
-    model.add_derived(name, fn, args=["time", *names])  # type: ignore[attr-defined]
+    for knot_name, knot, value in zip(names, knots, values, strict=True):
+        model.add_parameter(  # type: ignore[attr-defined]
+            knot_name,
+            value,
+            unit=unit,
+            display_name=None
+            if display_name is None
+            else f"{display_name} (t = {float(knot):g})",
+        )
+    model.add_derived(  # type: ignore[attr-defined]
+        name, fn, args=["time", *names], unit=unit, display_name=display_name
+    )
     return model

@@ -173,6 +173,10 @@ model.add_spline_input("EGF", knots=[0, 5, 10, 30, 60], initial=1.0, positive=Tr
 # positive=True: spline of log values, exp'd (stays > 0); monotone=True: Fritsch-Butland monotone cubic (no overshoot);
 # initial_slope=0.0: clamped start (default natural). Same as:
 model.add_derived("EGF", inp.cubic_spline(knots, positive=True), args=["time", *inp.spline_parameter_names("EGF", 5)])
+# unit= / display_name= go to the derived value; knot parameters share the unit, display names "{display_name} (t = {knot})"
+# Replace an existing parameter / derived value: remove it first (add_spline_input never overwrites, raises NameError);
+# dependents then read the spline in simulations, fits and sensitivities
+model.remove_parameter("light").add_spline_input("light", knots=[0, 10, 20, 40], initial=100.0, unit=units.mumol)
 fit.time_course(model, p0={"EGF_0": 1.0, ..., "k1": 0.1}, data=data, loss_fn=fit.GaussianNll(0.05),
                 minimizer=fit.LeastSquaresMinimizer(), transform="log")
 ```

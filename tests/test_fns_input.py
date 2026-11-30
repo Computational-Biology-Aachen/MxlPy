@@ -17,11 +17,13 @@ from mxlpy import (
     fit,
     fns,
     fns_input,
+    forward_sensitivities,
     load,
     save,
 )
 from mxlpy.meta import generate_model_code_jax, generate_model_code_mxlweb
 from mxlpy.meta.source_tools import fn_to_sympy_expr
+from mxlpy.units import mmol
 
 KNOTS = [0.0, 5.0, 10.0, 30.0, 60.0]
 VALUES = [1.0, 3.0, 2.0, 5.0, 4.0]
@@ -221,6 +223,76 @@ def test_add_spline_input() -> None:
         KineticModelBuilder().add_spline_input(
             "v", [0.0, 1.0], initial=0.0, positive=True
         )
+
+
+def test_spline_input_unit_and_display_name() -> None:
+    m = KineticModelBuilder().add_spline_input(
+        "v", [0.0, 2.5], unit=mmol, display_name="Light"
+    )
+    pars = m.get_raw_parameters()
+    assert pars["v_0"].unit == mmol
+    assert pars["v_1"].display_name == "Light (t = 2.5)"
+    derived = m.get_raw_derived()["v"]
+    assert derived.unit == mmol
+    assert derived.display_name == "Light"
+    m2 = OdeModelBuilder().add_spline_input("v", [0.0, 1.0], unit=mmol)
+    assert m2.get_raw_derived()["v"].unit == mmol
+
+
+def _constant_input(kind: str) -> KineticModelBuilder:
+    """`_driven` with a constant input `u` (parameter or derived value)."""
+    m = KineticModelBuilder().add_variables({"x": 0.0}).add_parameters({"k": 0.5})
+    if kind == "parameter":
+        m.add_parameter("u", 1.0)
+    else:
+        m.add_parameter("c", 1.0).add_derived("u", fns.constant, args=["c"])
+    m.add_reaction("vin", fns.constant, args=["u"], stoichiometry={"x": 1})
+    m.add_reaction("vout", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1})
+    return m
+
+
+def test_spline_input_existing_name_raises() -> None:
+    m = _constant_input("parameter")
+    ids = m.ids
+    with pytest.raises(NameError, match="remove it first"):
+        m.add_spline_input("u", knots=[0.0, 5.0, 10.0, 20.0])
+    assert m.ids == ids
+
+
+@pytest.mark.parametrize("kind", ["parameter", "derived"])
+def test_replace_by_spline_input(kind: str, data) -> None:  # noqa: ANN001
+    m = _constant_input(kind)
+    if kind == "parameter":
+        m.remove_parameter("u")
+    else:
+        m.remove_derived("u")
+    m.add_spline_input("u", knots=[0.0, 5.0, 10.0, 20.0], initial=1.0, positive=True)
+    t = data.index.to_numpy()
+    res = (
+        Simulator(m.update_parameters(TRUE_KNOTS))
+        .simulate_time_course(t)
+        .get_result()
+        .unwrap_or_err()
+    )
+    np.testing.assert_allclose(
+        res.variables.loc[t, "x"].to_numpy(), data["x"].to_numpy(), rtol=1e-6
+    )
+
+    fitted = fit.time_course(
+        m.update_parameters(dict.fromkeys(TRUE_KNOTS, 1.0)),
+        p0=dict.fromkeys(TRUE_KNOTS, 1.0),
+        data=data,
+        loss_fn=fit.GaussianNll(0.01),
+        minimizer=fit.LeastSquaresMinimizer(),
+        transform="log",
+    ).unwrap_or_err()
+    for k, v in TRUE_KNOTS.items():
+        assert fitted.best_pars[k] == pytest.approx(v, rel=1e-4)
+
+    sens = forward_sensitivities.time_course(m, t, list(TRUE_KNOTS)).unwrap_or_err()
+    assert sens.wrt == list(TRUE_KNOTS)
+    assert np.all(np.isfinite(sens.to_array()))
+    assert np.any(sens.to_array() != 0)
 
 
 def test_input_estimation(data) -> None:  # noqa: ANN001
