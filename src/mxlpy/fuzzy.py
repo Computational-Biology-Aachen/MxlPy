@@ -18,7 +18,7 @@ from loky import ProcessPoolExecutor
 from tqdm import tqdm, trange
 
 from mxlpy.runners import DynamicRunner, KineticRunner
-from mxlpy.simulation import Simulation
+from mxlpy.simulation import Simulation, _align_time, _simulation_times
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -105,10 +105,12 @@ def _thompson_worker(
     runner: DynamicRunner[KineticModelBuilder, Simulation],
 ) -> tuple[dict[str, int], pd.DataFrame | None]:
     idxs, parameters = inp
-    res = runner.time_course(model.update_parameters(parameters), data.index)
+    res = runner.time_course(
+        model.update_parameters(parameters), _simulation_times(data.index)
+    )
     match val := res.value:
         case Simulation():
-            return idxs, val.get_variables()
+            return idxs, _align_time(val.get_variables(), data.index)
         case _:
             return idxs, None
 
