@@ -1181,7 +1181,9 @@ def protocol_time_course_pullback(
         support protocols: `auto` uses adjoints where they are cheaper (see
         `uses_adjoint`) and finite differences otherwise
     displacement
-        Relative step of the finite differences
+        Relative step of the finite differences. Models with switches
+        narrower than the step need a smaller one, see
+        `forward_sensitivities.time_course`
 
     Returns
     -------
@@ -1486,7 +1488,9 @@ def protocol_time_course(
     method
         As for `protocol_time_course_pullback`
     displacement
-        Relative step of the finite differences
+        Relative step of the finite differences. Models with switches
+        narrower than the step need a smaller one, see
+        `forward_sensitivities.time_course`
 
     Returns
     -------

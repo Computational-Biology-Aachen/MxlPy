@@ -725,7 +725,11 @@ def time_course(
         sensitivities unless the model can't be differentiated symbolically
     displacement
         Relative step for the finite differences. Too small steps amplify the
-        integration error, ~ (integrator tolerance) ** (1/3) works well
+        integration error, ~ (integrator tolerance) ** (1/3) works well. Too
+        large steps straddle switches narrower than the step (e.g. steep
+        sigmoids around a threshold), which can make the derivatives w.r.t.
+        the parameters driving them wrong by orders of magnitude: models with
+        such switches need a smaller step (e.g. 1e-5)
     parallel
         Whether to run the perturbed simulations of finite differences in
         parallel. Starting the worker processes takes ~1 s, so this only pays
@@ -832,7 +836,11 @@ def steady_state(
         sensitivities unless the model can't be differentiated symbolically
     displacement
         Relative step for the finite differences. Too small steps amplify the
-        integration error, ~ (integrator tolerance) ** (1/3) works well
+        integration error, ~ (integrator tolerance) ** (1/3) works well. Too
+        large steps straddle switches narrower than the step (e.g. steep
+        sigmoids around a threshold), which can make the derivatives w.r.t.
+        the parameters driving them wrong by orders of magnitude: models with
+        such switches need a smaller step (e.g. 1e-5)
     parallel
         Whether to run the perturbed simulations of finite differences in
         parallel. Starting the worker processes takes ~1 s, so this only pays

@@ -103,7 +103,7 @@ KineticRunner(parallel=True, max_workers=8)   # OdeRunner too: finite-difference
 
 - Variable names in `wrt` give sensitivities w.r.t. their initial values. Derived parameters / initial-assignment parameters are rejected (differentiate w.r.t. the parameters they're computed from).
 - Without `y0`, initial values come from the model, so parameter-dependent initial assignments are differentiated too.
-- `method="forward"` raises if symbolic differentiation isn't possible; `displacement` (default `1e-3`) is the relative finite-difference step — smaller steps amplify integrator noise.
+- `method="forward"` raises if symbolic differentiation isn't possible; `displacement` (default `1e-3`) is the relative finite-difference step — smaller steps amplify integrator noise, larger ones straddle switches narrower than the step (steep sigmoids, e.g. pH thresholds of width 1e-3): derivatives w.r.t. the parameters driving them can be wrong by orders of magnitude, so pass e.g. `displacement=1e-5` (with tight tolerances) for such models.
 - `parallel=False` / `max_workers=None` on `forward_sensitivities.time_course` / `steady_state` and on `KineticRunner` / `OdeRunner` only affect the finite-difference path (symbolic forward sensitivities and adjoints ignore them). Opt-in because starting the worker pool costs ~1.5 s: worth it for slow simulations or many parameters (two perturbed simulations per parameter), not for a few fast ones.
 - Integrators compiling the model themselves (`compiles_model = True`: `Native`, `Diffrax`) always use finite differences (use (discrete) adjoint gradients with `Native` for loss gradients).
 - Returns `Result[ForwardSensitivities]`; integration failures are values, call `.unwrap_or_err()`.

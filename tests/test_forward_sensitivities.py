@@ -247,6 +247,54 @@ def test_runner_chooses_the_method() -> None:
     )
 
 
+def _switch(clock: float, threshold: float, width: float) -> float:
+    return 0.5 * (1 + np.tanh((clock - threshold) / (2 * width)))
+
+
+def _switched_on() -> KineticModelBuilder:
+    """x' = switch(t - threshold) of width 1e-3, so dx/dthreshold = -switch."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"rate": 1.0, "threshold": 10.0, "width": 1e-3})
+        .add_variables({"clock": 0.0, "x": 0.0})
+        .add_reaction("tick", fns.constant, args=["rate"], stoichiometry={"clock": 1})
+        .add_reaction(
+            "on",
+            _switch,
+            args=["clock", "threshold", "width"],
+            stoichiometry={"x": 1},
+        )
+    )
+
+
+def test_finite_differences_need_steps_below_switch_widths() -> None:
+    """The default step (1e-2 here) straddles the switch of width 1e-3 (#283)."""
+    t = np.array([9.0, 10.005, 11.0])
+    exact = (
+        KineticRunner(derivatives="forward")
+        .time_course_sensitivities(_switched_on(), t, ["threshold"])
+        .unwrap_or_err()
+        .derivatives["threshold"]["x"]
+        .to_numpy()
+    )
+    np.testing.assert_allclose(
+        exact, [0.0, -_switch(10.005, 10.0, 1e-3), -1.0], atol=1e-5
+    )
+
+    def fd(runner: KineticRunner) -> np.ndarray:
+        return (
+            runner.time_course_sensitivities(_switched_on(), t, ["threshold"])
+            .unwrap_or_err()
+            .derivatives["threshold"]["x"]
+            .to_numpy()
+        )
+
+    default = fd(KineticRunner(derivatives="finite_difference"))
+    assert abs(default[1] / exact[1] - 1) > 0.1
+    small = fd(KineticRunner(derivatives="finite_difference", displacement=1e-5))
+    np.testing.assert_allclose(small, exact, rtol=1e-3, atol=1e-6)
+
+
 def test_sensitivities_leave_model_unchanged() -> None:
     model = _chain()
     before = model.get_parameter_values()

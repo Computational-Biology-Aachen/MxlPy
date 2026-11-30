@@ -186,7 +186,9 @@ class _IntegratingRunner[
         differentiated symbolically, and adjoints for the gradients of large
         problems and `Native` (see `adjoint_sensitivities.uses_adjoint`)
     displacement
-        Relative step of the finite differences
+        Relative step of the finite differences. Models with switches
+        narrower than the step (e.g. steep sigmoids around a threshold) need
+        a smaller one, see `forward_sensitivities.time_course`
     parallel
         Whether to run the perturbed simulations of finite-difference
         sensitivities in parallel (~1 s start-up, so only for slow models)
