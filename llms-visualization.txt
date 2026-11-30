@@ -42,6 +42,20 @@ plot.heatmap_from_2d_idx(scan_result.variables, variable="x")  # one variable ov
 fig, axs = plot.heatmaps_from_2d_idx(scan_result.variables)    # all variables at once
 ```
 
+### Flux contributions & trajectory similarity
+
+```python
+# Which reaction drives a variable when: stoichiometry × flux per reaction / surrogate flux / term,
+# production stacked above zero, consumption below (a reversible reaction switches side with its sign),
+# net dX/dt as a line. Data: res.get_flux_contributions("X") (columns sum to the right-hand side).
+fig, ax = plot.flux_contributions(res, "X", relative=False, threshold=0.05, protocol=protocol["k1"])
+
+# Model-reduction hint: R² of regressing every trajectory onto every other (min over results),
+# clustered; pairs ≥ threshold outlined. Data: compare.trajectory_similarity(results, variables=None)
+# -> TrajectorySimilarity(r2, order).groups(threshold) (connected components, lumping candidates).
+fig, ax, hm = plot.trajectory_similarity([res_ctrl, res_mutant], threshold=0.99)
+```
+
 ### Violins (distributions / Monte Carlo)
 
 ```python

@@ -4,7 +4,7 @@
 
 ## Parameter scans (`mxlpy.scan`)
 
-Sweep one or more parameters and collect steady-state, time-course or protocol results. The parameter set is a `pandas.DataFrame` (one row per combination, columns = parameter names) passed as `to_scan=`. Build multi-dimensional grids with `cartesian_product`. Scans run **in parallel by default** and return a result object with `.variables`, `.fluxes`, `.combined`, unpackable as `(variables, fluxes)`.
+Sweep one or more parameters and collect steady-state, time-course or protocol results. The parameter set is a `pandas.DataFrame` (one row per combination, columns = parameter names) passed as `to_scan=`. Build multi-dimensional grids with `cartesian_product`. Columns may be parameters or variables (initial values); a derived parameter or one set by an `InitialAssignment` raises a `ValueError` naming the parameters it is computed from (setting it would replace the assignment by a constant; scan those instead). The same holds for `mc_to_scan` in `mc`. Scans run **in parallel by default** and return a result object with `.variables`, `.fluxes`, `.combined`, unpackable as `(variables, fluxes)`.
 
 ```python
 import numpy as np, pandas as pd
@@ -115,7 +115,7 @@ elas.xs("v1", level=1)       # time x variables of one reaction
 
 ### Steady-state stability
 
-Classify a steady state from the eigenvalues of the Jacobian. `steady_state_stability(model, y0)` returns a `SteadyStateStability` with `eigenvalues`, `spectral_abscissa` (largest real part; negative ⟺ stable), `is_stable`, `has_oscillatory` (any nonzero imaginary part), and `classification` (`"stable node"`, `"stable spiral"`, `"unstable node"`, `"unstable spiral"`, `"saddle point"`, `"centre"`, `"non-hyperbolic"`).
+Classify a steady state from the eigenvalues of the Jacobian. `steady_state_stability(model, y0)` returns a `SteadyStateStability` with `eigenvalues`, `spectral_abscissa` (largest real part; negative ⟺ stable), `is_stable`, `has_oscillatory` (any nonzero imaginary part), and `classification` (`"stable node"`, `"stable spiral"`, `"unstable node"`, `"unstable spiral"`, `"saddle point"`, `"centre"`, `"non-hyperbolic"`). The Jacobian is evaluated numerically at the steady state with the chain rule through the model graph (`symbolic.jacobian_fn`), so its cost grows linearly with the model, also for deep hidden-state blocks.
 
 ```python
 from mxlpy import Simulator

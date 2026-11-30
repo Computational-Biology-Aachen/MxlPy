@@ -83,6 +83,7 @@ print(cg.model); print(cg.derived); print(cg.inits)
 - `free_parameters=[...]` — leave these as function arguments instead of inlined constants (to drive scans/fits in the target environment).
 - `derived_to_calculate=[...]` — emit only these derived quantities; intermediates needed solely for omitted ones are pruned.
 - Code targets raise `ValueError` on untranslatable constructs (a loud failure beats nonsense output).
+- Every function takes the model time as its first argument, `time`, which is the name the expressions use (also in MATLAB/Octave, `model(time, variables)`). Rust prints every number as `f64` and parenthesises `if`/`else` expressions (e.g. piecewise `fns_input` splines and steps), so the output compiles as is.
 
 ### LaTeX
 
@@ -98,3 +99,8 @@ print(meta.generate_latex_document(meta.generate_model_code_latex(model)))
 ```
 
 The LaTeX exporter inserts a red placeholder for untranslatable equations (rather than raising) and continues, so the rest of the document remains usable.
+
+Terms and hidden-state blocks (`generate_mxlpy_code`, `generate_model_code_latex`, `generate_latex_diff`, `codegen_latex.to_tex_export` / `generate_latex_code`):
+
+- `generate_mxlpy_code` emits each block as `add_hidden_states(...)` (structure: `n_hidden`, targets, mechanism, layers, activation, inputs, input scales, `scale`, seed) followed by `update_hidden_states(name, weights=[...], biases=[...], readout=[[...]], h0=[...], output_scales={...})` with the values as literals, and `update_variable(h, InitialAssignment(...))` for assigned `h(0)`. Blocks come after the user terms on their targets, so terms on one target compose in the same order, and terms, blocks and readouts each come after the names they read. Linear hidden layers (as read from mxlweb `nn_blocks`) are `activation=None`. Blocks with per-layer or custom (MathML) activations or an activated output layer raise `NotImplementedError` (save them with `mxlpy.save`).
+- LaTeX: user terms are derived quantities shown with their mechanism on their target (`base + t`, `base · (t + 1)`, a callable written out symbolically). A block is `s^b_x (W_b h_b)_x` on each target (times its `scale` parameter), one line `dh_b/dt = NN_b(u_b / s^b_u, h_b)`, and a `tabular` with hidden states, inputs, input/output scales, targets, mechanism, `h(0)`, layer sizes, activations and the number of weights. Weights, internal nodes and hidden states never appear one by one. The table data is `HiddenStates.summary(name)` (`get_raw_hidden_states()[name].summary(name)`).
