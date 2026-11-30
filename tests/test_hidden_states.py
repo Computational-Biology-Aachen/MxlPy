@@ -15,6 +15,7 @@ import pytest
 
 from mxlpy import (
     KineticModelBuilder,
+    NNActivation,
     OdeModelBuilder,
     Simulator,
     adjoint_sensitivities,
@@ -22,6 +23,7 @@ from mxlpy import (
     fns,
     forward_sensitivities,
 )
+from mxlpy._hidden_states import NNLayer
 from mxlpy.composition import compose
 from mxlpy.integrators import Native, Scipy
 from mxlpy.meta import generate_model_code_py
@@ -531,6 +533,19 @@ def test_update_hidden_states_weights() -> None:
     np.testing.assert_array_equal(
         model.get_raw_hidden_states()["aug"].weights[0], weights[0]
     )
+
+
+def test_custom_activations_are_checked() -> None:
+    swish = NNLayer.of(3, NNActivation("swish", "x / (1 + exp(-x))"))
+    assert swish.activation == "swish"
+    assert swish.expression is not None
+    # a built-in activation's definition is stored by name
+    tanh = NNLayer.of(3, NNActivation("tanh", "tanh(x)"))
+    assert tanh == NNLayer(3, "tanh")
+    with pytest.raises(ValueError, match="only use the symbol x, not"):
+        NNActivation("scaled", "a * x")
+    with pytest.raises(ValueError, match="differs from the built-in"):
+        NNActivation("tanh", "2 * tanh(x)")
 
 
 def test_summary() -> None:

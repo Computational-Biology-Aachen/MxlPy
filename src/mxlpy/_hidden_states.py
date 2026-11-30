@@ -96,15 +96,31 @@ class NNActivation:
     Attributes
     ----------
     name
-        Name of the activation
+        Name of the activation. The name of a built-in one (`ACTIVATIONS`)
+        needs its definition
     expression
-        The activation over the symbol `x`, a sympy expression or a string
-        `sympy.sympify` parses
+        The activation over the symbol `x` (no other symbols), a sympy
+        expression or a string `sympy.sympify` parses
 
     """
 
     name: str
     expression: sympy.Expr | str
+
+    def __post_init__(self) -> None:
+        """Check that the expression is over `x` and doesn't shadow a built-in."""
+        expr = self.expr()
+        if other := sorted(str(s) for s in expr.free_symbols - {_X}):
+            msg = f"The activation {self.name!r} can only use the symbol x, not {other}"
+            raise ValueError(msg)
+        if (fn := ACTIVATIONS.get(self.name)) is not None and sympy.simplify(
+            expr - fn(_X)
+        ) != 0:
+            msg = (
+                f"The activation {self.name!r} differs from the built-in one of "
+                "that name, give it another name"
+            )
+            raise ValueError(msg)
 
     def expr(self) -> sympy.Expr:
         """The expression as sympy."""
@@ -148,17 +164,14 @@ class NNLayer:
     def of(cls, width: int, activation: str | NNActivation | None) -> NNLayer:
         """A layer with a named activation, or a custom one.
 
-        A custom activation equal to the named one in `ACTIVATIONS` is stored
-        by name only.
+        A custom activation of a built-in name (`ACTIVATIONS`), which
+        `NNActivation` checks to be the built-in one, is stored by name only.
         """
         if not isinstance(activation, NNActivation):
             return cls(width, activation)
-        expr = activation.expr()
-        if (fn := ACTIVATIONS.get(activation.name)) is not None and (
-            sympy.simplify(expr - fn(_X)) == 0
-        ):
+        if activation.name in ACTIVATIONS:
             return cls(width, activation.name)
-        return cls(width, activation.name, expr)
+        return cls(width, activation.name, activation.expr())
 
 
 @dataclass(slots=True)
