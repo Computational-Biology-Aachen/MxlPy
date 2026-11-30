@@ -344,9 +344,9 @@ def _codegen_hidden_states(k: str, block: HiddenStates, *, ctx: Context) -> str:
         or output.activation is not None
     ):
         msg = (
-            f"Hidden-state block {k!r}: only blocks with one named activation for "
-            "all hidden layers and a linear output layer can be generated as "
-            "code, save the model with mxlpy.save instead"
+            f"Hidden-state block {k!r}: only blocks with one activation (named "
+            "or linear) for all hidden layers and a linear output layer can be "
+            "generated as code, save the model with mxlpy.save instead"
         )
         raise NotImplementedError(msg)
     s = f"{ctx.space}  "
@@ -429,6 +429,55 @@ def _codegen_readout(
     )
 
 
+def _late_order(model: KineticModelBuilder) -> list[tuple[str, str]]:
+    """Terms, blocks and readouts, each after the names it reads.
+
+    Starts from terms, blocks, readouts and keeps that order where nothing
+    forces another: terms before the blocks on their target, so terms on one
+    target compose in the same order.
+    """
+    terms = model.get_raw_terms()
+    blocks = model.get_raw_hidden_states(as_copy=False)
+    readouts = model.get_raw_readouts()
+    items: list[tuple[str, str]] = [
+        *(("term", k) for k in terms),
+        *(("block", k) for k in blocks),
+        *(("readout", k) for k in readouts),
+    ]
+    defines: dict[tuple[str, str], set[str]] = {
+        **{("term", k): {k} for k in terms},
+        **{
+            ("block", k): {
+                k,
+                *b.state_names(k),
+                *b.node_names(k),
+                *b.term_names(k),
+            }
+            for k, b in blocks.items()
+        },
+        **{("readout", k): {k} for k in readouts},
+    }
+    reads: dict[tuple[str, str], set[str]] = {
+        **{("term", k): set(v.args) for k, v in terms.items()},
+        **{
+            ("block", k): set(b.inputs)
+            | {t for t, v in terms.items() if v.target in b.targets}
+            for k, b in blocks.items()
+        },
+        **{("readout", k): set(v.args) for k, v in readouts.items()},
+    }
+    pending = list(items)
+    order: list[tuple[str, str]] = []
+    while pending:
+        unmet = {n for i in pending for n in defines[i]}
+        item = next(
+            (i for i in pending if not (reads[i] - defines[i]) & unmet), pending[0]
+        )
+        pending.remove(item)
+        order.append(item)
+    return order
+
+
 def generate_mxlpy_code(
     model: KineticModelBuilder,
     *,
@@ -441,8 +490,8 @@ def generate_mxlpy_code(
     """Generate MxlPy source code without a symbolic representation round-trip.
 
     Hidden-state blocks are written with their weights, readout and `h0` as
-    literals, after the user terms, so terms on one target compose in the
-    same order.
+    literals, after the user terms on their targets, so terms on one target
+    compose in the same order, and after the readouts they read.
 
     Parameters
     ----------
@@ -492,19 +541,18 @@ def generate_mxlpy_code(
         if (gen := _codegen_surrogate(k, surrogate, ctx=ctx)) is not None:
             surrogate_source.append(gen)
 
-    # Terms, then blocks: terms on one target compose in this order
-    term_source = [
-        _codegen_term(k, term, ctx=ctx) for k, term in model.get_raw_terms().items()
-    ]
-    term_source.extend(
-        _codegen_hidden_states(k, block, ctx=ctx)
-        for k, block in model.get_raw_hidden_states(as_copy=False).items()
-    )
-
-    # Readouts
-    readout_source = []
-    for k, ro in model.get_raw_readouts().items():
-        readout_source.append(_codegen_readout(k, ro, ctx=ctx))
+    # Terms, blocks and readouts, each after what it reads
+    terms = model.get_raw_terms()
+    blocks = model.get_raw_hidden_states(as_copy=False)
+    readouts = model.get_raw_readouts()
+    late_source = []
+    for kind, k in _late_order(model):
+        if kind == "term":
+            late_source.append(_codegen_term(k, terms[k], ctx=ctx))
+        elif kind == "block":
+            late_source.append(_codegen_hidden_states(k, blocks[k], ctx=ctx))
+        else:
+            late_source.append(_codegen_readout(k, readouts[k], ctx=ctx))
 
     functions_source = "\n\n".join(ctx.functions.values())
     fn_block = "\n" if len(ctx.functions) == 0 else f"\n\n{functions_source}\n"
@@ -532,10 +580,8 @@ def generate_mxlpy_code(
         source.append("\n".join(reactions_source))
     if surrogate_source:
         source.append("\n".join(surrogate_source))
-    if term_source:
-        source.append("\n".join(term_source))
-    if readout_source:
-        source.append("\n".join(readout_source))
+    if late_source:
+        source.append("\n".join(late_source))
     if as_assignment:
         source.append("    return m  # noqa: RET504")
     else:

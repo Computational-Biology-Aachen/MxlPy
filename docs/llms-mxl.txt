@@ -153,7 +153,7 @@ model.get_term_contributions()          # Δ per term: dx/dt = base + ΣΔ
 model.get_fluxes(corrected=True)        # reaction rates incl. their terms (default: mechanistic)
 
 # Hidden-state block (states aug_h0.., weights aug_w{l}_{i}_{j}, aug_b{l}_{i}, readout aug_W_{k}_{i})
-model.add_hidden_states("aug", n_hidden=1, layers=(8,), activation="tanh",
+model.add_hidden_states("aug", n_hidden=1, layers=(8,), activation="tanh",  # None: linear
                         targets=["P"], mechanism="relative", input_scales={"S": 10.0})
 model.get_weight_names()                # weights are NOT parameters ...
 model.get_addressable_names()           # ... parameters + weights: use for fits / sensitivities

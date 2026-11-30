@@ -503,7 +503,7 @@ class HiddenStatesMixin:
         targets: list[str],
         mechanism: MechanismLike | Mechanism,
         layers: Iterable[int] = (8,),
-        activation: Activation = "tanh",
+        activation: Activation | None = "tanh",
         inputs: list[str] | None = None,
         input_scales: Mapping[str, float] | None = None,
         scale: str | None = None,
@@ -546,7 +546,8 @@ class HiddenStatesMixin:
             Widths of the hidden layers of `nn_h`
         activation
             Activation of the hidden layers, `"tanh"`, `"softplus"`,
-            `"sigmoid"` or `"relu"`. The output layer is linear.
+            `"sigmoid"`, `"relu"` or None for linear ones (as in mxlweb's
+            `nn_blocks`). The output layer is linear.
         inputs
             Names `nn_h` reads besides the hidden states, all variables by
             default
@@ -576,7 +577,7 @@ class HiddenStatesMixin:
         if any(i < 1 for i in widths):
             msg = f"Hidden states {name!r}: layer widths must be at least 1"
             raise ValueError(msg)
-        if activation not in ACTIVATIONS:
+        if activation is not None and activation not in ACTIVATIONS:
             msg = f"Hidden states {name!r}: unknown activation {activation!r}, use one of {sorted(ACTIVATIONS)}"
             raise ValueError(msg)
         if not targets:

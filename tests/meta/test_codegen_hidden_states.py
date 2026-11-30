@@ -158,11 +158,63 @@ def test_mxlpy_code_round_trips_block_without_hidden_states() -> None:
     _assert_same(model, _round_trip(model))
 
 
+def test_mxlpy_code_round_trips_linear_hidden_layers() -> None:
+    # as read from mxlweb nn_blocks: hidden layers without activation
+    model = _model().add_hidden_states(
+        "aug",
+        n_hidden=1,
+        layers=(4,),
+        targets=["S"],
+        mechanism="additive",
+        activation=None,
+        init_scale=0.5,
+    )
+    source = generate_mxlpy_code(model)
+    assert "activation=None" in source
+    copy = _round_trip(model)
+    assert copy.get_raw_hidden_states()["aug"].layers[0].activation is None
+    _assert_same(model, copy)
+
+
+def test_mxlpy_code_orders_blocks_and_readouts() -> None:
+    model = (
+        _model()
+        .add_readout("r", fns.twice, args=["S"])
+        .add_hidden_states(
+            "aug",
+            n_hidden=1,
+            targets=["S"],
+            mechanism="additive",
+            inputs=["S", "r"],
+            init_scale=0.5,
+        )
+        .add_readout("r_aug", fns.twice, args=["aug_S"])
+    )
+    source = generate_mxlpy_code(model)
+    assert (
+        source.index("'r',")
+        < source.index("add_hidden_states(")
+        < source.index("'r_aug'")
+    )
+    copy = _round_trip(model)
+    assert copy.get_readout_names() == model.get_readout_names()
+    assert copy.get_raw_hidden_states()["aug"].inputs == ["S", "r"]
+
+
+def test_mxlpy_code_readout_after_block() -> None:
+    model = _block((3,), "additive", ["S"]).add_readout(
+        "r_aug", fns.twice, args=["aug_S"]
+    )
+    source = generate_mxlpy_code(model)
+    assert source.index("add_hidden_states(") < source.index("'r_aug'")
+    _assert_same(model, _round_trip(model))
+
+
 def test_mxlpy_code_rejects_unsupported_layers() -> None:
     model = _block((3, 2), "additive", ["S"])
     block = model.get_raw_hidden_states(as_copy=False)["aug"]
     block.layers[0] = type(block.layers[0])(3, "tanh")
-    with pytest.raises(NotImplementedError, match="one named activation"):
+    with pytest.raises(NotImplementedError, match="one activation"):
         generate_mxlpy_code(model)
 
 
