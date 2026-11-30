@@ -1,6 +1,7 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
 import functools
+import logging
 import math
 import warnings
 from collections.abc import Callable
@@ -860,3 +861,59 @@ def test_protocol_with_nan_is_not_compiled() -> None:
             integrator=_native(),
             protocol=protocol,
         )
+
+
+def _power(s: float, k: float, n: float) -> float:
+    return k * s**n
+
+
+def _power_model() -> KineticModelBuilder:
+    """-> S -> with v = k S^n and S(0) = 0, where d S^n / d n has log(0)."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"kin": 0.5, "k": 1.0, "n": 1.5})
+        .add_variable("S", 0.0)
+        .add_reaction("vin", fns.constant, args=["kin"], stoichiometry={"S": 1})
+        .add_reaction("v", _power, args=["S", "k", "n"], stoichiometry={"S": -1})
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "backend"),
+    [
+        ("continuous_adjoint", None),
+        ("continuous_adjoint", "llvm"),
+        ("continuous_adjoint", "wasm"),
+        ("discrete_adjoint", "llvm"),
+        ("discrete_adjoint", "wasm"),
+    ],
+)
+def test_power_of_zero_state_has_finite_adjoint(
+    method: str, backend: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """d S^n / d n = S^n log(S) used to be 0 * -inf = NaN at S(0) = 0."""
+    caplog.set_level(logging.DEBUG, logger="mxlpy")
+    kwargs = {} if backend is None else {"integrator": _native(backend=backend)}
+    w = _cotangents(["S", "v"], [0.0, *T])
+    # S(0) = 0 can't be perturbed downwards: (-h) ** n is complex
+    wrt = ["kin", "k", "n"]
+    adj = adjoint_sensitivities.time_course(
+        _power_model(),
+        w,
+        wrt,
+        method=method,  # type: ignore[arg-type]
+        **kwargs,
+    ).unwrap_or_err()
+    fd = adjoint_sensitivities.time_course(
+        _power_model(),
+        w,
+        wrt,
+        method="finite_difference",
+        displacement=1e-5,
+        integrator=functools.partial(Scipy, rtol=1e-12, atol=1e-14),
+    ).unwrap_or_err()
+    assert adj.method == method
+    assert "Using the Python adjoint" not in caplog.text
+    got, expected = adj.gradient.to_numpy(float), fd.gradient.to_numpy(float)
+    assert np.isfinite(got).all()
+    np.testing.assert_allclose(got, expected, rtol=1e-6)

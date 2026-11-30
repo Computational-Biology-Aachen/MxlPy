@@ -15,7 +15,7 @@ from typing import Any
 import sympy
 
 from mxlpy.integrators._native.lower import Lowered
-from mxlpy.symbolic.jacobian import piecewise_extrema as _piecewise
+from mxlpy.symbolic.jacobian import partial_derivatives
 
 __all__ = ["adjoint", "augmented", "gradients", "jacobian"]
 
@@ -36,13 +36,16 @@ def _differentiate(
     tangents = [dict(seed) for seed in seeds]
     counter = len(low.assignments)
 
+    # expr -> its partial derivatives, shared by all seeds
+    partials: dict[Any, dict[sympy.Symbol, Any]] = {}
+
     def tangent(expr: Any, t: _Seed) -> Any:
-        expr = _piecewise(expr)
-        terms = [
-            sympy.diff(expr, s) * t[s]
-            for s in getattr(expr, "free_symbols", set())
-            if t.get(s, 0) != 0
-        ]
+        if expr not in partials:
+            symbols = list(getattr(expr, "free_symbols", set()))
+            partials[expr] = dict(
+                zip(symbols, partial_derivatives(expr, symbols), strict=True)
+            )
+        terms = [d * t[s] for s, d in partials[expr].items() if t.get(s, 0) != 0]
         return sympy.Add(*terms) if terms else sympy.Integer(0)
 
     for name, expr in low.assignments:
@@ -126,9 +129,8 @@ def adjoint(low: Lowered, theta: list[int]) -> Lowered:
     bars: dict[sympy.Symbol, list[Any]] = {}
 
     def push(expr: Any, bar: Any) -> None:
-        expr = _piecewise(expr)
-        for s in getattr(expr, "free_symbols", set()):
-            d = sympy.diff(expr, s)
+        symbols = list(getattr(expr, "free_symbols", set()))
+        for s, d in zip(symbols, partial_derivatives(expr, symbols), strict=True):
             if d != 0:
                 bars.setdefault(s, []).append(d * bar)
 

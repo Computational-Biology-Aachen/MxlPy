@@ -5,12 +5,14 @@ import logging
 import numpy as np
 import pandas as pd
 import pytest
+import sympy
 
 import mxlpy.simulator
 import mxlpy.symbolic.jacobian
 from mxlpy import KineticModelBuilder, Simulator, fns
 from mxlpy.surrogates import qss
 from mxlpy.symbolic import jacobian_fn
+from mxlpy.symbolic.jacobian import partial_derivatives
 
 METHODS = ["chain_rule", "expanded"]
 
@@ -210,3 +212,21 @@ def test_simulator_falls_back_without_jacobian(
     assert sim.integrator.jacobian is None  # type: ignore[attr-defined]
     assert "couldn't be compiled" in caplog.text
     assert sim.simulate(1).get_result().unwrap_or_err() is not None
+
+
+def test_partial_derivatives_of_powers_are_zero_safe() -> None:
+    s, k, n = sympy.symbols("S k n")
+    expr = k * s**n
+    ds, dn = partial_derivatives(expr, [s, n])
+    at_zero = {s: 0, k: 2.0, n: 1.5}
+    assert ds.subs(at_zero) == 0
+    assert dn.subs(at_zero) == 0
+    # n <= 0 keeps the (infinite) value of sympy's derivative
+    assert dn.subs({s: 0, k: 1.0, n: -1.0}) != 0
+    away = {s: 0.7, k: 2.0, n: 1.5}
+    for got, expected in zip((ds, dn), (expr.diff(s), expr.diff(n)), strict=True):
+        assert float(got.subs(away)) == pytest.approx(float(expected.subs(away)))
+
+    # Numeric exponents and positive numeric bases differentiate as usual
+    for e in (k * s**2, sympy.sqrt(s), 2**n * k):
+        assert partial_derivatives(e, [s, n]) == [e.diff(s), e.diff(n)]

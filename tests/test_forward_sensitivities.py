@@ -396,3 +396,39 @@ def test_copies_share_the_compilation_until_they_change(
     np.testing.assert_allclose(
         sens.derivatives["k1"]["x"], -T * 2.0 * np.exp(-0.5 * T), atol=1e-6
     )
+
+
+def _power(s: float, k: float, n: float) -> float:
+    return k * s**n
+
+
+def _power_model() -> KineticModelBuilder:
+    """-> S -> with v = k S^n and S(0) = 0, where d S^n / d n has log(0)."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"kin": 0.5, "k": 1.0, "n": 1.5})
+        .add_variable("S", 0.0)
+        .add_reaction("vin", fns.constant, args=["kin"], stoichiometry={"S": 1})
+        .add_reaction("v", _power, args=["S", "k", "n"], stoichiometry={"S": -1})
+    )
+
+
+def test_power_of_zero_state_has_finite_sensitivities() -> None:
+    t = np.array([0.0, *T])
+    fwd = forward_sensitivities.time_course(
+        _power_model(), t, ["k", "n"], method="forward"
+    ).unwrap_or_err()
+    fd = forward_sensitivities.time_course(
+        _power_model(),
+        t,
+        ["k", "n"],
+        method="finite_difference",
+        displacement=1e-5,
+        integrator=functools.partial(Scipy, rtol=1e-12, atol=1e-14),
+    ).unwrap_or_err()
+    got, expected = fwd.to_array(), fd.to_array()
+    assert np.isfinite(got).all()
+    # relative to the largest sensitivity
+    np.testing.assert_allclose(
+        got, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
+    )
