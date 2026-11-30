@@ -41,7 +41,7 @@ class Diffrax(AbstractIntegrator):
 
     rhs: Rhs
     y0: tuple[float, ...]
-    jac: Callable | None = None
+    jacobian: Callable | None = None
     solver: AbstractSolver = field(default=Kvaerno5())
     stepsize_controller: AbstractStepSizeController = field(
         default=PIDController(rtol=1e-8, atol=1e-8)

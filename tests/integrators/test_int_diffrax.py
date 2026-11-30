@@ -11,7 +11,6 @@ pytest.importorskip("diffrax")
 from mxlpy.integrators.int_diffrax import Diffrax
 
 # Diffrax runs in JAX's default float32
-# Diffrax names its jacobian field `jac`, IntegratorProtocol `jacobian`
 RTOL = 1e-5
 
 
@@ -65,7 +64,7 @@ def test_diffrax_simulate_protocol() -> None:
         .variables
     )
     variables = (
-        Simulator(get_model(), integrator=Diffrax)  # pyright: ignore[reportArgumentType]
+        Simulator(get_model(), integrator=Diffrax)
         .simulate_protocol(PROTOCOL, time_points_per_step=5)
         .get_result()
         .unwrap_or_err()
@@ -85,7 +84,7 @@ def test_diffrax_simulate_protocol_time_course() -> None:
         .variables
     )
     variables = (
-        Simulator(get_model(), integrator=Diffrax)  # pyright: ignore[reportArgumentType]
+        Simulator(get_model(), integrator=Diffrax)
         .simulate_protocol_time_course(PROTOCOL, time_points=time_points)
         .get_result()
         .unwrap_or_err()
