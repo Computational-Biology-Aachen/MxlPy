@@ -16,6 +16,7 @@ from wadler_lindig import pformat
 import mxlpy.fit.abstract
 from mxlpy import fit, parallel, scan
 from mxlpy.fit import losses
+from mxlpy.fit._ensemble import _no_protocol
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
     steady_state_residual,
@@ -317,6 +318,7 @@ def carousel_steady_state(
     prior: Mapping[str, Prior] | None = None,
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
+    parallel: bool = True,
     timeout: float | None = None,
     callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
@@ -374,19 +376,22 @@ def carousel_steady_state(
         heuristic loss
     as_deepcopy
         Whether to copy the model to avoid overwriting the state
+    parallel
+        Whether to fit the variants in parallel (default: True)
     timeout
         Timeout in seconds for each parallel worker
     callback
         Called with a `FitEvent` after every evaluation and at the end of
         every variant's fit, whose `start` is the variant's index, see
-        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
-        to be picklable, like `fit.JsonlCallback`
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`,
+        like `fit.JsonlCallback`
 
     Returns
     -------
         Ensemble fit object
 
     """
+    _no_protocol(data, prefix="carousel", steady_state=True)
     return fit.ensemble_steady_state(
         carousel.variants,
         p0=p0,
@@ -401,6 +406,7 @@ def carousel_steady_state(
         prior=prior,
         penalty=penalty,
         as_deepcopy=as_deepcopy,
+        parallel=parallel,
         timeout=timeout,
         callback=callback,
     )
@@ -421,6 +427,7 @@ def carousel_time_course(
     prior: Mapping[str, Prior] | None = None,
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
+    parallel: bool = True,
     timeout: float | None = None,
     callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
@@ -480,19 +487,22 @@ def carousel_time_course(
         heuristic loss
     as_deepcopy
         Whether to copy the model to avoid overwriting the state
+    parallel
+        Whether to fit the variants in parallel (default: True)
     timeout
         Timeout in seconds for each parallel worker
     callback
         Called with a `FitEvent` after every evaluation and at the end of
         every variant's fit, whose `start` is the variant's index, see
-        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
-        to be picklable, like `fit.JsonlCallback`
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`,
+        like `fit.JsonlCallback`
 
     Returns
     -------
         Ensemble fit object
 
     """
+    _no_protocol(data, prefix="carousel", steady_state=False)
     return fit.ensemble_time_course(
         carousel.variants,
         p0=p0,
@@ -507,6 +517,7 @@ def carousel_time_course(
         prior=prior,
         penalty=penalty,
         as_deepcopy=as_deepcopy,
+        parallel=parallel,
         timeout=timeout,
         callback=callback,
     )
@@ -528,6 +539,7 @@ def carousel_protocol_time_course(
     prior: Mapping[str, Prior] | None = None,
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
+    parallel: bool = True,
     timeout: float | None = None,
     callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
@@ -589,13 +601,15 @@ def carousel_protocol_time_course(
         heuristic loss
     as_deepcopy
         Whether to copy the model to avoid overwriting the state
+    parallel
+        Whether to fit the variants in parallel (default: True)
     timeout
         Timeout in seconds for each parallel worker
     callback
         Called with a `FitEvent` after every evaluation and at the end of
         every variant's fit, whose `start` is the variant's index, see
-        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
-        to be picklable, like `fit.JsonlCallback`
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`,
+        like `fit.JsonlCallback`
 
     Returns
     -------
@@ -617,6 +631,7 @@ def carousel_protocol_time_course(
         prior=prior,
         penalty=penalty,
         as_deepcopy=as_deepcopy,
+        parallel=parallel,
         timeout=timeout,
         callback=callback,
     )

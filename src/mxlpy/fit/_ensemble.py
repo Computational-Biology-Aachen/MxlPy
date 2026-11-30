@@ -9,7 +9,7 @@
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from functools import partial
-from typing import Any, cast, overload
+from typing import Any, Literal, cast, overload
 
 import pandas as pd
 
@@ -77,10 +77,21 @@ def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     )
 
 
-def _no_protocol(protocol: pd.DataFrame | None, fn: str) -> None:
-    if protocol is not None:
-        msg = f"The condition has a protocol, use {fn}"
-        raise ValueError(msg)
+def _no_protocol(
+    data: object, *, prefix: Literal["ensemble", "carousel"], steady_state: bool
+) -> None:
+    """Raise for a condition with a protocol, naming the protocol variant."""
+    if not isinstance(data, Condition) or data.protocol is None:
+        return
+    fn = f"{prefix}_protocol_time_course"
+    if steady_state:
+        msg = (
+            "The condition has a protocol, which steady-state fits don't take: "
+            f"fit its time course with {fn}"
+        )
+    else:
+        msg = f"The condition has a protocol, fit it with {fn}"
+    raise ValueError(msg)
 
 
 def _member[M: AnyModel](
@@ -255,7 +266,8 @@ def ensemble_steady_state[M: AnyModel](
         Ensemble fit object
 
     """
-    ensemble, data, y0, loss_fn, protocol = _resolve(
+    _no_protocol(data, prefix="ensemble", steady_state=True)
+    ensemble, data, y0, loss_fn, _ = _resolve(
         ensemble,
         data,
         p0=p0,
@@ -264,7 +276,6 @@ def ensemble_steady_state[M: AnyModel](
         protocol=None,
         as_deepcopy=as_deepcopy,
     )
-    _no_protocol(protocol, "ensemble_protocol_time_course")
     return _fit_ensemble(
         _steady_state,
         ensemble,
@@ -375,7 +386,8 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Ensemble fit object
 
     """
-    ensemble, data, y0, loss_fn, protocol = _resolve(
+    _no_protocol(data, prefix="ensemble", steady_state=False)
+    ensemble, data, y0, loss_fn, _ = _resolve(
         ensemble,
         data,
         p0=p0,
@@ -384,7 +396,6 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
         protocol=None,
         as_deepcopy=as_deepcopy,
     )
-    _no_protocol(protocol, "ensemble_protocol_time_course")
     return _fit_ensemble(
         time_course,
         ensemble,

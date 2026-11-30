@@ -89,9 +89,14 @@ def test_ensemble_protocol_time_course_condition_protocol() -> None:
         fit.ensemble_protocol_time_course(
             [_model()], p0={"k": 1.0}, data=_time_course(), minimizer=MINIMIZER
         )
-    with pytest.raises(ValueError, match="use ensemble_protocol_time_course"):
+    with pytest.raises(ValueError, match="fit it with ensemble_protocol_time_course"):
         fit.ensemble_time_course(
             [_model()], p0={"k": 1.0}, data=condition, minimizer=MINIMIZER
+        )
+    steady = fit.Condition(pd.Series({"x": 2.0}), protocol=protocol)
+    with pytest.raises(ValueError, match="steady-state fits don't take"):
+        fit.ensemble_steady_state(
+            [_model()], p0={"k": 1.0}, data=steady, minimizer=MINIMIZER
         )
 
 

@@ -9,9 +9,16 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
+import pytest
 
 from mxlpy import KineticModelBuilder, Simulator, fit, fns
-from mxlpy.carousel import Carousel, ReactionTemplate, carousel_time_course
+from mxlpy.carousel import (
+    Carousel,
+    ReactionTemplate,
+    carousel_steady_state,
+    carousel_time_course,
+)
 
 
 def test_carousel_protocol() -> None:
@@ -67,6 +74,34 @@ def test_carousel_time_course(tmp_path: Path) -> None:
     # the variants are fitted in parallel, each tagged with its index
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert {e["start"] for e in events if e["kind"] == "finished"} == {"0", "1"}
+
+    # serially, an in-memory callback collects the events
+    collected: list[fit.FitEvent] = []
+    carousel_time_course(
+        carousel,
+        p0={"k": 1.0},
+        data=fit.Condition(data, y0={"x": 2.0}, parameters={"kin": 1.0}, noise=0.01),
+        minimizer=fit.LocalScipyMinimizer(),
+        parallel=False,
+        callback=collected.append,
+    )
+    assert [e.start for e in collected if e.kind == "finished"] == ["0", "1"]
+
+    protocol = pd.DataFrame({"kin": [1.0]}, index=pd.Index([6.0], name="time"))
+    with pytest.raises(ValueError, match="fit it with carousel_protocol_time_course"):
+        carousel_time_course(
+            carousel,
+            p0={"k": 1.0},
+            data=fit.Condition(data, protocol=protocol),
+            minimizer=fit.LocalScipyMinimizer(),
+        )
+    with pytest.raises(ValueError, match="steady-state fits don't take"):
+        carousel_steady_state(
+            carousel,
+            p0={"k": 1.0},
+            data=fit.Condition(data.iloc[-1], protocol=protocol),
+            minimizer=fit.LocalScipyMinimizer(),
+        )
 
 
 def test_carouselsteadystate_get_variables_by_model() -> None:
