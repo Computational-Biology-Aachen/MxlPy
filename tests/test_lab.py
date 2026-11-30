@@ -524,6 +524,7 @@ def test_waiting_run_goes_on_after_decisions(tmp_path: Path) -> None:
     lab.FittingLab.resume(tmp_path / "run").step1_select_parameters()
 
 
+@pytest.mark.timeout(180)  # ~25 s locally, profile bands dominate; slow runners hit 60 s
 def test_mcmc_samples_all_data_sets(tmp_path: Path) -> None:
     data = {
         "a": _data(_decay(), 11),
