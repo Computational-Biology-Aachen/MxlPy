@@ -1,5 +1,6 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -74,6 +75,29 @@ def test_generate_model_code_rs_compiles_and_matches(tmp_path: Path) -> None:
     )
     rust = _run_rust(src, f"fn main() {{\n{calls}\n}}", tmp_path)
     expected = [model.get_right_hand_side({"x": 1.5}, time=t).iloc[0] for t in times]
+    np.testing.assert_allclose(rust, expected, rtol=1e-12)
+
+
+def _max_min_floor(x: float, u: float) -> float:
+    return max(x, u) - min(x, 1.0) + math.floor(x * u) + math.ceil(u)
+
+
+@pytest.mark.skipif(shutil.which("rustc") is None, reason="no rust toolchain")
+def test_generate_model_code_rs_compiles_max_min_floor(tmp_path: Path) -> None:
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_parameter("u", 0.7)
+        .add_derived("m", _max_min_floor, args=["x", "u"])
+        .add_reaction("v", fns.constant, args=["m"], stoichiometry={"x": 1})
+    )
+    src = generate_model_code_rs(model).model
+    xs = [0.3, 1.5, 4.2]
+    calls = "\n".join(
+        f'    println!("{{:.17e}}", model(0.0, &[{x!r}])[0]);' for x in xs
+    )
+    rust = _run_rust(src, f"fn main() {{\n{calls}\n}}", tmp_path)
+    expected = [_max_min_floor(x, 0.7) for x in xs]
     np.testing.assert_allclose(rust, expected, rtol=1e-12)
 
 

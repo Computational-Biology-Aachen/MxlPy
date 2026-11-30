@@ -207,6 +207,18 @@ def test_sympy_to_inline_rust_keeps_precedence() -> None:
     assert sympy_to_inline_rust(a ** (-2)) == "a.powi(-2)"
 
 
+def test_sympy_to_inline_rust_rewrites_known_functions() -> None:
+    a, b = sympy.symbols("a b")
+    assert sympy_to_inline_rust(sympy.Max(a, b)).startswith("(if (a >= b) {")
+    assert sympy_to_inline_rust(sympy.Min(a, b)).startswith("(if (a <= b) {")
+    assert "max(" not in sympy_to_inline_rust(2 * sympy.Max(a, b) + 1)
+    assert sympy_to_inline_rust(sympy.floor(a)) == "a.floor()"
+    assert sympy_to_inline_rust(sympy.ceiling(a / b)) == "(a/b).ceil()"
+    assert sympy_to_inline_rust(sympy.Mod(a, b)) == "a - b*(a/b).floor()"
+    assert sympy_to_inline_rust(sympy.Heaviside(a)).startswith("(if (a < 0.0) {")
+    assert sympy_to_inline_rust(sympy.Abs(a)) == "a.abs()"
+
+
 def test_sympy_to_python_fn() -> None:
     # FIXME: implement this
     assert True

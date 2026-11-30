@@ -567,7 +567,13 @@ def sympy_to_inline_rust(expr: sympy.Expr) -> str:
         Rust code string
 
     """
-    return cast(str, _RustF64Printer({"full_prec": False}).doprint(expr))
+    printer = _RustF64Printer({"full_prec": False})
+    # Same pre-pass as `sympy.rust_code`: Max/Min/Heaviside -> Piecewise,
+    # Mod -> floor, floor/ceiling -> their f64-returning variants
+    rewritten: sympy.Basic = printer._rewrite_known_functions(expr)  # noqa: SLF001
+    for src_func, dst_func in printer.function_overrides.values():
+        rewritten = rewritten.replace(src_func, dst_func)
+    return cast(str, printer.doprint(rewritten))
 
 
 def sympy_to_inline_julia(expr: sympy.Expr) -> str:
