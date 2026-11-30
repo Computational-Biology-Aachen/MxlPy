@@ -1,0 +1,2643 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://cpbl.rwth-aachen.de/MxlPy/0.77.0/fuzzy_fitting.html">
+      
+      
+        <link rel="prev" href="time-dependent-inputs.html">
+      
+      
+        <link rel="next" href="bayesian-inference.html">
+      
+      
+        
+      
+      
+      <link rel="icon" href="assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Fuzzy fitting - mxlpy docs</title>
+      
+    
+    
+      <link rel="stylesheet" href="assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="stylesheets/extra.css">
+    
+      <link rel="stylesheet" href="assets/graph/viewer.css">
+    
+    <script>__md_scope=new URL(".",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="index.html" title="mxlpy docs" class="md-header__button md-logo" aria-label="mxlpy docs" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            mxlpy docs
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Fuzzy fitting
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 6H7c-3.31 0-6 2.69-6 6s2.69 6 6 6h10c3.31 0 6-2.69 6-6s-2.69-6-6-6m0 10H7c-2.21 0-4-1.79-4-4s1.79-4 4-4h10c2.21 0 4 1.79 4 4s-1.79 4-4 4M7 9c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="teal" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 7H7a5 5 0 0 0-5 5 5 5 0 0 0 5 5h10a5 5 0 0 0 5-5 5 5 0 0 0-5-5m0 8a3 3 0 0 1-3-3 3 3 0 0 1 3-3 3 3 0 0 1 3 3 3 3 0 0 1-3 3"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+          <a href="javascript:void(0)" class="md-search__icon md-icon" title="Share" aria-label="Share" data-clipboard data-clipboard-text="" data-md-component="search-share" tabindex="-1">
+            
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M18 16.08c-.76 0-1.44.3-1.96.77L8.91 12.7c.05-.23.09-.46.09-.7s-.04-.47-.09-.7l7.05-4.11c.54.5 1.25.81 2.04.81a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3c0 .24.04.47.09.7L8.04 9.81C7.5 9.31 6.79 9 6 9a3 3 0 0 0-3 3 3 3 0 0 0 3 3c.79 0 1.5-.31 2.04-.81l7.12 4.15c-.05.21-.08.43-.08.66 0 1.61 1.31 2.91 2.92 2.91s2.92-1.3 2.92-2.91A2.92 2.92 0 0 0 18 16.08"/></svg>
+          </a>
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/Computational-Biology-Aachen/MxlPy" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="index.html" title="mxlpy docs" class="md-nav__button md-logo" aria-label="mxlpy docs" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    mxlpy docs
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/Computational-Biology-Aachen/MxlPy" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="index.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    About
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ODE features
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ODE features
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="basics.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Basics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="composition.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model composition
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="scans.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scans
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mca.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    MCA
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="sensitivity.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Sensitivity analysis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="forward-sensitivities.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parameter sensitivities
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="adjoint-sensitivities.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Adjoint gradients
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="fitting.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fitting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="time-dependent-inputs.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Time-dependent inputs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+      
+      <a href="fuzzy_fitting.html" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fuzzy fitting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="bayesian-inference.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bayesian inference (MCMC)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="monte-carlo.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Monte Carlo methods
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="label-models.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Label models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="comparisons.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Comparing models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="parameterise.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model parameterisation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="stability.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Stability analysis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="parameter_identifiability.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Identifiability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="prediction-uncertainty.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prediction uncertainty
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="model-selection.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Model selection
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="condition-specific-parameters.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Condition-specific parameters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="fitting-lab.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fitting lab
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="symbolic.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Symbolic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="integrators.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Integrator configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="compartmentalisation.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compartmentalisation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" >
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Mechanistic learning
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Mechanistic learning
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mxl-ude.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UDEs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="augmented-ode.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Augmented ODEs (terms, hidden states)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mxl-surrogates.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Surrogates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="mxl-npe.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Neural Posterior Estimation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="carousel.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reaction carousel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="metaprogramming.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Metaprogramming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="serialization.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Serialization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="examples.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="report.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reporting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Other model builders
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Other model builders
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="ode-model-builder.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ODE models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="steady-state-model-builder.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Steady-state models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tips
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Tips
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="tips.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    General
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="parallel.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Parallel execution
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="citing.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    How to cite
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Developer
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Developer
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="dev/graph.html" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dependency graph
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+  <h1>Fuzzy fitting</h1>
+
+<script>
+(function (global, factory) {
+    typeof exports === 'object' && typeof module !== 'undefined' ? module.exports = factory() :
+    typeof define === 'function' && define.amd ? define(factory) :
+    (global = global || self, global.ClipboardCopyElement = factory());
+  }(this, function () { 'use strict';
+
+    function createNode(text) {
+      const node = document.createElement('pre');
+      node.style.width = '1px';
+      node.style.height = '1px';
+      node.style.position = 'fixed';
+      node.style.top = '5px';
+      node.textContent = text;
+      return node;
+    }
+
+    function copyNode(node) {
+      if ('clipboard' in navigator) {
+        // eslint-disable-next-line flowtype/no-flow-fix-me-comments
+        // $FlowFixMe Clipboard is not defined in Flow yet.
+        return navigator.clipboard.writeText(node.textContent);
+      }
+
+      const selection = getSelection();
+
+      if (selection == null) {
+        return Promise.reject(new Error());
+      }
+
+      selection.removeAllRanges();
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      selection.addRange(range);
+      document.execCommand('copy');
+      selection.removeAllRanges();
+      return Promise.resolve();
+    }
+    function copyText(text) {
+      if ('clipboard' in navigator) {
+        // eslint-disable-next-line flowtype/no-flow-fix-me-comments
+        // $FlowFixMe Clipboard is not defined in Flow yet.
+        return navigator.clipboard.writeText(text);
+      }
+
+      const body = document.body;
+
+      if (!body) {
+        return Promise.reject(new Error());
+      }
+
+      const node = createNode(text);
+      body.appendChild(node);
+      copyNode(node);
+      body.removeChild(node);
+      return Promise.resolve();
+    }
+
+    function copy(button) {
+      const id = button.getAttribute('for');
+      const text = button.getAttribute('value');
+
+      function trigger() {
+        button.dispatchEvent(new CustomEvent('clipboard-copy', {
+          bubbles: true
+        }));
+      }
+
+      if (text) {
+        copyText(text).then(trigger);
+      } else if (id) {
+        const root = 'getRootNode' in Element.prototype ? button.getRootNode() : button.ownerDocument;
+        if (!(root instanceof Document || 'ShadowRoot' in window && root instanceof ShadowRoot)) return;
+        const node = root.getElementById(id);
+        if (node) copyTarget(node).then(trigger);
+      }
+    }
+
+    function copyTarget(content) {
+      if (content instanceof HTMLInputElement || content instanceof HTMLTextAreaElement) {
+        return copyText(content.value);
+      } else if (content instanceof HTMLAnchorElement && content.hasAttribute('href')) {
+        return copyText(content.href);
+      } else {
+        return copyNode(content);
+      }
+    }
+
+    function clicked(event) {
+      const button = event.currentTarget;
+
+      if (button instanceof HTMLElement) {
+        copy(button);
+      }
+    }
+
+    function keydown(event) {
+      if (event.key === ' ' || event.key === 'Enter') {
+        const button = event.currentTarget;
+
+        if (button instanceof HTMLElement) {
+          event.preventDefault();
+          copy(button);
+        }
+      }
+    }
+
+    function focused(event) {
+      event.currentTarget.addEventListener('keydown', keydown);
+    }
+
+    function blurred(event) {
+      event.currentTarget.removeEventListener('keydown', keydown);
+    }
+
+    class ClipboardCopyElement extends HTMLElement {
+      constructor() {
+        super();
+        this.addEventListener('click', clicked);
+        this.addEventListener('focus', focused);
+        this.addEventListener('blur', blurred);
+      }
+
+      connectedCallback() {
+        if (!this.hasAttribute('tabindex')) {
+          this.setAttribute('tabindex', '0');
+        }
+
+        if (!this.hasAttribute('role')) {
+          this.setAttribute('role', 'button');
+        }
+      }
+
+      get value() {
+        return this.getAttribute('value') || '';
+      }
+
+      set value(text) {
+        this.setAttribute('value', text);
+      }
+
+    }
+
+    if (!window.customElements.get('clipboard-copy')) {
+      window.ClipboardCopyElement = ClipboardCopyElement;
+      window.customElements.define('clipboard-copy', ClipboardCopyElement);
+    }
+
+    return ClipboardCopyElement;
+
+  }));
+</script>
+<script>
+      document.addEventListener('clipboard-copy', function(event) {
+        const notice = event.target.querySelector('.notice')
+        notice.hidden = false
+        setTimeout(function() {
+          notice.hidden = true
+        }, 1000)
+      })
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.1.10/require.min.js"></script>
+<style type="text/css">
+    pre { line-height: 125%; }
+td.linenos .normal { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+span.linenos { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }
+td.linenos .special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+span.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }
+.highlight-ipynb .hll { background-color: var(--jp-cell-editor-active-background) }
+.highlight-ipynb { background: var(--jp-cell-editor-background); color: var(--jp-mirror-editor-variable-color) }
+.highlight-ipynb .c { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment */
+.highlight-ipynb .err { color: var(--jp-mirror-editor-error-color) } /* Error */
+.highlight-ipynb .k { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword */
+.highlight-ipynb .o { color: var(--jp-mirror-editor-operator-color); font-weight: bold } /* Operator */
+.highlight-ipynb .p { color: var(--jp-mirror-editor-punctuation-color) } /* Punctuation */
+.highlight-ipynb .ch { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Hashbang */
+.highlight-ipynb .cm { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Multiline */
+.highlight-ipynb .cp { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Preproc */
+.highlight-ipynb .cpf { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.PreprocFile */
+.highlight-ipynb .c1 { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Single */
+.highlight-ipynb .cs { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Special */
+.highlight-ipynb .kc { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Constant */
+.highlight-ipynb .kd { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Declaration */
+.highlight-ipynb .kn { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Namespace */
+.highlight-ipynb .kp { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Pseudo */
+.highlight-ipynb .kr { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Reserved */
+.highlight-ipynb .kt { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Type */
+.highlight-ipynb .m { color: var(--jp-mirror-editor-number-color) } /* Literal.Number */
+.highlight-ipynb .s { color: var(--jp-mirror-editor-string-color) } /* Literal.String */
+.highlight-ipynb .ow { color: var(--jp-mirror-editor-operator-color); font-weight: bold } /* Operator.Word */
+.highlight-ipynb .pm { color: var(--jp-mirror-editor-punctuation-color) } /* Punctuation.Marker */
+.highlight-ipynb .w { color: var(--jp-mirror-editor-variable-color) } /* Text.Whitespace */
+.highlight-ipynb .mb { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Bin */
+.highlight-ipynb .mf { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Float */
+.highlight-ipynb .mh { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Hex */
+.highlight-ipynb .mi { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Integer */
+.highlight-ipynb .mo { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Oct */
+.highlight-ipynb .sa { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Affix */
+.highlight-ipynb .sb { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Backtick */
+.highlight-ipynb .sc { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Char */
+.highlight-ipynb .dl { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Delimiter */
+.highlight-ipynb .sd { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Doc */
+.highlight-ipynb .s2 { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Double */
+.highlight-ipynb .se { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Escape */
+.highlight-ipynb .sh { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Heredoc */
+.highlight-ipynb .si { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Interpol */
+.highlight-ipynb .sx { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Other */
+.highlight-ipynb .sr { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Regex */
+.highlight-ipynb .s1 { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Single */
+.highlight-ipynb .ss { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Symbol */
+.highlight-ipynb .il { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Integer.Long */
+  </style>
+<link rel="stylesheet" href="assets/jupyter-b81bd4b389ab.css">
+<style type="text/css">
+.jupyter-wrapper{--jp-shadow-base-lightness: 0;--jp-shadow-umbra-color: rgba( var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), .2 );--jp-shadow-penumbra-color: rgba( var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), .14 );--jp-shadow-ambient-color: rgba( var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), var(--jp-shadow-base-lightness), .12 );--jp-elevation-z0: none;--jp-elevation-z1: 0px 2px 1px -1px var(--jp-shadow-umbra-color), 0px 1px 1px 0px var(--jp-shadow-penumbra-color), 0px 1px 3px 0px var(--jp-shadow-ambient-color);--jp-elevation-z2: 0px 3px 1px -2px var(--jp-shadow-umbra-color), 0px 2px 2px 0px var(--jp-shadow-penumbra-color), 0px 1px 5px 0px var(--jp-shadow-ambient-color);--jp-elevation-z4: 0px 2px 4px -1px var(--jp-shadow-umbra-color), 0px 4px 5px 0px var(--jp-shadow-penumbra-color), 0px 1px 10px 0px var(--jp-shadow-ambient-color);--jp-elevation-z6: 0px 3px 5px -1px var(--jp-shadow-umbra-color), 0px 6px 10px 0px var(--jp-shadow-penumbra-color), 0px 1px 18px 0px var(--jp-shadow-ambient-color);--jp-elevation-z8: 0px 5px 5px -3px var(--jp-shadow-umbra-color), 0px 8px 10px 1px var(--jp-shadow-penumbra-color), 0px 3px 14px 2px var(--jp-shadow-ambient-color);--jp-elevation-z12: 0px 7px 8px -4px var(--jp-shadow-umbra-color), 0px 12px 17px 2px var(--jp-shadow-penumbra-color), 0px 5px 22px 4px var(--jp-shadow-ambient-color);--jp-elevation-z16: 0px 8px 10px -5px var(--jp-shadow-umbra-color), 0px 16px 24px 2px var(--jp-shadow-penumbra-color), 0px 6px 30px 5px var(--jp-shadow-ambient-color);--jp-elevation-z20: 0px 10px 13px -6px var(--jp-shadow-umbra-color), 0px 20px 31px 3px var(--jp-shadow-penumbra-color), 0px 8px 38px 7px var(--jp-shadow-ambient-color);--jp-elevation-z24: 0px 11px 15px -7px var(--jp-shadow-umbra-color), 0px 24px 38px 3px var(--jp-shadow-penumbra-color), 0px 9px 46px 8px var(--jp-shadow-ambient-color);--jp-border-width: 1px;--jp-border-color0: var(--md-grey-400);--jp-border-color1: var(--md-grey-400);--jp-border-color2: var(--md-grey-300);--jp-border-color3: var(--md-grey-200);--jp-inverse-border-color: var(--md-grey-600);--jp-border-radius: 2px;--jp-ui-font-scale-factor: 1.2;--jp-ui-font-size0: .83333em;--jp-ui-font-size1: 13px;--jp-ui-font-size2: 1.2em;--jp-ui-font-size3: 1.44em;--jp-ui-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";--jp-ui-font-color0: rgba(0, 0, 0, 1);--jp-ui-font-color1: rgba(0, 0, 0, .87);--jp-ui-font-color2: rgba(0, 0, 0, .54);--jp-ui-font-color3: rgba(0, 0, 0, .38);--jp-ui-inverse-font-color0: rgba(255, 255, 255, 1);--jp-ui-inverse-font-color1: rgba(255, 255, 255, 1);--jp-ui-inverse-font-color2: rgba(255, 255, 255, .7);--jp-ui-inverse-font-color3: rgba(255, 255, 255, .5);--jp-content-line-height: 1.6;--jp-content-font-scale-factor: 1.2;--jp-content-font-size0: .83333em;--jp-content-font-size1: 14px;--jp-content-font-size2: 1.2em;--jp-content-font-size3: 1.44em;--jp-content-font-size4: 1.728em;--jp-content-font-size5: 2.0736em;--jp-content-presentation-font-size1: 17px;--jp-content-heading-line-height: 1;--jp-content-heading-margin-top: 1.2em;--jp-content-heading-margin-bottom: .8em;--jp-content-heading-font-weight: 500;--jp-content-font-color0: rgba(0, 0, 0, 1);--jp-content-font-color1: rgba(0, 0, 0, .87);--jp-content-font-color2: rgba(0, 0, 0, .54);--jp-content-font-color3: rgba(0, 0, 0, .38);--jp-content-link-color: var(--md-blue-700);--jp-content-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol";--jp-code-font-size: 13px;--jp-code-line-height: 1.3077;--jp-code-padding: 5px;--jp-code-font-family-default: Menlo, Consolas, "DejaVu Sans Mono", monospace;--jp-code-font-family: var(--jp-code-font-family-default);--jp-code-presentation-font-size: 16px;--jp-code-cursor-width0: 1.4px;--jp-code-cursor-width1: 2px;--jp-code-cursor-width2: 4px;--jp-layout-color0: white;--jp-layout-color1: white;--jp-layout-color2: var(--md-grey-200);--jp-layout-color3: var(--md-grey-400);--jp-layout-color4: var(--md-grey-600);--jp-inverse-layout-color0: #111111;--jp-inverse-layout-color1: var(--md-grey-900);--jp-inverse-layout-color2: var(--md-grey-800);--jp-inverse-layout-color3: var(--md-grey-700);--jp-inverse-layout-color4: var(--md-grey-600);--jp-brand-color0: var(--md-blue-900);--jp-brand-color1: var(--md-blue-700);--jp-brand-color2: var(--md-blue-300);--jp-brand-color3: var(--md-blue-100);--jp-brand-color4: var(--md-blue-50);--jp-accent-color0: var(--md-green-900);--jp-accent-color1: var(--md-green-700);--jp-accent-color2: var(--md-green-300);--jp-accent-color3: var(--md-green-100);--jp-warn-color0: var(--md-orange-900);--jp-warn-color1: var(--md-orange-700);--jp-warn-color2: var(--md-orange-300);--jp-warn-color3: var(--md-orange-100);--jp-error-color0: var(--md-red-900);--jp-error-color1: var(--md-red-700);--jp-error-color2: var(--md-red-300);--jp-error-color3: var(--md-red-100);--jp-success-color0: var(--md-green-900);--jp-success-color1: var(--md-green-700);--jp-success-color2: var(--md-green-300);--jp-success-color3: var(--md-green-100);--jp-info-color0: var(--md-cyan-900);--jp-info-color1: var(--md-cyan-700);--jp-info-color2: var(--md-cyan-300);--jp-info-color3: var(--md-cyan-100);--jp-cell-padding: 5px;--jp-cell-collapser-width: 8px;--jp-cell-collapser-min-height: 20px;--jp-cell-collapser-not-active-hover-opacity: .6;--jp-cell-editor-background: var(--md-grey-100);--jp-cell-editor-border-color: var(--md-grey-300);--jp-cell-editor-box-shadow: inset 0 0 2px var(--md-blue-300);--jp-cell-editor-active-background: var(--jp-layout-color0);--jp-cell-editor-active-border-color: var(--jp-brand-color1);--jp-cell-prompt-width: 64px;--jp-cell-prompt-font-family: var(--jp-code-font-family-default);--jp-cell-prompt-letter-spacing: 0px;--jp-cell-prompt-opacity: 1;--jp-cell-prompt-not-active-opacity: .5;--jp-cell-prompt-not-active-font-color: var(--md-grey-700);--jp-cell-inprompt-font-color: #307fc1;--jp-cell-outprompt-font-color: #bf5b3d;--jp-notebook-padding: 10px;--jp-notebook-select-background: var(--jp-layout-color1);--jp-notebook-multiselected-color: var(--md-blue-50);--jp-notebook-scroll-padding: calc( 100% - var(--jp-code-font-size) * var(--jp-code-line-height) - var(--jp-code-padding) - var(--jp-cell-padding) - 1px );--jp-rendermime-error-background: #fdd;--jp-rendermime-table-row-background: var(--md-grey-100);--jp-rendermime-table-row-hover-background: var(--md-light-blue-50);--jp-dialog-background: rgba(0, 0, 0, .25);--jp-console-padding: 10px;--jp-toolbar-border-color: var(--jp-border-color1);--jp-toolbar-micro-height: 8px;--jp-toolbar-background: var(--jp-layout-color1);--jp-toolbar-box-shadow: 0px 0px 2px 0px rgba(0, 0, 0, .24);--jp-toolbar-header-margin: 4px 4px 0px 4px;--jp-toolbar-active-background: var(--md-grey-300);--jp-statusbar-height: 24px;--jp-input-box-shadow: inset 0 0 2px var(--md-blue-300);--jp-input-active-background: var(--jp-layout-color1);--jp-input-hover-background: var(--jp-layout-color1);--jp-input-background: var(--md-grey-100);--jp-input-border-color: var(--jp-inverse-border-color);--jp-input-active-border-color: var(--jp-brand-color1);--jp-input-active-box-shadow-color: rgba(19, 124, 189, .3);--jp-editor-selected-background: #d9d9d9;--jp-editor-selected-focused-background: #d7d4f0;--jp-editor-cursor-color: var(--jp-ui-font-color0);--jp-mirror-editor-keyword-color: #008000;--jp-mirror-editor-atom-color: #88f;--jp-mirror-editor-number-color: #080;--jp-mirror-editor-def-color: #00f;--jp-mirror-editor-variable-color: var(--md-grey-900);--jp-mirror-editor-variable-2-color: #05a;--jp-mirror-editor-variable-3-color: #085;--jp-mirror-editor-punctuation-color: #05a;--jp-mirror-editor-property-color: #05a;--jp-mirror-editor-operator-color: #aa22ff;--jp-mirror-editor-comment-color: #408080;--jp-mirror-editor-string-color: #ba2121;--jp-mirror-editor-string-2-color: #708;--jp-mirror-editor-meta-color: #aa22ff;--jp-mirror-editor-qualifier-color: #555;--jp-mirror-editor-builtin-color: #008000;--jp-mirror-editor-bracket-color: #997;--jp-mirror-editor-tag-color: #170;--jp-mirror-editor-attribute-color: #00c;--jp-mirror-editor-header-color: blue;--jp-mirror-editor-quote-color: #090;--jp-mirror-editor-link-color: #00c;--jp-mirror-editor-error-color: #f00;--jp-mirror-editor-hr-color: #999;--jp-collaborator-color1: #ffad8e;--jp-collaborator-color2: #dac83d;--jp-collaborator-color3: #72dd76;--jp-collaborator-color4: #00e4d0;--jp-collaborator-color5: #45d4ff;--jp-collaborator-color6: #e2b1ff;--jp-collaborator-color7: #ff9de6;--jp-vega-background: white;--jp-sidebar-min-width: 250px;--jp-search-toggle-off-opacity: .5;--jp-search-toggle-hover-opacity: .8;--jp-search-toggle-on-opacity: 1;--jp-search-selected-match-background-color: rgb(245, 200, 0);--jp-search-selected-match-color: black;--jp-search-unselected-match-background-color: var( --jp-inverse-layout-color0 );--jp-search-unselected-match-color: var(--jp-ui-inverse-font-color0);--jp-icon-contrast-color0: var(--md-purple-600);--jp-icon-contrast-color1: var(--md-green-600);--jp-icon-contrast-color2: var(--md-pink-600);--jp-icon-contrast-color3: var(--md-blue-600);--jp-jupyter-icon-color: #f37626;--jp-notebook-icon-color: #f37626;--jp-json-icon-color: var(--md-orange-700);--jp-console-icon-background-color: var(--md-blue-700);--jp-console-icon-color: white;--jp-terminal-icon-background-color: var(--md-grey-800);--jp-terminal-icon-color: var(--md-grey-200);--jp-text-editor-icon-color: var(--md-grey-700);--jp-inspector-icon-color: var(--md-grey-700);--jp-switch-color: var(--md-grey-400);--jp-switch-true-position-color: var(--md-orange-900)}
+</style>
+<div class="jupyter-wrapper">
+<div class="jp-Notebook" data-jp-theme-light="true" data-jp-theme-name="JupyterLab Light">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell celltag_cache">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell celltag_cache" id="cell-id=8c92b09f">
+<div class="jp-Cell-inputWrapper" tabindex="0">
+<div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
+</div>
+<div class="jp-InputArea jp-Cell-inputArea">
+<div class="jp-InputPrompt jp-InputArea-prompt">In [1]:</div><div class="jp-CodeMirrorEditor jp-Editor jp-InputArea-editor" data-type="inline">
+<div class="celltoolbar">
+<div class="button_container tags_button_container">
+<span class="tag-container">
+<span class="cell-tag">cache</span>
+</span>
+</div>
+</div>
+<div class="CodeMirror cm-s-jupyter">
+<div class="zeroclipboard-container">
+<clipboard-copy ,="" aria-label="Copy to Clipboard" for="cell-1">
+<div>
+<span class="notice" hidden="">Copied!</span>
+<svg aria-hidden="true" class="clipboard-copy-icon" data-view-component="true" height="20" version="1.1" viewbox="0 0 16 16" width="20">
+<path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 010 1.5h-1.5a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-1.5a.75.75 0 011.5 0v1.5A1.75 1.75 0 019.25 16h-7.5A1.75 1.75 0 010 14.25v-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+<path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0114.25 11h-7.5A1.75 1.75 0 015 9.25v-7.5zm1.75-.25a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-7.5a.25.25 0 00-.25-.25h-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+</svg>
+</div>
+</clipboard-copy>
+</div>
+<div class="highlight-ipynb hl-python"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">example_models</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_upper_glycolysis</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mxlpy</span><span class="w"> </span><span class="kn">import</span> <span class="n">Simulator</span><span class="p">,</span> <span class="n">plot</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mxlpy.fuzzy</span><span class="w"> </span><span class="kn">import</span> <span class="n">ThompsonState</span><span class="p">,</span> <span class="n">thompson_sampling</span>
+
+<span class="c1"># Create artificial data</span>
+<span class="n">p_orig</span> <span class="o">=</span> <span class="p">{</span>
+    <span class="s2">"k1"</span><span class="p">:</span> <span class="mf">0.25</span><span class="p">,</span>
+    <span class="s2">"k2"</span><span class="p">:</span> <span class="mf">1.2</span><span class="p">,</span>
+    <span class="s2">"k3"</span><span class="p">:</span> <span class="mf">1.6</span><span class="p">,</span>
+    <span class="s2">"k3m"</span><span class="p">:</span> <span class="mf">0.5</span><span class="p">,</span>
+    <span class="s2">"k4"</span><span class="p">:</span> <span class="mi">100</span><span class="p">,</span>
+    <span class="s2">"k5"</span><span class="p">:</span> <span class="mf">1.3</span><span class="p">,</span>
+    <span class="s2">"k6"</span><span class="p">:</span> <span class="mf">1.5</span><span class="p">,</span>
+    <span class="s2">"k7"</span><span class="p">:</span> <span class="mf">2.5</span><span class="p">,</span>
+<span class="p">}</span>
+<span class="n">m</span> <span class="o">=</span> <span class="n">get_upper_glycolysis</span><span class="p">()</span><span class="o">.</span><span class="n">update_parameters</span><span class="p">(</span><span class="n">p_orig</span><span class="p">)</span>
+<span class="n">data</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="n">Simulator</span><span class="p">(</span><span class="n">m</span><span class="p">)</span>
+    <span class="o">.</span><span class="n">simulate_time_course</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">linspace</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">10</span><span class="p">,</span> <span class="mi">11</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">))</span>
+    <span class="o">.</span><span class="n">get_result</span><span class="p">()</span>
+    <span class="o">.</span><span class="n">unwrap_or_err</span><span class="p">()</span>
+<span class="p">)</span>
+
+<span class="c1"># Perform sampling</span>
+<span class="n">state</span> <span class="o">=</span> <span class="n">thompson_sampling</span><span class="p">(</span>
+    <span class="n">m</span><span class="p">,</span>
+    <span class="n">data</span><span class="o">=</span><span class="n">data</span><span class="p">,</span>
+    <span class="n">state</span><span class="o">=</span><span class="n">ThompsonState</span><span class="o">.</span><span class="n">from_parameter_values</span><span class="p">(</span>
+        <span class="p">{</span>
+            <span class="s2">"k1"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k2"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k3"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k3m"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k4"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k5"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k6"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+            <span class="s2">"k7"</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">geomspace</span><span class="p">(</span><span class="mf">1e-1</span><span class="p">,</span> <span class="mf">1e2</span><span class="p">,</span> <span class="mi">21</span><span class="p">),</span>
+        <span class="p">}</span>
+    <span class="p">),</span>
+    <span class="n">rtol</span><span class="o">=</span><span class="mf">0.11</span><span class="p">,</span>
+    <span class="n">n</span><span class="o">=</span><span class="mi">1000</span><span class="p">,</span>
+    <span class="n">parallel</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+<span class="p">)</span>
+</pre></div>
+<div class="clipboard-copy-txt" id="cell-1">import numpy as np
+
+from example_models import get_upper_glycolysis
+from mxlpy import Simulator, plot
+from mxlpy.fuzzy import ThompsonState, thompson_sampling
+
+# Create artificial data
+p_orig = {
+    "k1": 0.25,
+    "k2": 1.2,
+    "k3": 1.6,
+    "k3m": 0.5,
+    "k4": 100,
+    "k5": 1.3,
+    "k6": 1.5,
+    "k7": 2.5,
+}
+m = get_upper_glycolysis().update_parameters(p_orig)
+data, _ = (
+    Simulator(m)
+    .simulate_time_course(np.linspace(0, 10, 11, dtype=float))
+    .get_result()
+    .unwrap_or_err()
+)
+
+# Perform sampling
+state = thompson_sampling(
+    m,
+    data=data,
+    state=ThompsonState.from_parameter_values(
+        {
+            "k1": np.geomspace(1e-1, 1e2, 21),
+            "k2": np.geomspace(1e-1, 1e2, 21),
+            "k3": np.geomspace(1e-1, 1e2, 21),
+            "k3m": np.geomspace(1e-1, 1e2, 21),
+            "k4": np.geomspace(1e-1, 1e2, 21),
+            "k5": np.geomspace(1e-1, 1e2, 21),
+            "k6": np.geomspace(1e-1, 1e2, 21),
+            "k7": np.geomspace(1e-1, 1e2, 21),
+        }
+    ),
+    rtol=0.11,
+    n=1000,
+    parallel=True,
+)</div>
+</div>
+</div>
+</div>
+</div>
+<div class="jp-Cell-outputWrapper">
+<div class="jp-Collapser jp-OutputCollapser jp-Cell-outputCollapser">
+</div>
+<div class="jp-OutputArea jp-Cell-outputArea">
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  0%|          | 0/1000 [00:00&lt;?, ?it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  0%|          | 1/1000 [00:00&lt;16:05,  1.04it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  1%|          | 9/1000 [00:01&lt;01:29, 11.12it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  3%|▎         | 29/1000 [00:01&lt;00:24, 40.15it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  5%|▌         | 53/1000 [00:01&lt;00:12, 75.11it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>  8%|▊         | 77/1000 [00:01&lt;00:08, 106.32it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 10%|▉         | 97/1000 [00:01&lt;00:07, 126.98it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 12%|█▏        | 121/1000 [00:01&lt;00:05, 150.17it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 14%|█▍        | 145/1000 [00:01&lt;00:04, 171.44it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 17%|█▋        | 169/1000 [00:01&lt;00:04, 179.47it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 19%|█▉        | 193/1000 [00:01&lt;00:04, 189.44it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 21%|██▏       | 214/1000 [00:02&lt;00:04, 194.66it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 24%|██▎       | 235/1000 [00:02&lt;00:03, 192.01it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 26%|██▌       | 256/1000 [00:02&lt;00:03, 196.64it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 28%|██▊       | 277/1000 [00:02&lt;00:03, 197.33it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 30%|██▉       | 299/1000 [00:02&lt;00:03, 203.70it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 32%|███▏      | 320/1000 [00:02&lt;00:03, 205.02it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 34%|███▍      | 341/1000 [00:02&lt;00:03, 204.35it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 36%|███▋      | 365/1000 [00:02&lt;00:03, 205.85it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 39%|███▊      | 386/1000 [00:02&lt;00:02, 206.24it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 41%|████      | 409/1000 [00:02&lt;00:02, 212.29it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 43%|████▎     | 433/1000 [00:03&lt;00:02, 211.84it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 46%|████▌     | 455/1000 [00:03&lt;00:02, 213.97it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 48%|████▊     | 477/1000 [00:03&lt;00:02, 215.00it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 50%|█████     | 501/1000 [00:03&lt;00:02, 215.24it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 52%|█████▎    | 525/1000 [00:03&lt;00:02, 215.56it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 55%|█████▍    | 549/1000 [00:03&lt;00:02, 215.61it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 57%|█████▋    | 573/1000 [00:03&lt;00:01, 214.56it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 60%|█████▉    | 595/1000 [00:03&lt;00:01, 211.76it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 62%|██████▏   | 617/1000 [00:03&lt;00:01, 202.45it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 64%|██████▍   | 641/1000 [00:04&lt;00:01, 203.75it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 66%|██████▋   | 665/1000 [00:04&lt;00:01, 207.20it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 69%|██████▉   | 689/1000 [00:04&lt;00:01, 210.15it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 71%|███████   | 711/1000 [00:04&lt;00:01, 207.46it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 73%|███████▎  | 733/1000 [00:04&lt;00:01, 207.40it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 76%|███████▌  | 757/1000 [00:04&lt;00:01, 214.66it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 78%|███████▊  | 780/1000 [00:04&lt;00:01, 218.03it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 80%|████████  | 804/1000 [00:04&lt;00:00, 224.01it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 83%|████████▎ | 827/1000 [00:04&lt;00:00, 217.19it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 85%|████████▌ | 850/1000 [00:05&lt;00:00, 217.49it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 87%|████████▋ | 873/1000 [00:05&lt;00:00, 212.46it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 90%|████████▉ | 897/1000 [00:05&lt;00:00, 208.51it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 92%|█████████▏| 918/1000 [00:05&lt;00:00, 208.04it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 94%|█████████▍| 941/1000 [00:05&lt;00:00, 213.89it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 96%|█████████▋| 965/1000 [00:05&lt;00:00, 219.65it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre> 99%|█████████▉| 989/1000 [00:05&lt;00:00, 220.37it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>100%|██████████| 1000/1000 [00:05&lt;00:00, 174.29it/s]</pre>
+</div>
+</div>
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedText jp-OutputArea-output" data-mime-type="application/vnd.jupyter.stderr" tabindex="0">
+<pre>
+</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div><div class="jp-Cell jp-CodeCell jp-Notebook-cell">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell" id="cell-id=ed916e3b">
+<div class="jp-Cell-inputWrapper" tabindex="0">
+<div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
+</div>
+<div class="jp-InputArea jp-Cell-inputArea">
+<div class="jp-InputPrompt jp-InputArea-prompt">In [2]:</div><div class="jp-CodeMirrorEditor jp-Editor jp-InputArea-editor" data-type="inline">
+<div class="CodeMirror cm-s-jupyter">
+<div class="zeroclipboard-container">
+<clipboard-copy ,="" aria-label="Copy to Clipboard" for="cell-2">
+<div>
+<span class="notice" hidden="">Copied!</span>
+<svg aria-hidden="true" class="clipboard-copy-icon" data-view-component="true" height="20" version="1.1" viewbox="0 0 16 16" width="20">
+<path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 010 1.5h-1.5a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-1.5a.75.75 0 011.5 0v1.5A1.75 1.75 0 019.25 16h-7.5A1.75 1.75 0 010 14.25v-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+<path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0114.25 11h-7.5A1.75 1.75 0 015 9.25v-7.5zm1.75-.25a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-7.5a.25.25 0 00-.25-.25h-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+</svg>
+</div>
+</clipboard-copy>
+</div>
+<div class="highlight-ipynb hl-python"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">scipy.interpolate</span><span class="w"> </span><span class="kn">import</span> <span class="n">CubicSpline</span>
+
+<span class="c1"># Visualize results</span>
+<span class="n">fig</span><span class="p">,</span> <span class="n">axs</span> <span class="o">=</span> <span class="n">plot</span><span class="o">.</span><span class="n">grid_layout</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">state</span><span class="o">.</span><span class="n">state</span><span class="p">),</span> <span class="n">n_cols</span><span class="o">=</span><span class="mi">4</span><span class="p">)</span>
+<span class="n">ai</span> <span class="o">=</span> <span class="nb">iter</span><span class="p">(</span><span class="n">axs</span><span class="p">)</span>
+
+<span class="k">for</span> <span class="n">ax</span><span class="p">,</span> <span class="p">(</span><span class="n">name</span><span class="p">,</span> <span class="n">var</span><span class="p">)</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">axs</span><span class="p">,</span> <span class="n">state</span><span class="o">.</span><span class="n">state</span><span class="o">.</span><span class="n">items</span><span class="p">(),</span> <span class="n">strict</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+    <span class="n">ax</span><span class="o">.</span><span class="n">set</span><span class="p">(</span><span class="n">title</span><span class="o">=</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="n">xticks</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">var</span><span class="p">[</span><span class="s2">"x"</span><span class="p">]))</span>
+
+    <span class="n">ax</span><span class="o">.</span><span class="n">bar</span><span class="p">(</span><span class="n">xticks</span><span class="p">,</span> <span class="n">var</span><span class="p">[</span><span class="s2">"success"</span><span class="p">]</span> <span class="o">/</span> <span class="n">var</span><span class="p">[</span><span class="s2">"fail"</span><span class="p">])</span>
+    <span class="n">ax</span><span class="o">.</span><span class="n">set_xticks</span><span class="p">(</span><span class="n">xticks</span><span class="p">)</span>
+    <span class="n">ax</span><span class="o">.</span><span class="n">set_xticklabels</span><span class="p">((</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">i</span><span class="si">:</span><span class="s2">.0e</span><span class="si">}</span><span class="s2">"</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">var</span><span class="p">[</span><span class="s2">"x"</span><span class="p">]),</span> <span class="n">rotation</span><span class="o">=</span><span class="mi">90</span><span class="p">)</span>
+
+    <span class="n">x_trans</span> <span class="o">=</span> <span class="n">CubicSpline</span><span class="p">(</span><span class="n">var</span><span class="p">[</span><span class="s2">"x"</span><span class="p">],</span> <span class="n">xticks</span><span class="p">)</span>
+    <span class="n">x_data</span> <span class="o">=</span> <span class="n">x_trans</span><span class="p">(</span><span class="n">p_orig</span><span class="p">[</span><span class="n">name</span><span class="p">])</span>
+    <span class="n">y_data</span> <span class="o">=</span> <span class="n">ax</span><span class="o">.</span><span class="n">transData</span><span class="o">.</span><span class="n">inverted</span><span class="p">()</span><span class="o">.</span><span class="n">transform</span><span class="p">(</span><span class="n">ax</span><span class="o">.</span><span class="n">transAxes</span><span class="o">.</span><span class="n">transform</span><span class="p">([</span><span class="mi">0</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">]))[</span><span class="mi">1</span><span class="p">]</span>
+    <span class="n">ax</span><span class="o">.</span><span class="n">annotate</span><span class="p">(</span>
+        <span class="n">p_orig</span><span class="p">[</span><span class="n">name</span><span class="p">],</span>
+        <span class="n">xy</span><span class="o">=</span><span class="p">(</span><span class="n">x_data</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span>  <span class="c1"># type: ignore</span>
+        <span class="n">xytext</span><span class="o">=</span><span class="p">(</span><span class="n">x_data</span><span class="p">,</span> <span class="n">y_data</span><span class="p">),</span>  <span class="c1"># type: ignore</span>
+        <span class="n">ha</span><span class="o">=</span><span class="s2">"center"</span><span class="p">,</span>
+        <span class="n">arrowprops</span><span class="o">=</span><span class="p">{</span><span class="s2">"arrowstyle"</span><span class="p">:</span> <span class="s2">"-&gt;"</span><span class="p">},</span>
+    <span class="p">)</span>
+</pre></div>
+<div class="clipboard-copy-txt" id="cell-2">from scipy.interpolate import CubicSpline
+
+# Visualize results
+fig, axs = plot.grid_layout(len(state.state), n_cols=4)
+ai = iter(axs)
+
+for ax, (name, var) in zip(axs, state.state.items(), strict=False):
+    ax.set(title=f"{name}")
+    xticks = np.arange(len(var["x"]))
+
+    ax.bar(xticks, var["success"] / var["fail"])
+    ax.set_xticks(xticks)
+    ax.set_xticklabels((f"{i:.0e}" for i in var["x"]), rotation=90)
+
+    x_trans = CubicSpline(var["x"], xticks)
+    x_data = x_trans(p_orig[name])
+    y_data = ax.transData.inverted().transform(ax.transAxes.transform([0, 0.5]))[1]
+    ax.annotate(
+        p_orig[name],
+        xy=(x_data, 0),  # type: ignore
+        xytext=(x_data, y_data),  # type: ignore
+        ha="center",
+        arrowprops={"arrowstyle": "-&gt;"},
+    )</div>
+</div>
+</div>
+</div>
+</div>
+<div class="jp-Cell-outputWrapper">
+<div class="jp-Collapser jp-OutputCollapser jp-Cell-outputCollapser">
+</div>
+<div class="jp-OutputArea jp-Cell-outputArea">
+<div class="jp-OutputArea-child">
+<div class="jp-OutputPrompt jp-OutputArea-prompt"></div>
+<div class="jp-RenderedImage jp-OutputArea-output" tabindex="0">
+<img alt="No description has been provided for this image" class="" src="data:image/webp;base64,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"/>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div><div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=48397663">
+<div class="jp-Cell-inputWrapper" tabindex="0">
+<div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
+</div>
+<div class="jp-InputArea jp-Cell-inputArea">
+<div class="jp-InputPrompt jp-InputArea-prompt">In [ ]:</div><div class="jp-CodeMirrorEditor jp-Editor jp-InputArea-editor" data-type="inline">
+<div class="CodeMirror cm-s-jupyter">
+<div class="zeroclipboard-container">
+<clipboard-copy ,="" aria-label="Copy to Clipboard" for="cell-3">
+<div>
+<span class="notice" hidden="">Copied!</span>
+<svg aria-hidden="true" class="clipboard-copy-icon" data-view-component="true" height="20" version="1.1" viewbox="0 0 16 16" width="20">
+<path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 010 1.5h-1.5a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-1.5a.75.75 0 011.5 0v1.5A1.75 1.75 0 019.25 16h-7.5A1.75 1.75 0 010 14.25v-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+<path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0114.25 11h-7.5A1.75 1.75 0 015 9.25v-7.5zm1.75-.25a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-7.5a.25.25 0 00-.25-.25h-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+</svg>
+</div>
+</clipboard-copy>
+</div>
+<div class="highlight-ipynb hl-python"><pre><span></span>
+</pre></div>
+<div class="clipboard-copy-txt" id="cell-3"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div><div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs">
+<div class="jp-Cell jp-CodeCell jp-Notebook-cell jp-mod-noOutputs" id="cell-id=a4c5be53">
+<div class="jp-Cell-inputWrapper" tabindex="0">
+<div class="jp-Collapser jp-InputCollapser jp-Cell-inputCollapser">
+</div>
+<div class="jp-InputArea jp-Cell-inputArea">
+<div class="jp-InputPrompt jp-InputArea-prompt">In [ ]:</div><div class="jp-CodeMirrorEditor jp-Editor jp-InputArea-editor" data-type="inline">
+<div class="CodeMirror cm-s-jupyter">
+<div class="zeroclipboard-container">
+<clipboard-copy ,="" aria-label="Copy to Clipboard" for="cell-4">
+<div>
+<span class="notice" hidden="">Copied!</span>
+<svg aria-hidden="true" class="clipboard-copy-icon" data-view-component="true" height="20" version="1.1" viewbox="0 0 16 16" width="20">
+<path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 010 1.5h-1.5a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-1.5a.75.75 0 011.5 0v1.5A1.75 1.75 0 019.25 16h-7.5A1.75 1.75 0 010 14.25v-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+<path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0114.25 11h-7.5A1.75 1.75 0 015 9.25v-7.5zm1.75-.25a.25.25 0 00-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 00.25-.25v-7.5a.25.25 0 00-.25-.25h-7.5z" fill="currentColor" fill-rule="evenodd"></path>
+</svg>
+</div>
+</clipboard-copy>
+</div>
+<div class="highlight-ipynb hl-python"><pre><span></span>
+</pre></div>
+<div class="clipboard-copy-txt" id="cell-4"></div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div> <!-- jp-Notebook -->
+</div> <!-- jupyter-wrapper -->
+
+        <style>
+        ['pre { line-height: 125%; }\ntd.linenos .normal { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }\nspan.linenos { color: inherit; background-color: transparent; padding-left: 5px; padding-right: 5px; }\ntd.linenos .special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }\nspan.linenos.special { color: #000000; background-color: #ffffc0; padding-left: 5px; padding-right: 5px; }\n.highlight-ipynb .hll { background-color: var(--jp-cell-editor-active-background) }\n.highlight-ipynb { background: var(--jp-cell-editor-background); color: var(--jp-mirror-editor-variable-color) }\n.highlight-ipynb .c { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment */\n.highlight-ipynb .err { color: var(--jp-mirror-editor-error-color) } /* Error */\n.highlight-ipynb .k { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword */\n.highlight-ipynb .o { color: var(--jp-mirror-editor-operator-color); font-weight: bold } /* Operator */\n.highlight-ipynb .p { color: var(--jp-mirror-editor-punctuation-color) } /* Punctuation */\n.highlight-ipynb .ch { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Hashbang */\n.highlight-ipynb .cm { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Multiline */\n.highlight-ipynb .cp { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Preproc */\n.highlight-ipynb .cpf { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.PreprocFile */\n.highlight-ipynb .c1 { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Single */\n.highlight-ipynb .cs { color: var(--jp-mirror-editor-comment-color); font-style: italic } /* Comment.Special */\n.highlight-ipynb .kc { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Constant */\n.highlight-ipynb .kd { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Declaration */\n.highlight-ipynb .kn { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Namespace */\n.highlight-ipynb .kp { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Pseudo */\n.highlight-ipynb .kr { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Reserved */\n.highlight-ipynb .kt { color: var(--jp-mirror-editor-keyword-color); font-weight: bold } /* Keyword.Type */\n.highlight-ipynb .m { color: var(--jp-mirror-editor-number-color) } /* Literal.Number */\n.highlight-ipynb .s { color: var(--jp-mirror-editor-string-color) } /* Literal.String */\n.highlight-ipynb .ow { color: var(--jp-mirror-editor-operator-color); font-weight: bold } /* Operator.Word */\n.highlight-ipynb .pm { color: var(--jp-mirror-editor-punctuation-color) } /* Punctuation.Marker */\n.highlight-ipynb .w { color: var(--jp-mirror-editor-variable-color) } /* Text.Whitespace */\n.highlight-ipynb .mb { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Bin */\n.highlight-ipynb .mf { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Float */\n.highlight-ipynb .mh { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Hex */\n.highlight-ipynb .mi { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Integer */\n.highlight-ipynb .mo { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Oct */\n.highlight-ipynb .sa { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Affix */\n.highlight-ipynb .sb { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Backtick */\n.highlight-ipynb .sc { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Char */\n.highlight-ipynb .dl { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Delimiter */\n.highlight-ipynb .sd { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Doc */\n.highlight-ipynb .s2 { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Double */\n.highlight-ipynb .se { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Escape */\n.highlight-ipynb .sh { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Heredoc */\n.highlight-ipynb .si { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Interpol */\n.highlight-ipynb .sx { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Other */\n.highlight-ipynb .sr { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Regex */\n.highlight-ipynb .s1 { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Single */\n.highlight-ipynb .ss { color: var(--jp-mirror-editor-string-color) } /* Literal.String.Symbol */\n.highlight-ipynb .il { color: var(--jp-mirror-editor-number-color) } /* Literal.Number.Integer.Long */']
+        </style>
+        
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": ".", "features": ["content.code.copy", "content.code.annotate", "search.suggest", "search.highlight", "search.share", "navigation.instant", "navigation.instant.prefetch"], "search": "assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"default": "stable", "provider": "mike"}}</script>
+    
+    
+      <script src="assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+        <script src="assets/graph/viewer.js"></script>
+      
+    
+  <script data-mkdocs-jupyter-mathjax="{&quot;url&quot;: &quot;https://cdnjs.cloudflare.com/ajax/libs/mathjax/2.7.7/latest.js?config=TeX-AMS_CHTML-full,Safe&quot;, &quot;version&quot;: 4}">
+/* Shared by full pages and Material's instant navigation. */
+(() => {
+  const config = JSON.parse(document.currentScript.dataset.mkdocsJupyterMathjax);
+  if (window.mkdocsJupyterMathJax) return;
+
+  let loading;
+  let queue = Promise.resolve();
+  let previous = [];
+
+  const ready = async () => {
+    if (!loading) {
+      loading = (async () => {
+        let math = window.MathJax;
+        if (!math?.typesetPromise) {
+          const url = new URL(config.url, document.baseURI).href;
+          const existing = Array.from(document.scripts).find(script =>
+            script.src && (script.src === url || script.id === 'MathJax-script' ||
+              (/mathjax/i.test(script.src) &&
+               /\/(?:MathJax|latest|(?:tex|mml)(?:-mml)?-(?:chtml|svg))\.js(?:[?#]|$)/i.test(script.src))));
+          if (existing) {
+            if (!math?.startup?.promise) {
+              await new Promise((resolve, reject) => {
+                existing.addEventListener('load', resolve, { once: true });
+                existing.addEventListener('error', reject, { once: true });
+              });
+            }
+          } else {
+            // Keep site macros, delimiters and startup hooks when supplied.
+            const options = math || {};
+            window.MathJax = {
+              ...options,
+              loader: {
+                ...options.loader,
+                load: Array.from(new Set(['ui/safe', ...(options.loader?.load || [])]))
+              },
+              startup: { typeset: false, ...options.startup },
+              tex: {
+                tags: 'ams',
+                useLabelIds: true,
+                inlineMath: [['$', '$'], ['\\(', '\\)']],
+                displayMath: [['$$', '$$'], ['\\[', '\\]']],
+                processEscapes: true,
+                processEnvironments: true,
+                ...options.tex
+              }
+            };
+            await new Promise((resolve, reject) => {
+              const script = document.createElement('script');
+              script.src = config.url;
+              script.id = 'MathJax-script';
+              script.async = true;
+              script.onload = resolve;
+              script.onerror = reject;
+              document.head.appendChild(script);
+            });
+          }
+        }
+        math = window.MathJax;
+        await math.startup.promise;
+        return math;
+      })();
+    }
+    const math = await loading;
+    // A site owner can extend the v3 queue again on each navigation.
+    await math.startup.promise;
+    return math;
+  };
+
+  const unrendered = node => {
+    if (node.matches('mjx-container')) return [];
+    if (!node.querySelector('mjx-container')) return [node];
+    // In v3, scanning generated assistive MathML again produces nested output.
+    return Array.from(node.children).flatMap(unrendered);
+  };
+
+  const refresh = () => {
+    // A separate chain also serializes v3, without changing v4's startup promise.
+    queue = queue.then(async () => {
+      const notebooks = Array.from(document.querySelectorAll('.jupyter-wrapper'));
+      if (!notebooks.length && !previous.length) return;
+      if (notebooks.length === previous.length &&
+          notebooks.every((node, index) => node === previous[index])) return;
+      const math = await ready();
+      if (previous.length) {
+        math.typesetClear(previous);
+        math.texReset();
+      }
+      previous = notebooks.filter(node => node.isConnected);
+      const pending = previous.flatMap(unrendered);
+      if (pending.length) await math.typesetPromise(pending);
+    }).catch(error => console.error('mkdocs-jupyter: MathJax rendering failed', error));
+    return queue;
+  };
+
+  window.mkdocsJupyterMathJax = { refresh };
+  const start = () => {
+    if (typeof document$ !== 'undefined') document$.subscribe(refresh);
+    else refresh();
+  };
+  // Theme bundles and user-provided MathJax scripts can follow notebook content.
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
+  } else start();
+})();
+
+</script>
+</body>
+</html>
