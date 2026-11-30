@@ -320,7 +320,7 @@ def _round(
     radius: float,
     threshold: float,
     min_displacement: float,
-    n_fits: int,
+    n_starts: int,
     rng: np.random.Generator,
     parallel: bool,
     max_workers: int | None,
@@ -329,7 +329,7 @@ def _round(
     penalty = _radius_penalty(
         optimum, free, log, radius, _WEIGHT * threshold / radius**2
     )
-    starts = _starts(penalty, problem.bounds, n_fits, rng)
+    starts = _starts(penalty, problem.bounds, n_starts, rng)
     results = dict(
         parallelise(
             partial(
@@ -344,7 +344,7 @@ def _round(
             tqdm_desc="identifiability test",
         )
     )
-    index = pd.RangeIndex(n_fits, name="fit")
+    index = pd.RangeIndex(n_starts, name="fit")
     rows, disp, pars = [], [], []
     for i in index:
         res = results.get(i)
@@ -390,7 +390,7 @@ def identifiability_test(
     *,
     loss_fn: LossFn | None = None,
     radius: float = 1.0,
-    n_fits: int = 10,
+    n_starts: int = 10,
     recursive: bool = False,
     alpha: float = 0.95,
     threshold: float | None = None,
@@ -413,7 +413,7 @@ def identifiability_test(
 ) -> IdentifiabilityTest:
     """Fast numerical identifiability test around the optimum.
 
-    Refits the parameters `n_fits` times from random points in a ball around
+    Refits the parameters `n_starts` times from random points in a ball around
     the optimum, with a penalty `w · (‖u - u*‖ - radius)²` that pulls them
     to distance `radius` from it. If a fit reaches the radius (at least 90%
     of it) without increasing the objective by more than `threshold`, the
@@ -421,7 +421,7 @@ def identifiability_test(
     it (by at least `min_displacement · radius`) are non-identifiable. The
     weight `w` is set so that missing the radius by 10% costs the threshold.
 
-    This costs `n_fits` fits instead of a profile per parameter, and is a
+    This costs `n_starts` fits instead of a profile per parameter, and is a
     check, not a proof: flat directions the random starts miss, and ones
     blocked by bounds, go unnoticed. Follow up with `profile_likelihood` on
     the flagged parameters.
@@ -452,8 +452,8 @@ def identifiability_test(
         Loss of the fits, the same as for the optimum
     radius
         Distance to pull the parameters to
-    n_fits
-        Number of pulled fits per round
+    n_starts
+        Number of random starts (pulled fits) per round
     recursive
         Whether to fix the most displaced parameter and repeat until the
         model passes
@@ -519,8 +519,8 @@ def identifiability_test(
     if not (math.isfinite(radius) and radius > 0):
         msg = f"radius has to be positive, got {radius}"
         raise ValueError(msg)
-    if n_fits < 1:
-        msg = f"n_fits has to be positive, got {n_fits}"
+    if n_starts < 1:
+        msg = f"n_starts has to be positive, got {n_starts}"
         raise ValueError(msg)
     if not 0 < min_displacement <= 1:
         msg = f"min_displacement has to be in (0, 1], got {min_displacement}"
@@ -576,12 +576,12 @@ def identifiability_test(
             radius=radius,
             threshold=threshold,
             min_displacement=min_displacement,
-            n_fits=n_fits,
+            n_starts=n_starts,
             rng=rng,
             parallel=parallel,
             max_workers=max_workers,
         )
-        if rnd.n_failed == n_fits:
+        if rnd.n_failed == n_starts:
             if not rounds:
                 msg = "All pulled fits failed"
                 raise ValueError(msg)

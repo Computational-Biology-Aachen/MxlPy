@@ -162,7 +162,7 @@ def test_identifiability_test_with_conditions(
     conditions: dict[str, fit.Condition],
 ) -> None:
     test = identify.identifiability_test(
-        _decay(), conditions, {"k1": 0.5}, n_fits=3, parallel=False
+        _decay(), conditions, {"k1": 0.5}, n_starts=3, parallel=False
     )
     assert test.is_identifiable
 

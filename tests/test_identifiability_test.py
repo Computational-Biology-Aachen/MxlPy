@@ -79,7 +79,7 @@ def test_identifiable(decay_data: pd.DataFrame) -> None:
 def test_flat_direction(decay_data: pd.DataFrame) -> None:
     p0 = {"k1": 0.6, "k2": 1.5, "a": 1.2, "b": 0.9}
     res = identify.identifiability_test(
-        _decay(), decay_data, p0, loss_fn=NLL, n_fits=5, parallel=False
+        _decay(), decay_data, p0, loss_fn=NLL, n_starts=5, parallel=False
     )
     assert not res.is_identifiable
     assert sorted(res.non_identifiable) == ["a", "b", "k1"]
@@ -99,7 +99,7 @@ def test_recursive(decay_data: pd.DataFrame) -> None:
         decay_data,
         p0,
         loss_fn=NLL,
-        n_fits=4,
+        n_starts=4,
         recursive=True,
         parallel=False,
     )
@@ -123,7 +123,7 @@ def test_steady_state_ratio() -> None:
         pd.Series({"x": 2.0}),
         {"p": 2.5, "k": 1.0},
         loss_fn=fit.GaussianNll(0.1),
-        n_fits=3,
+        n_starts=3,
         recursive=True,
         parallel=False,
     )
@@ -142,7 +142,7 @@ def test_relative_threshold(decay_data: pd.DataFrame) -> None:
         loss_fn=fit.losses.rmse,
         minimizer=fit.LocalScipyMinimizer(),
         threshold_rtol=0.1,
-        n_fits=3,
+        n_starts=3,
         parallel=False,
     )
     assert res.threshold == pytest.approx(0.1 * res.objective)
@@ -158,7 +158,7 @@ def test_given_threshold_and_linear(decay_data: pd.DataFrame) -> None:
         threshold=5.0,
         radius=0.5,
         transform="linear",
-        n_fits=3,
+        n_starts=3,
         parallel=False,
     )
     assert res.threshold == 5.0
@@ -181,7 +181,7 @@ def test_blocked_by_bounds_warns(decay_data: pd.DataFrame) -> None:
             {"k1": 0.5, "k2": 2.0, "a": 1.0},
             loss_fn=NLL,
             bounds={"k1": (0.45, 0.55), "a": (0.9, 1.1)},
-            n_fits=3,
+            n_starts=3,
             parallel=False,
         )
     assert res.is_identifiable
@@ -192,7 +192,7 @@ def test_blocked_by_bounds_warns(decay_data: pd.DataFrame) -> None:
 def test_parallel_matches_serial() -> None:
     kwargs = {
         "loss_fn": fit.GaussianNll(1.0),
-        "n_fits": 2,
+        "n_starts": 2,
     }
     args = (_source(), pd.Series({"x": 2.0}), {"p": 2.5, "k": 1.0})
     serial = identify.identifiability_test(*args, parallel=False, **kwargs)
@@ -204,7 +204,7 @@ def test_parallel_matches_serial() -> None:
     ("kwargs", "match"),
     [
         ({"radius": 0.0}, "radius"),
-        ({"n_fits": 0}, "n_fits"),
+        ({"n_starts": 0}, "n_starts"),
         ({"min_displacement": 0.0}, "min_displacement"),
         ({"min_displacement": 1.5}, "min_displacement"),
         ({"threshold": -1.0}, "threshold"),

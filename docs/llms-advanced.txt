@@ -70,13 +70,13 @@ Identifiability: `identifiable` (threshold crossed on both sides), `practically_
 
 ### Fast identifiability test (`identify.identifiability_test`)
 
-Cheap numerical check for flat directions ("pulling" test, D2D's `arIdentifiablityTest`): refits `n_fits` times from random points in a ball around the (refitted) optimum with a penalty `w·(‖u − u*‖ − radius)²` pulling the parameters to distance `radius`. A fit that reaches ≥ 90% of the radius without increasing the objective by more than `threshold` is *flat*; parameters that moved by ≥ `min_displacement·radius` in a flat fit are non-identifiable. Distances: log10 units for log-transformed parameters (default `transform="log"`, so `radius=1` = one decade), `θ/|θ*|` for linear ones. Costs `n_fits` fits regardless of the number of parameters; a check, not a proof (follow up with profiles of the flagged parameters).
+Cheap numerical check for flat directions ("pulling" test, D2D's `arIdentifiablityTest`): refits `n_starts` times from random points in a ball around the (refitted) optimum with a penalty `w·(‖u − u*‖ − radius)²` pulling the parameters to distance `radius`. A fit that reaches ≥ 90% of the radius without increasing the objective by more than `threshold` is *flat*; parameters that moved by ≥ `min_displacement·radius` in a flat fit are non-identifiable. Distances: log10 units for log-transformed parameters (default `transform="log"`, so `radius=1` = one decade), `θ/|θ*|` for linear ones. Costs `n_starts` fits regardless of the number of parameters; a check, not a proof (follow up with profiles of the flagged parameters).
 
 ```python
 test = identify.identifiability_test(
     model, data, res,        # same inputs as profile_likelihood (fit.Fit or {name: value}, refitted first)
     loss_fn=nll,
-    # radius=1.0, n_fits=10, recursive=False, seed=0,
+    # radius=1.0, n_starts=10, recursive=False, seed=0,
     # threshold=None (likelihood: chi2.ppf(alpha, 1) / 2; else threshold_rtol * objective, threshold_rtol=0.05; raises for ~0 objective)
     # min_displacement=0.1, transform="log" (non-positive parameters need "linear"),
     # minimizer=None (LeastSquaresMinimizer: needs GaussianNll / mean_squared, else LocalScipyMinimizer),

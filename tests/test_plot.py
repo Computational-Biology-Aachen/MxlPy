@@ -338,7 +338,7 @@ def test_identifiability_test() -> None:
         pd.Series({"x": 2.0}),
         {"p": 2.5, "k": 1.0},
         loss_fn=fit.GaussianNll(1.0),
-        n_fits=3,
+        n_starts=3,
         parallel=False,
     )
     fig, axs = identifiability_test(test)
