@@ -1,0 +1,1 @@
+[{"output_type": "execute_result", "metadata": {}, "data": {"text/plain": "Result(value=JointFit(\n  best_pars={\n    'k2': np.float64(2.000000270289329), 'k_out': np.float64(0.9999999526471528)\n  },\n  loss=np.float64(7.927485767173361e-07)\n))"}, "execution_count": 24}]
