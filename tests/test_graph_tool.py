@@ -430,3 +430,47 @@ def test_js_core_matches_python(
         text=True,
     )
     assert json.loads(res.stdout) == json.loads(json.dumps(expected))
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_js_layers() -> None:
+    # d -> c -> b -> a plus the implied d -> b; e <-> f is a cycle on top of d
+    pairs = [
+        ["d", "c"],
+        ["c", "b"],
+        ["d", "b"],
+        ["b", "a"],
+        ["e", "f"],
+        ["f", "e"],
+        ["e", "d"],
+    ]
+    script = """
+        require(process.argv[1]);
+        const pairs = JSON.parse(process.argv[2]);
+        const r = globalThis.MxlGraphCore.layers(["f", "e", "d", "c", "b", "a", "x"], pairs);
+        process.stdout.write(JSON.stringify(r));
+    """
+    res = subprocess.run(  # noqa: S603
+        [  # noqa: S607
+            "node",
+            "-e",
+            textwrap.dedent(script),
+            str(ROOT / "docs/assets/graph/core.js"),
+            json.dumps(pairs),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(res.stdout) == {
+        "rank": {"a": 0, "b": 1, "c": 2, "d": 3, "e": 4, "f": 4, "x": 0},
+        "cycles": [["e", "f"]],
+        "reduced": [
+            ["b", "a"],
+            ["c", "b"],
+            ["d", "c"],
+            ["e", "d"],
+            ["e", "f"],
+            ["f", "e"],
+        ],
+    }

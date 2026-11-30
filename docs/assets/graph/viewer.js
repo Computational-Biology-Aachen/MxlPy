@@ -25,8 +25,8 @@
     },
   ];
   const MAX_RENDER = 400;
-  const OVERVIEW_EDGES = 3;
-  const COMMANDS = ["node", "deps", "rdeps", "impact", "path", "missing", "untested", "overview", "capabilities", "issues", "lint"];
+  const COMMANDS = ["node", "deps", "rdeps", "impact", "path", "missing", "untested", "overview", "dsm", "capabilities", "issues", "lint"];
+  const CYCLE_COLOR = "#d64545";
 
   const EDGE_COLORS = {
     calls: "#5b8def", uses_type: "#9b6bd6", imports: "#8a8f98", inherits: "#d9822b",
@@ -98,7 +98,10 @@
       this.buildUi();
       this.cy = globalThis.cytoscape({ container: this.canvas, wheelSensitivity: 0.3, minZoom: 0.05, maxZoom: 2 });
       this.cy.on("tap", "node", (ev) => this.select(ev.target.id()));
-      this.cy.on("dbltap", "node", (ev) => this.expand(ev.target.id()));
+      this.cy.on("dbltap", "node", (ev) => (this.view && this.view.overview ? this.drill(ev.target.id()) : this.expand(ev.target.id())));
+      this.cy.on("tap", (ev) => {
+        if (ev.target === this.cy) this.unfocus();
+      });
       // The container gets its final size after the page layout settles
       new ResizeObserver(() => {
         this.cy.resize();
@@ -127,11 +130,11 @@
       const form = el("form", { class: "mxlgraph-query", role: "search", onsubmit: (ev) => { ev.preventDefault(); this.run(this.input.value); } },
         this.input, el("button", { type: "submit", class: "md-button md-button--primary" }, "Run"));
       const presets = el("div", { class: "mxlgraph-presets" },
-        ...["overview", "capabilities", "issues", "lint"].map((p) =>
+        ...["overview", "dsm", "capabilities", "issues", "lint"].map((p) =>
           el("button", { type: "button", class: "md-button", onclick: () => this.run(p) }, p)));
       this.statusBoxes = {};
       const status = el("fieldset", { class: "mxlgraph-filter" }, el("legend", {}, "Show"),
-        ...[["code", "code"], ["planned", "planned"], ["private", "private"], ["tests", "tests / notebooks"], ["collapse", "collapse to modules"]].map(([k, label]) => {
+        ...[["code", "code"], ["planned", "planned"], ["private", "private"], ["tests", "tests / notebooks"], ["collapse", "collapse to modules"], ["alledges", "all package edges"]].map(([k, label]) => {
           const box = el("input", { type: "checkbox", checked: k === "code" || k === "planned", onchange: () => this.rerender() });
           this.statusBoxes[k] = box;
           return el("label", {}, box, ` ${label}`);
@@ -144,6 +147,7 @@
           return el("label", { style: `--edge:${EDGE_COLORS[t]}` }, box, el("span", { class: "mxlgraph-swatch" }), ` ${t}`);
         }));
       this.canvas = el("div", { class: "mxlgraph-canvas", role: "img", "aria-label": "Dependency graph; the list in the side panel has the same nodes" });
+      this.matrix = el("div", { class: "mxlgraph-matrix", hidden: true });
       this.message = el("p", { class: "mxlgraph-message", "aria-live": "polite" });
       this.details = el("section", { class: "mxlgraph-details", "aria-label": "Selected node" });
       this.list = el("section", { class: "mxlgraph-list", "aria-label": "Result" });
@@ -151,7 +155,7 @@
         el("div", { class: "mxlgraph-toolbar" }, form, presets),
         el("details", { class: "mxlgraph-filters" }, el("summary", {}, "Filters"), status, edges),
         this.message,
-        el("div", { class: "mxlgraph-main" }, this.canvas, el("aside", { class: "mxlgraph-side" }, this.details, this.list)),
+        el("div", { class: "mxlgraph-main" }, el("div", { class: "mxlgraph-stage" }, this.canvas, this.matrix), el("aside", { class: "mxlgraph-side" }, this.details, this.list)),
         names,
       );
     }
@@ -194,6 +198,7 @@
       const depth = q.depth === "all" ? null : Number(q.depth);
       switch (q.name) {
         case "overview": return this.overview(q.args[0]);
+        case "dsm": return this.dsm(q.args[0]);
         case "capabilities": return this.capabilityMap();
         case "issues": return this.issueMap();
         case "lint": return this.lintView();
@@ -251,9 +256,9 @@
       return { ids, edges, root, title, select: root };
     }
 
-    overview(focus) {
-      // Packages (mxlpy.X); `overview mxlpy.fit` drills into one package
-      const level = (id) => {
+    level(focus) {
+      // Packages (mxlpy.X); a focus package is split into its modules
+      return (id) => {
         const n = this.idx.nodes.get(id);
         const mod = n.kind === "module" ? id : this.moduleOf(id);
         if (!mod || !mod.startsWith("mxlpy")) return null;
@@ -261,8 +266,26 @@
         if (focus && (mod === focus || mod.startsWith(`${focus}.`))) return parts.slice(0, focus.split(".").length + 1).join(".");
         return parts.slice(0, 2).join(".");
       };
-      const hint = `strongest ${OVERVIEW_EDGES} outgoing dependencies per node, width = number of edges; click to drill down; dashed = planned`;
-      return { group: level, title: focus ? `modules of ${focus}: ${hint}` : `packages of mxlpy: ${hint}`, overview: true, focus };
+    }
+
+    overview(focus) {
+      const what = focus ? `modules of ${focus}` : "packages of mxlpy";
+      const hint = "basic (left) → high-level (right) by runtime imports; only edges not implied by a longer path (see “all package edges”); click to focus, double-click to drill down; red = import cycle";
+      return { group: this.level(focus), title: `${what}: ${hint}`, overview: true, focus };
+    }
+
+    dsm(focus) {
+      const what = focus ? `modules of ${focus}` : "packages of mxlpy";
+      const hint = "row depends on column, sorted basic → high-level; cells above the diagonal (red) go against the layering; click a cell for its edges";
+      return { group: this.level(focus), title: `dependency matrix of the ${what}: ${hint}`, dsm: true, focus };
+    }
+
+    hasChildren(id) {
+      return this.graph.nodes.some((m) => m.kind === "module" && m.id.startsWith(`${id}.`));
+    }
+
+    drill(id) {
+      if (this.hasChildren(id) && id !== this.view.focus) this.run(`${this.view.dsm ? "dsm" : "overview"} ${id}`);
     }
 
     capabilityMap() {
@@ -321,8 +344,17 @@
       const v = this.view;
       if (!v) return;
       const showEdge = (t) => this.edgeBoxes[t].checked || v.keepAllEdges;
+      if (v.overview || v.dsm) v.pg = this.packageGraph(v.group, showEdge);
+      this.canvas.hidden = Boolean(v.dsm);
+      this.matrix.hidden = !v.dsm;
+      if (v.dsm) {
+        this.renderList(v);
+        this.say(v.title);
+        this.renderMatrix(v.pg);
+        return;
+      }
       let elements;
-      if (v.overview) elements = this.groupElements(v.group, showEdge);
+      if (v.overview) elements = this.overviewElements(v.pg);
       else {
         const ids = [...v.ids].filter((id) => this.visible(id));
         const collapse = this.statusBoxes.collapse.checked && !v.listOnly;
@@ -344,10 +376,16 @@
       this.cy.elements().remove();
       this.cy.add(elements);
       this.restyle();
-      this.cy.layout({
+      // Overview: lay out on the reduced acyclic edges only, so ELK's layers are the import ranks
+      const laidOut = v.overview ? this.cy.elements().filter((e) => e.isNode() || e.data("layout")) : this.cy.elements();
+      laidOut.layout({
         name: "elk", nodeDimensionsIncludeLabels: true, animate: false,
         elk: v.overview
-          ? { algorithm: "stress", "elk.stress.desiredEdgeLength": 140 }
+          ? {
+            algorithm: "layered", "elk.direction": "LEFT", "elk.separateConnectedComponents": false,
+            "elk.layered.layering.strategy": "LONGEST_PATH", "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+            "elk.layered.spacing.nodeNodeBetweenLayers": 70, "elk.spacing.nodeNode": 16,
+          }
           : { algorithm: "layered", "elk.direction": "RIGHT", "elk.layered.spacing.nodeNodeBetweenLayers": 60, "elk.spacing.nodeNode": 18, "elk.edgeRouting": "SPLINES" },
         stop: () => {
           this.cy.resize();
@@ -385,9 +423,7 @@
       const groups = new Map();
       const gid = new Map();
       for (const n of this.graph.nodes) {
-        if (only && !only.has(n.id)) continue;
-        if (!only && (n.kind === "test" || n.kind === "notebook" || n.kind === "capability" || n.kind === "issue")) continue;
-        if (!only && !this.visible(n.id)) continue;
+        if (!only.has(n.id)) continue;
         const g = groupOf(n.id);
         if (!g) continue;
         gid.set(n.id, g);
@@ -399,8 +435,7 @@
       const out = [];
       for (const [g, s] of groups) {
         const n = this.idx.nodes.get(g);
-        const allPlanned = s.planned === s.count;
-        out.push({ group: "nodes", data: { id: g, label: `${n ? n.name || g : g} (${s.count})`, kind: n && !this.view.overview ? n.kind : "group", status: allPlanned ? "planned" : "code", root: 0 } });
+        out.push({ group: "nodes", data: { id: g, label: `${n ? n.name || g : g} (${s.count})`, kind: n ? n.kind : "group", status: s.planned === s.count ? "planned" : "code", root: 0 } });
       }
       const weights = new Map();
       for (const e of this.graph.edges) {
@@ -408,28 +443,180 @@
         const a = gid.get(e.source);
         const b = gid.get(e.target);
         if (!a || !b || a === b) continue;
-        // The package overview merges all edge types into one weighted edge per pair
-        const type = this.view.overview ? "aggregate" : e.type;
-        const key = `${a}|${b}|${type}`;
-        const w = weights.get(key) || { a, b, type, n: 0, planned: true };
+        const key = `${a}|${b}|${e.type}`;
+        const w = weights.get(key) || { a, b, type: e.type, n: 0, planned: true };
         w.n++;
         if ((e.status || "code") !== "planned") w.planned = false;
         weights.set(key, w);
       }
-      // Overview: keep each node's strongest outgoing edges (the backbone), else it is a hairball
-      let kept = [...weights.entries()];
-      if (this.view.overview) {
-        const bySource = new Map();
-        for (const kv of kept) {
-          if (!bySource.has(kv[1].a)) bySource.set(kv[1].a, []);
-          bySource.get(kv[1].a).push(kv);
-        }
-        kept = [...bySource.values()].flatMap((list) => list.sort((x, y) => y[1].n - x[1].n).slice(0, OVERVIEW_EDGES));
-      }
-      for (const [key, w] of kept) {
+      for (const [key, w] of weights) {
         out.push({ group: "edges", data: { id: key, source: w.a, target: w.b, type: w.type, weight: w.n, label: w.n > 1 ? String(w.n) : "", status: w.planned ? "planned" : "code" } });
       }
       return out;
+    }
+
+    /**
+     * Groups (packages or modules) with their aggregated dependencies and layers. Layers come from
+     * runtime imports only: merging all edge types makes most packages one big cycle. Planned-only
+     * groups have no imports, so they are ranked by what they use.
+     */
+    packageGraph(groupOf, showEdge) {
+      const groups = new Map();
+      const gid = new Map();
+      for (const n of this.graph.nodes) {
+        if (n.kind === "test" || n.kind === "notebook" || n.kind === "capability" || n.kind === "issue") continue;
+        // Private members count: a package's imports mostly live in its private modules
+        if (!this.statusBoxes[n.status === "planned" ? "planned" : "code"].checked) continue;
+        const g = groupOf(n.id);
+        if (!g) continue;
+        gid.set(n.id, g);
+        if (!groups.has(g)) groups.set(g, { count: 0, planned: 0 });
+        const s = groups.get(g);
+        s.count++;
+        if (n.status === "planned") s.planned++;
+      }
+      const plannedOnly = (g) => groups.get(g).planned === groups.get(g).count;
+      const depEdges = new Set(this.core.DEP_EDGES);
+      const deps = new Map();
+      const layering = new Set();
+      for (const e of this.graph.edges) {
+        if (e.type === "contains") continue;
+        const a = gid.get(e.source);
+        const b = gid.get(e.target);
+        if (!a || !b || a === b) continue;
+        const key = `${a}|${b}`;
+        const code = (e.status || "code") !== "planned";
+        if ((e.type === "imports" && e.role !== "type_checking" && code) || (plannedOnly(a) && depEdges.has(e.type))) layering.add(key);
+        if (!showEdge(e.type)) continue;
+        const w = deps.get(key) || { a, b, n: 0, planned: true, edges: [] };
+        w.n++;
+        w.edges.push(e);
+        if (code) w.planned = false;
+        deps.set(key, w);
+      }
+      const pairs = [...layering].map((k) => k.split("|"));
+      const succ = new Map([...groups.keys()].map((g) => [g, []]));
+      const pred = new Map([...groups.keys()].map((g) => [g, []]));
+      for (const [a, b] of pairs) {
+        succ.get(a).push(b);
+        pred.get(b).push(a);
+      }
+      return { groups, deps, succ, pred, ...this.core.layers([...groups.keys()], pairs) };
+    }
+
+    overviewElements(pg) {
+      const inCycle = new Set(pg.cycles.flat());
+      const out = [];
+      for (const [g, s] of pg.groups) {
+        const n = this.idx.nodes.get(g);
+        out.push({ group: "nodes", data: { id: g, label: `${n ? n.name || g : g} (${s.count})`, kind: "group", status: s.planned === s.count ? "planned" : "code", root: 0, cycle: inCycle.has(g) ? 1 : 0 } });
+      }
+      const reduced = new Set(pg.reduced.map(([a, b]) => `${a}|${b}`));
+      const keys = this.statusBoxes.alledges.checked ? new Set([...reduced, ...pg.deps.keys()]) : reduced;
+      for (const key of keys) {
+        const [a, b] = key.split("|");
+        const w = pg.deps.get(key);
+        const n = w ? w.n : 0;
+        const layout = reduced.has(key) && pg.rank[a] > pg.rank[b];
+        out.push({ group: "edges", data: { id: key, source: a, target: b, type: "aggregate", weight: n || 1, label: n > 1 ? String(n) : "", status: w && w.planned ? "planned" : "code", layout } });
+      }
+      // A cycle member gets its layer from the other members, so its own edges may not reach the
+      // layer below; tie it there with a hidden layout-only edge
+      const pinned = new Set(pg.reduced.filter(([a, b]) => pg.rank[a] === pg.rank[b] + 1).map(([a]) => a));
+      for (const cycle of pg.cycles) {
+        const below = cycle.flatMap((a) => pg.succ.get(a)).find((b) => pg.rank[b] === pg.rank[cycle[0]] - 1);
+        if (!below) continue;
+        for (const a of cycle) {
+          if (!pinned.has(a)) out.push({ group: "edges", classes: "ghost", data: { id: `ghost:${a}`, source: a, target: below, type: "aggregate", weight: 1, label: "", status: "code", layout: true } });
+        }
+      }
+      return out;
+    }
+
+    // Highlight everything a group depends on and everything depending on it, transitively
+    focus(id) {
+      const pg = this.view.pg;
+      if (!pg || !pg.groups.has(id)) return;
+      const closure = (adj) => {
+        const seen = new Set();
+        const todo = [id];
+        while (todo.length) {
+          for (const m of adj.get(todo.pop())) {
+            if (seen.has(m) || m === id) continue;
+            seen.add(m);
+            todo.push(m);
+          }
+        }
+        return seen;
+      };
+      const up = closure(pg.succ);
+      const down = closure(pg.pred);
+      const inUp = (x) => x === id || up.has(x);
+      const inDown = (x) => x === id || down.has(x);
+      this.cy.batch(() => {
+        this.unfocus();
+        this.cy.nodes().forEach((n) => {
+          const x = n.id();
+          if (up.has(x)) n.addClass("up");
+          else if (down.has(x)) n.addClass("down");
+          else if (x !== id) n.addClass("faded");
+        });
+        this.cy.edges().forEach((e) => {
+          const [a, b] = [e.source().id(), e.target().id()];
+          if (!((inUp(a) && inUp(b)) || (inDown(a) && inDown(b)))) e.addClass("faded");
+        });
+        // Direct dependencies the reduction hides
+        const direct = [...pg.succ.get(id).map((b) => [id, b]), ...pg.pred.get(id).map((a) => [a, id])];
+        for (const [a, b] of direct) {
+          if (this.cy.getElementById(`${a}|${b}`).nonempty()) continue;
+          this.cy.add({ group: "edges", classes: "direct", data: { id: `direct:${a}|${b}`, source: a, target: b, type: "aggregate", weight: 1, label: "", status: "code" } });
+        }
+      });
+    }
+
+    unfocus() {
+      this.cy.remove(".direct");
+      this.cy.elements().removeClass("faded up down");
+    }
+
+    renderMatrix(pg) {
+      const order = [...pg.groups.keys()].sort((a, b) => pg.rank[a] - pg.rank[b] || this.label(a).localeCompare(this.label(b)));
+      const max = Math.max(1, ...[...pg.deps.values()].map((w) => w.n));
+      const starts = (i) => i > 0 && pg.rank[order[i]] !== pg.rank[order[i - 1]];
+      const header = (g, scope) => el("th", { scope, title: `${this.label(g)} (layer ${pg.rank[g]})` },
+        el("button", { type: "button", onclick: () => (this.hasChildren(g) && g !== this.view.focus ? this.run(`dsm ${g}`) : this.select(g)) }, this.label(g)));
+      const head = el("tr", {}, el("th", { class: "mxlgraph-corner" }, "row depends on column"),
+        ...order.map((g, j) => {
+          const th = header(g, "col");
+          if (starts(j)) th.classList.add("mxlgraph-layer");
+          return th;
+        }));
+      const rows = order.map((a, i) => {
+        const th = header(a, "row");
+        const tr = el("tr", { class: starts(i) ? "mxlgraph-layer" : null }, th);
+        order.forEach((b, j) => {
+          const td = el("td", { class: [starts(j) ? "mxlgraph-layer" : "", i === j ? "mxlgraph-diag" : "", j > i ? "mxlgraph-back" : ""].join(" ").trim() || null });
+          const w = pg.deps.get(`${a}|${b}`);
+          if (w && i !== j) {
+            const types = Object.entries(w.edges.reduce((m, e) => ((m[e.type] = (m[e.type] || 0) + 1), m), {})).map(([k, v]) => `${k} ${v}`).join(", ");
+            td.style.setProperty("--w", (Math.log1p(w.n) / Math.log1p(max)).toFixed(2));
+            td.append(el("button", { type: "button", title: `${this.label(a)} → ${this.label(b)}: ${types}`, onclick: () => this.showPair(w) }, String(w.n)));
+          }
+          tr.append(td);
+        });
+        return tr;
+      });
+      this.matrix.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows)));
+    }
+
+    showPair(w) {
+      const rows = w.edges.slice(0, 300).map((e) => el("li", {}, this.link(e.source), ` ${e.type}${e.role ? ` (${e.role})` : ""} `, this.link(e.target)));
+      this.details.replaceChildren(
+        el("h3", {}, `${this.label(w.a)} → ${this.label(w.b)}`),
+        el("p", {}, `${w.n} edges`),
+        el("ul", { class: "mxlgraph-ids" }, ...rows),
+        w.edges.length > 300 ? el("p", {}, `… ${w.edges.length - 300} more`) : null,
+      );
     }
 
     restyle() {
@@ -453,7 +640,7 @@
           },
         },
         { selector: "node[kind = 'group']", style: { width: 30, height: 22, "font-size": 14 } },
-        { selector: "edge[type = 'aggregate']", style: { opacity: "mapData(weight, 1, 150, 0.12, 0.9)", "curve-style": "straight" } },
+        { selector: "edge[type = 'aggregate']", style: { opacity: 0.55, "curve-style": "straight", "font-size": 8 } },
         { selector: "node[status = 'planned'][kind != 'capability'][kind != 'issue']", style: { "border-style": "dashed", "border-width": 2, "background-opacity": 0.35 } },
         { selector: "node[root = 1]", style: { "border-width": 3, "border-color": accent } },
         { selector: "node:selected", style: { "border-width": 3, "border-color": accent, "overlay-opacity": 0 } },
@@ -469,6 +656,13 @@
         { selector: "edge[status = 'planned']", style: { "line-style": "dashed" } },
         { selector: "edge[role = 'declared']", style: { "line-style": "dotted" } },
         { selector: "edge[type = 'requires_capability']", style: { "target-arrow-shape": "diamond" } },
+        { selector: "node[cycle = 1]", style: { "border-color": CYCLE_COLOR, "border-width": 3 } },
+        { selector: "node.up", style: { "border-color": EDGE_COLORS.calls, "border-width": 3 } },
+        { selector: "node.down", style: { "border-color": EDGE_COLORS.inherits, "border-width": 3 } },
+        { selector: "node:selected", style: { "border-width": 3, "border-color": accent } },
+        { selector: "edge.direct", style: { "line-style": "dotted", opacity: 0.9, width: 1.5 } },
+        { selector: ".faded", style: { opacity: 0.1, "text-opacity": 0.25 } },
+        { selector: "edge.ghost", style: { display: "none" } },
       ]);
     }
 
@@ -498,7 +692,15 @@
             el("p", {}, "issues: ", row.issues.map((i) => `#${i}`).join(", ") || "–"),
             el("p", {}, "required by: ", ...row.required_by.flatMap((p, i) => [i ? ", " : "", this.link(p)]))));
         }
-      } else if (!v.overview) {
+      } else if (v.pg) {
+        const byRank = [];
+        for (const g of [...v.pg.groups.keys()].sort((a, b) => this.label(a).localeCompare(this.label(b)))) (byRank[v.pg.rank[g]] ||= []).push(g);
+        parts.push(el("p", {}, el("small", {}, "Layers by runtime imports; layer 0 imports no other package.")));
+        parts.push(el("ol", { class: "mxlgraph-layers", start: "0" }, ...byRank.map((gs) => el("li", {}, ...gs.flatMap((g, i) => [i ? ", " : "", this.link(g)])))));
+        if (v.pg.cycles.length) {
+          parts.push(el("h3", {}, "Import cycles"), el("ul", {}, ...v.pg.cycles.map((c) => el("li", {}, ...c.flatMap((g, i) => [i ? " ↔ " : "", this.link(g)])))));
+        }
+      } else {
         const ids = [...v.ids].filter((id) => this.visible(id) || v.listOnly).sort((a, b) => this.label(a).localeCompare(this.label(b)));
         parts.push(el("ul", { class: "mxlgraph-ids" }, ...ids.slice(0, 2000).map((id) => el("li", {}, this.link(id), el("small", {}, ` ${this.idx.nodes.get(id).kind}`)))));
         if (ids.length > 2000) parts.push(el("p", {}, `… ${ids.length - 2000} more`));
@@ -513,15 +715,8 @@
 
     select(id) {
       const n = this.idx.nodes.get(id);
-      if (!n) {
-        // A group in the overview: drill down
-        if (this.view && this.view.overview) this.run(`overview ${id}`);
-        return;
-      }
-      if (this.view && this.view.overview && n.kind === "module") {
-        const hasChildren = this.graph.nodes.some((m) => m.kind === "module" && m.id.startsWith(`${id}.`));
-        if (hasChildren && id !== this.view.focus) return this.run(`overview ${id}`);
-      }
+      if (this.view && this.view.overview) this.focus(id);
+      if (!n) return;
       this.cy.$(":selected").unselect();
       this.cy.getElementById(id).select();
       const rows = [
@@ -542,6 +737,7 @@
         el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]), file ? [el("dt", {}, "source"), el("dd", {}, file)] : null),
         el("p", {}, el("small", {}, `out: ${fmt(count(out)) || "–"}`), el("br"), el("small", {}, `in: ${fmt(count(inc)) || "–"}`)),
         el("div", { class: "mxlgraph-actions" }, q("deps"), q("rdeps"), q("impact"), n.status === "planned" || n.kind === "issue" ? q("missing") : null,
+          n.kind === "module" && this.hasChildren(id) ? q("overview") : null, n.kind === "module" && this.hasChildren(id) ? q("dsm") : null,
           el("button", { type: "button", class: "md-button", onclick: () => this.expand(id) }, "expand")),
       ].filter(Boolean));
     }

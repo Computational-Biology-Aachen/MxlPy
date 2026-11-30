@@ -239,6 +239,68 @@
     return out.sort(cmp);
   }
 
+  /**
+   * Layers of a dependency graph given as [dependent, dependency] pairs: strongly connected
+   * components (import cycles), longest-path ranks (0 = depends on nothing in `ids`, members of a
+   * cycle share a rank) and the transitive reduction (pairs not implied by a longer path; pairs
+   * inside a cycle are kept).
+   */
+  function layers(ids, pairs) {
+    const succ = new Map([...ids].sort(cmp).map((id) => [id, new Set()]));
+    for (const [a, b] of pairs) if (a !== b && succ.has(a) && succ.has(b)) succ.get(a).add(b);
+    // Tarjan; emits each component after all components it depends on
+    const comp = new Map();
+    const index = new Map();
+    const low = new Map();
+    const stack = [];
+    const onStack = new Set();
+    const comps = [];
+    const visit = (v) => {
+      index.set(v, index.size);
+      low.set(v, index.get(v));
+      stack.push(v);
+      onStack.add(v);
+      for (const w of succ.get(v)) {
+        if (!index.has(w)) {
+          visit(w);
+          low.set(v, Math.min(low.get(v), low.get(w)));
+        } else if (onStack.has(w)) low.set(v, Math.min(low.get(v), index.get(w)));
+      }
+      if (low.get(v) !== index.get(v)) return;
+      const members = [];
+      let w;
+      do {
+        w = stack.pop();
+        onStack.delete(w);
+        comp.set(w, comps.length);
+        members.push(w);
+      } while (w !== v);
+      comps.push(members.sort(cmp));
+    };
+    for (const id of succ.keys()) if (!index.has(id)) visit(id);
+    const csucc = comps.map(() => new Set());
+    for (const [a, bs] of succ) for (const b of bs) if (comp.get(a) !== comp.get(b)) csucc[comp.get(a)].add(comp.get(b));
+    const crank = [];
+    const reach = [];
+    comps.forEach((_, c) => {
+      crank[c] = Math.max(-1, ...[...csucc[c]].map((d) => crank[d])) + 1;
+      reach[c] = new Set(csucc[c]);
+      for (const d of csucc[c]) for (const x of reach[d]) reach[c].add(x);
+    });
+    const implied = (c, d) => [...csucc[c]].some((w) => w !== d && reach[w].has(d));
+    const reduced = [];
+    for (const [a, bs] of succ) {
+      for (const b of [...bs].sort(cmp)) {
+        const c = comp.get(a);
+        const d = comp.get(b);
+        if (c === d || !implied(c, d)) reduced.push([a, b]);
+      }
+    }
+    const rank = {};
+    for (const id of succ.keys()) rank[id] = crank[comp.get(id)];
+    return { rank, cycles: comps.filter((m) => m.length > 1).sort((x, y) => cmp(x[0], y[0])), reduced };
+  }
+
   /** Parse `deps fit.Noise --depth 2 --edge calls` into a query object. */
   function parseQuery(text) {
     const tokens = text.trim().split(/\s+/).filter(Boolean);
@@ -257,6 +319,6 @@
 
   globalThis.MxlGraphCore = {
     EDGE_TYPES, DEP_EDGES, IMPACT_EDGES, decode, buildIndex, parseEdges, resolve,
-    deps, rdeps, impact, path, missing, untested, parseQuery,
+    deps, rdeps, impact, path, missing, untested, parseQuery, layers,
   };
 })();

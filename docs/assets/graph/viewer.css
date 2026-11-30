@@ -96,10 +96,127 @@ body:has(#mxlgraph) .md-sidebar--secondary {
   height: min(78vh, 60rem);
 }
 
-.mxlgraph-canvas {
+.mxlgraph-stage {
+  display: grid;
+  min-height: 0;
+}
+
+.mxlgraph-canvas,
+.mxlgraph-matrix {
   min-height: 0;
   border: 1px solid var(--mxlgraph-border);
   border-radius: 0.2rem;
+}
+
+.mxlgraph-canvas[hidden],
+.mxlgraph-matrix[hidden] {
+  display: none;
+}
+
+/* Dependency structure matrix */
+.mxlgraph-matrix {
+  --mxlgraph-cycle: #d64545;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.mxlgraph-matrix table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.mxlgraph-matrix th,
+.mxlgraph-matrix td {
+  padding: 0;
+  border-right: 1px solid var(--mxlgraph-border);
+  border-bottom: 1px solid var(--mxlgraph-border);
+}
+
+.mxlgraph-matrix th {
+  position: sticky;
+  z-index: 1;
+  font-weight: normal;
+  white-space: nowrap;
+  background: var(--md-default-bg-color, #fff);
+}
+
+.mxlgraph-matrix thead th {
+  top: 0;
+  vertical-align: bottom;
+}
+
+.mxlgraph-matrix thead th button {
+  writing-mode: vertical-rl;
+  rotate: 180deg;
+  padding: 0.3rem 0;
+}
+
+.mxlgraph-matrix tbody th {
+  left: 0;
+  text-align: end;
+}
+
+.mxlgraph-matrix .mxlgraph-corner {
+  left: 0;
+  z-index: 2;
+  padding: 0.3rem;
+  color: var(--md-default-fg-color--light);
+  white-space: normal;
+}
+
+.mxlgraph-matrix button {
+  margin: 0;
+  border: 0;
+  background: none;
+}
+
+.mxlgraph-matrix th button {
+  padding: 0 0.3rem;
+  font: inherit;
+  color: var(--md-typeset-a-color, inherit);
+  cursor: pointer;
+}
+
+.mxlgraph-matrix td {
+  min-width: 1.5rem;
+  height: 1.5rem;
+  text-align: center;
+}
+
+.mxlgraph-matrix td:has(button) {
+  background: color-mix(in srgb, var(--md-primary-fg-color, #009485) calc(var(--w) * 100%), transparent);
+}
+
+.mxlgraph-matrix td.mxlgraph-back:has(button) {
+  background: color-mix(in srgb, var(--mxlgraph-cycle) calc(max(var(--w), 0.35) * 100%), transparent);
+}
+
+.mxlgraph-matrix td button {
+  width: 100%;
+  height: 100%;
+  font: inherit;
+  color: var(--md-default-fg-color);
+  cursor: pointer;
+}
+
+.mxlgraph-matrix td.mxlgraph-diag {
+  background: var(--md-default-fg-color--lightest, #0002);
+}
+
+/* A thicker rule where a new layer starts */
+.mxlgraph-matrix .mxlgraph-layer {
+  border-left: 2px solid var(--md-default-fg-color--light, #0008);
+}
+
+.mxlgraph-matrix tr.mxlgraph-layer > * {
+  border-top: 2px solid var(--md-default-fg-color--light, #0008);
+}
+
+.mxlgraph-layers {
+  padding-left: 1.6rem;
+  overflow-wrap: anywhere;
 }
 
 .mxlgraph-side {
@@ -155,7 +272,8 @@ body:has(#mxlgraph) .md-sidebar--secondary {
     height: auto;
   }
 
-  .mxlgraph-canvas {
+  .mxlgraph-canvas,
+  .mxlgraph-matrix {
     height: 60vh;
   }
 

@@ -22,9 +22,15 @@ functionality is likely to require. This page is a snapshot taken when these doc
 | `path A B`                 | shortest dependency path from `A` to `B`                                       |
 | `missing #266`             | capabilities an issue (or planned symbol) needs that no code provides yet      |
 | `untested [prefix]`        | public functions, methods and classes without a test referencing them           |
-| `overview [package]`       | packages (or the modules of one package) with aggregated edges                 |
+| `overview [package]`       | packages (or the modules of one package) left to right from basic to high-level, layered by runtime imports, drawing only edges not implied by a longer path |
+| `dsm [package]`            | dependency structure matrix in the same order: row depends on column, cells above the diagonal go against the layering |
 | `capabilities` / `issues`  | the capability map / issue dependencies derived from the planned APIs          |
 | `lint`                     | naming and typing convention conflicts across code and planned APIs            |
+
+In `overview`, layer 0 holds the packages that import no other MxlPy package and every other package
+sits one layer right of the highest package it imports; members of an import cycle share a layer and are
+outlined red. Click a package to highlight everything it depends on (blue) and everything depending on
+it (orange), double-click to see its modules; "all package edges" in the filters draws every edge.
 
 Names can be public paths (`identify.fisher_information`), unique suffixes (`fisher_information`),
 capabilities (`cap:fim` or `fim`) or issues (`#260`). Double-click a node to expand its neighbours.
