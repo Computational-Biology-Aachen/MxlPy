@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import functools
 import logging
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from dataclasses import dataclass, field, fields, is_dataclass
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -420,9 +420,9 @@ def _forward_time_course(
         [np.array([y0[k] for k in setup.var_names], dtype=float), setup.s0.ravel()]
     )
     # Integrators accept arrays as rhs return values, not only tuples
-    res = integrator(cast("Rhs", rhs), tuple(z0), rhs.jacobian).integrate_time_course(
-        time_points=time_points
-    )
+    res = _augmented_integrator(integrator)(
+        cast("Rhs", rhs), tuple(z0), rhs.jacobian
+    ).integrate_time_course(time_points=time_points)
     if isinstance(tc := res.value, Exception):
         return Result(tc)
 
@@ -615,6 +615,26 @@ def _unwrap(integrator: IntegratorType) -> tuple[object, dict[str, object]]:
         kwargs = base.keywords | kwargs
         base = base.func
     return base, kwargs
+
+
+# CVODE's own default; integrators keep 1 to fail fast in fits (#284)
+_AUGMENTED_MAXNCF = 10
+
+
+def _augmented_integrator(integrator: IntegratorType) -> IntegratorType:
+    """Allow CVODE more convergence failures per step in the augmented solve.
+
+    The augmented system meets more failed Newton iterations than the model
+    itself, and with a single allowed failure CVODE can't reduce the step
+    (#284). An explicitly set `maxncf` is kept.
+    """
+    base, kwargs = _unwrap(integrator)
+    if "maxncf" in kwargs or not (
+        is_dataclass(base) and any(f.name == "maxncf" for f in fields(base))
+    ):
+        return integrator
+    # partial of a dataclass checks its fields, not the protocol IntegratorType
+    return functools.partial(cast("Any", integrator), maxncf=_AUGMENTED_MAXNCF)
 
 
 def _base_integrator(integrator: IntegratorType) -> object:

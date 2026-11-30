@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import tracemalloc
 import weakref
 from functools import partial
 from typing import Literal
@@ -14,7 +15,7 @@ import pytest
 
 pytest.importorskip("sundials4py")
 
-from mxlpy import Model, Scipy, Simulator
+from mxlpy import Model, Scipy, Simulator, fns, forward_sensitivities
 from mxlpy.fns import mass_action_2s
 from mxlpy.integrators.int_sundials import Sundials, SundialsError
 from mxlpy.types import IntegrationFailure, NoSteadyState, Result
@@ -29,6 +30,39 @@ def _tight_scipy() -> partial:
 def _values(sim: Simulator) -> tuple[np.ndarray, np.ndarray]:
     res = sim.get_result().unwrap_or_err().variables
     return res.index.to_numpy(), res.to_numpy()
+
+
+def _clamped(a: float, b: float, kf: float, cap: float) -> float:
+    return max(kf * (a * b**2 - 0.5), -cap)
+
+
+def _kinked() -> Model:
+    """Stiff mass action clamped from below, like matuszynska2019's b6f.
+
+    Newton iterations fail on steps across the kink even with a fresh
+    Jacobian, so CVODE has to reduce the step to get past it.
+    """
+    return (
+        Model()
+        .add_parameters(
+            {"kf": 3000.0, "cap": 0.1, "k_in": 1.0, "k_a": 0.5, "src": 0.3, "k_b": 1.0}
+        )
+        .add_variables({"a": 1.0, "b": 1.0})
+        .add_reaction(
+            "v",
+            _clamped,
+            args=["a", "b", "kf", "cap"],
+            stoichiometry={"a": -1, "b": 1},
+        )
+        .add_reaction("v_in", fns.constant, args=["k_in"], stoichiometry={"a": 1})
+        .add_reaction(
+            "v_a", fns.mass_action_1s, args=["a", "k_a"], stoichiometry={"a": -1}
+        )
+        .add_reaction("v_src", fns.constant, args=["src"], stoichiometry={"b": 1})
+        .add_reaction(
+            "v_b", fns.mass_action_1s, args=["b", "k_b"], stoichiometry={"b": -1}
+        )
+    )
 
 
 def _blow_up() -> Model:
@@ -191,3 +225,80 @@ def test_matches_assimulo() -> None:
         Simulator(lotka(), integrator=Sundials).simulate_time_course(time_points)
     )
     assert got == pytest.approx(expected, rel=1e-6, abs=1e-8)
+
+
+def test_steps_past_convergence_failures() -> None:
+    """With a single allowed convergence failure, CVODE can't reduce the step."""
+    integrator = partial(Sundials, rtol=1e-4, atol=1e-6)
+    time_points = np.linspace(1, 50, 50)
+    strict = Simulator(_kinked(), integrator=integrator)  # default maxncf=1
+    assert isinstance(
+        strict.simulate_time_course(time_points).get_result().value, SundialsError
+    )
+    _, got = _values(
+        Simulator(
+            _kinked(), integrator=partial(integrator, maxncf=10)
+        ).simulate_time_course(time_points)
+    )
+    _, expected = _values(
+        Simulator(_kinked(), integrator=_tight_scipy()).simulate_time_course(
+            time_points
+        )
+    )
+    assert got == pytest.approx(expected, rel=1e-2)
+
+
+def test_forward_sensitivities_past_convergence_failures() -> None:
+    """The augmented system meets more failed Newton iterations than the model itself.
+
+    At rtol 1e-6 (the tolerance of the issue; the synthetic model passes at the
+    default 1e-8 either way) the model alone happens to pass with a single allowed
+    convergence failure, its forward sensitivities don't (issue #284). The
+    augmented solve therefore allows 10 unless `maxncf` is set explicitly.
+    """
+    time_points = np.linspace(1, 50, 50)
+    wrt = ["kf", "cap", "k_in", "k_b"]
+    integrator = partial(Sundials, rtol=1e-6, atol=1e-8)
+    strict = forward_sensitivities.time_course(
+        _kinked(), time_points, wrt, integrator=partial(integrator, maxncf=1)
+    )
+    assert isinstance(strict.value, SundialsError)
+
+    got = forward_sensitivities.time_course(
+        _kinked(), time_points, wrt, integrator=integrator
+    ).unwrap_or_err()
+    assert got.method == "forward"
+    expected = forward_sensitivities.time_course(
+        _kinked(),
+        time_points,
+        wrt,
+        integrator=partial(Sundials, rtol=1e-10, atol=1e-12),
+    ).unwrap_or_err()
+    # Max-norm error relative to the largest sensitivity: crossing the kink
+    # costs accuracy (2e-3 at rtol 1e-6)
+    error = np.abs(got.to_array() - expected.to_array()).max()
+    assert error < 1e-2 * np.abs(expected.to_array()).max()
+
+
+def test_finite_differences_dont_accumulate_memory() -> None:
+    """Every perturbed simulation is released before the next one (issue #284)."""
+
+    def peak(wrt: list[str]) -> int:
+        model = _kinked()
+        tracemalloc.start()
+        try:
+            forward_sensitivities.time_course(
+                model,
+                np.linspace(1, 10, 10),
+                wrt,
+                integrator=partial(Sundials, rtol=1e-6, atol=1e-8),
+                method="finite_difference",
+            ).unwrap_or_err()
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    peak(["kf"])  # warm up imports and caches
+    one = peak(["kf"])
+    all_ = peak(["kf", "cap", "k_in", "k_a", "src", "k_b"])
+    assert all_ < 1.5 * one

@@ -95,6 +95,12 @@ class Sundials(AbstractIntegrator):
     The same solver as `Assimulo`, with the same defaults, but installable
     from PyPI (`pip install mxlpy[sundials]`).
 
+    A single allowed convergence failure per step (`maxncf=1`) makes failing
+    solves fail fast, which keeps fits cheap where the optimizer probes bad
+    parameters. Models with kinks (e.g. `max(...)` clamps) may need CVODE's
+    own default, `partial(Sundials, maxncf=10)`; forward sensitivities use
+    10 unless `maxncf` is set (#284).
+
     Attributes
     ----------
     rhs

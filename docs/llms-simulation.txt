@@ -114,7 +114,7 @@ from mxlpy import OscillationDetected
 
 ## Integrator configuration
 
-Pass an integrator class (or a `partial` with settings) via `integrator=`. Default is the first available of **Assimulo** (conda-forge / pixi), **Sundials** (`mxlpy[sundials]`, CVODE via sundials4py, same defaults as Assimulo) and **Scipy**. Because settings differ per integrator, check the type before tuning. `Diffrax` requires jax + diffrax.
+Pass an integrator class (or a `partial` with settings) via `integrator=`. Default is the first available of **Assimulo** (conda-forge / pixi), **Sundials** (`mxlpy[sundials]`, CVODE via sundials4py, same defaults as Assimulo; both allow 1 convergence failure per step to fail fast in fits, use `partial(Sundials, maxncf=10)` for models with kinks) and **Scipy**. Because settings differ per integrator, check the type before tuning. `Diffrax` requires jax + diffrax.
 
 ```python
 from functools import partial

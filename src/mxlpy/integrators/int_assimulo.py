@@ -51,7 +51,8 @@ class Assimulo(AbstractIntegrator):
     maxnef
         Maximum number of error failures.
     maxncf
-        Maximum number of convergence failures.
+        Maximum number of convergence failures per step. 1 fails fast (cheap
+        fits); models with kinks may need CVODE's default of 10 (#284).
     verbosity
         Verbosity level of the solver.
 
