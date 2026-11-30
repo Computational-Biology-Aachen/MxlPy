@@ -15,6 +15,7 @@ Bioinformatics 32(17)).
 from __future__ import annotations
 
 import math
+import time
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
@@ -30,6 +31,7 @@ from mxlpy.fit._joint import _JointGradient
 from mxlpy.fit._problem import check_estimable, make_parts, pick_minimizer
 from mxlpy.fit._single import _residual_for, _settings_for
 from mxlpy.fit.abstract import _Settings, _split_p0
+from mxlpy.fit.callbacks import failed, failure_message, finished, tagged, tracked
 from mxlpy.fit.losses import _is_likelihood
 from mxlpy.fit.penalties import (
     GroupL1Penalty,
@@ -56,6 +58,7 @@ if TYPE_CHECKING:
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit._problem import Part
     from mxlpy.fit.abstract import Data, PostprocessFn
+    from mxlpy.fit.callbacks import Callback
     from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol, Residual
     from mxlpy.types import AnyModel, Array
 
@@ -442,6 +445,7 @@ class _Problem:
     penalties: list[Penalty]
     transform: Transform | None
     max_fc: float
+    callback: Callback | None = None
 
     def layout(self, structure: Structure) -> _Layout:
         return _Layout(
@@ -463,8 +467,14 @@ class _Problem:
         structure: Structure,
         start: dict[str, float],
         l1: Penalty | None = None,
+        label: str | None = None,
     ) -> tuple[float, float, dict[str, float]] | None:
-        """Loss, penalty (without `l1`) and values of a fit, None if it failed."""
+        """Loss, penalty (without `l1`) and values of a fit, None if it failed.
+
+        `label` is the `start` of the callback's events.
+        """
+        t0 = time.perf_counter()
+        callback = tagged(self.callback, label) if label else self.callback
         layout = self.layout(structure)
         p0 = {k: start[k] for k in layout.names}
         bounds = dict(self.bounds) | dict.fromkeys(
@@ -480,6 +490,7 @@ class _Problem:
         if isinstance(transform, str):
             transform = cast("Transform", dict.fromkeys(self.theta, transform))
         residual, p0_t, bounds_t, back = transformed(residual, p0, bounds, transform)
+        residual = tracked(residual, callback, back=back)
         match self.minimizer(residual, p0_t, bounds_t).value:
             case OptimisationState(parameters):
                 best = back(parameters)
@@ -489,9 +500,33 @@ class _Problem:
                     for p in self.penalties
                 )
                 if not math.isfinite(loss + penalty):
+                    failed(
+                        callback,
+                        residual,
+                        start=None,
+                        message="No finite objective",
+                        duration=time.perf_counter() - t0,
+                    )
                     return None
+                finished(
+                    callback,
+                    residual,
+                    start=None,
+                    value=loss + float(penalty),
+                    parameters=best,
+                    duration=time.perf_counter() - t0,
+                )
                 return loss, float(penalty), best
-            case _:
+            case _ as e:
+                failed(
+                    callback,
+                    residual,
+                    start=None,
+                    message=failure_message(e)
+                    if isinstance(e, Exception)
+                    else "No finite objective",
+                    duration=time.perf_counter() - t0,
+                )
                 return None
 
     def gradient(self, structure: Structure, values: dict[str, float]) -> Array:
@@ -501,10 +536,10 @@ class _Problem:
 
 
 def _fit_task(
-    task: tuple[_Problem, Structure, dict[str, float]],
+    task: tuple[_Problem, Structure, dict[str, float], str],
 ) -> tuple[float, float, dict[str, float]] | None:
-    problem, structure, start = task
-    return problem.fit(structure, start)
+    problem, structure, start, label = task
+    return problem.fit(structure, start, label=label)
 
 
 ###############################################################################
@@ -927,6 +962,7 @@ def condition_specific(
     parallel: bool = True,
     max_workers: int | None = None,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> ConditionSpecific:
     """Find which parameters have to differ between conditions.
 
@@ -1027,6 +1063,12 @@ def condition_specific(
         Maximum number of worker processes
     timeout
         Maximum time (in seconds) of one random start or refit
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every fit, with the fit as `start`: `shared-<i>` (the starts of the
+        shared model), `full`, `path-<i>` (the regularisation path) and
+        `refit-<structure>`, see `mxlpy.fit.callbacks`. Has to be picklable
+        with `parallel=True`
 
     Returns
     -------
@@ -1106,6 +1148,7 @@ def condition_specific(
         penalties=collect_penalties(prior, penalty, list(theta)),
         transform=transform,
         max_fc=math.log(max_fold_change),
+        callback=callback,
     )
     n_data = sum(int(np.isfinite(p.data.to_numpy(dtype=float)).sum()) for p in parts)
 
@@ -1118,7 +1161,8 @@ def condition_specific(
         parallelise(
             _fit_task,
             inputs=[
-                (i, (problem, structure(shared_key), st)) for i, st in enumerate(starts)
+                (i, (problem, structure(shared_key), st, f"shared-{i}"))
+                for i, st in enumerate(starts)
             ],
             parallel=parallel and (len(starts) > 1 or timeout is not None),
             max_workers=max_workers,
@@ -1138,7 +1182,7 @@ def condition_specific(
     outcomes[shared_key] = shared = min(done, key=lambda r: r[0] + r[1])
     fc0 = dict.fromkeys(detector.fc_names(), 0.0)
     start = shared[2] | fc0
-    full = problem.fit(structure(full_key), start)
+    full = problem.fit(structure(full_key), start, label="full")
 
     scales = None
     if regularisation == "adaptive":
@@ -1165,9 +1209,9 @@ def condition_specific(
     path_info: list[dict[str, Any]] = []
     seen: dict[_Key, list[float]] = {}
     first_values: dict[_Key, dict[str, float]] = {}
-    for lam in grid:
+    for i, lam in enumerate(grid):
         l1 = detector.penalty(float(lam), scales)
-        res = problem.fit(structure(full_key), start, l1)
+        res = problem.fit(structure(full_key), start, l1, label=f"path-{i}")
         if res is None:
             path_rows.append(dict.fromkeys(detector.fc_names(), math.nan))
             path_info.append({"loss": math.inf, "penalty": math.nan, "structure": None})
@@ -1205,6 +1249,7 @@ def condition_specific(
                     problem,
                     structure(key),
                     _start_for(key, candidate_list, theta_values, fc),
+                    f"refit-{_structure_id(structure(key))}",
                 ),
             )
         )

@@ -217,6 +217,18 @@ def test_multistart(conditions: dict[str, pd.DataFrame]) -> None:
     assert all(len(f.objectives) == 1 for k, f in res.fits.items() if k != "shared")
 
 
+def test_callback_reports_every_fit(conditions: dict[str, pd.DataFrame]) -> None:
+    events: list[fit.FitEvent] = []
+    res = _run(conditions, lambdas=4, callback=events.append)
+    ends = {e.start for e in events if e.kind in ("finished", "failed")}
+    assert {"shared-0", "full", "path-0", "path-3"} <= ends
+    assert {f"refit-{k}" for k in res.fits} - {
+        "refit-shared",
+        f"refit-{res.full_id}",
+    } <= ends
+    assert any(e.kind == "evaluation" and e.improved for e in events)
+
+
 def test_explicit_lambdas_are_sorted(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(conditions, lambdas=[10.0, 1e3, 100.0])
     np.testing.assert_allclose(res.path.index, [1e3, 100.0, 10.0])
