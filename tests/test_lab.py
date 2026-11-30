@@ -570,3 +570,5 @@ def test_mcmc_samples_all_data_sets(tmp_path: Path) -> None:
     res = run.step5_uncertainty()
     assert "Posterior sampled with MCMC" in res.messages
     assert set(res.artifacts["mcmc"].parameter_names) >= {"k1", "k2"}
+    assert res.artifacts["mcmc"].data_set_names == ["a", "b"]
+    assert res.artifacts["mcmc"].log_likelihood.shape[-1] == 2

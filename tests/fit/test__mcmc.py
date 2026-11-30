@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import matplotlib as mpl
 import numpy as np
 import pandas as pd
@@ -19,8 +21,11 @@ from mxlpy.distributions import (
     Skewnorm,
     Uniform,
 )
-from mxlpy.fit import AdaptiveMetropolis, McmcResult
-from mxlpy.fit._mcmc import _ess, _r_hat
+from mxlpy.fit import AdaptiveMetropolis, McmcChain, McmcResult
+from mxlpy.fit._mcmc import _ess, _Posterior, _r_hat
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 mpl.use("Agg")
 
@@ -463,3 +468,105 @@ def test_several_conditions_in_parallel_and_y0_start() -> None:
         fit.mcmc(
             _model(), _data(), prior=_PRIOR, noise=0.05, y0={"nope": 1.0}
         ).unwrap_or_err()
+
+
+###############################################################################
+# Log-likelihoods per data set and the Posterior protocol
+###############################################################################
+
+
+def _log_prior(res: McmcResult) -> np.ndarray:
+    return np.sum(
+        [
+            np.vectorize(_PRIOR[k].log_pdf)(res.chains[..., i])
+            for i, k in enumerate(res.parameter_names)
+        ],
+        axis=0,
+    )
+
+
+def test_log_likelihood_of_a_single_data_set() -> None:
+    res = _sample(n_samples=50)
+    assert res.data_set_names == ["data"]
+    assert res.log_likelihood.shape == (2, 50, 1)
+    np.testing.assert_allclose(
+        res.log_likelihood.sum(axis=-1) + _log_prior(res), res.log_posterior, rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_log_likelihood_per_data_set(parallel: bool) -> None:  # noqa: FBT001
+    data = {"a": _data(), "b": fit.Condition(_data(0.1), parameters={"k_in": 1.2})}
+    res = fit.mcmc(
+        _model(),
+        data,
+        prior=_PRIOR,
+        noise=0.05,
+        n_samples=60,
+        n_chains=2,
+        seed=0,
+        parallel=parallel,
+    ).unwrap_or_err()
+    assert res.data_set_names == ["a", "b"]
+    assert res.log_likelihood.shape == (2, 60, 2)
+    np.testing.assert_allclose(
+        res.log_likelihood.sum(axis=-1) + _log_prior(res), res.log_posterior, rtol=1e-12
+    )
+    # the data sets differ, so do their log-likelihoods
+    assert not np.allclose(res.log_likelihood[..., 0], res.log_likelihood[..., 1])
+    # a rejected proposal repeats the current state and its log-likelihoods
+    repeated = np.all(res.chains[:, 1:] == res.chains[:, :-1], axis=-1)
+    assert repeated.any()
+    np.testing.assert_array_equal(
+        res.log_likelihood[:, 1:][repeated], res.log_likelihood[:, :-1][repeated]
+    )
+
+
+def test_log_likelihoods_need_no_extra_simulations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = {"density": 0, "likelihood": 0}
+    density, likelihoods = _Posterior.__call__, _Posterior.log_likelihoods
+
+    def count_density(self: _Posterior, z: np.ndarray) -> float:
+        calls["density"] += 1
+        return density(self, z)
+
+    def count_likelihoods(self: _Posterior, theta: np.ndarray) -> np.ndarray:
+        calls["likelihood"] += 1
+        return likelihoods(self, theta)
+
+    monkeypatch.setattr(_Posterior, "__call__", count_density)
+    monkeypatch.setattr(_Posterior, "log_likelihoods", count_likelihoods)
+    res = _sample(n_samples=30, n_chains=1)
+    assert res.log_likelihood.shape == (1, 30, 1)
+    # every density evaluation (finite priors) simulates once, nothing more
+    assert calls["likelihood"] == calls["density"]
+
+
+def test_log_likelihood_with_a_custom_sampler() -> None:
+    def resample_start(
+        log_density: Callable[[np.ndarray], float],
+        z0: np.ndarray,
+        n_samples: int,
+        rng: np.random.Generator,  # noqa: ARG001
+    ) -> McmcChain:
+        lp = log_density(z0)
+        # a sample the sampler never evaluated is evaluated afterwards
+        samples = np.array([z0 if i % 2 else z0 + 0.01 for i in range(n_samples)])
+        return McmcChain(samples, np.full(n_samples, lp), 0.0)
+
+    res = _sample(n_samples=4, n_chains=1, sampler=resample_start)
+    np.testing.assert_allclose(
+        res.log_likelihood[0, 1::2], np.broadcast_to(res.log_likelihood[0, 1], (2, 1))
+    )
+    assert not np.allclose(res.log_likelihood[0, 0], res.log_likelihood[0, 1])
+
+
+def test_weights_are_equal_and_match_samples() -> None:
+    res = _sample(n_samples=20)
+    posterior: fit.Posterior = res
+    weights = posterior.weights()
+    assert weights.index.equals(posterior.samples().index)
+    assert weights.sum() == pytest.approx(1.0)
+    np.testing.assert_allclose(weights, 1 / 40)

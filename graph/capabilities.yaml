@@ -101,6 +101,7 @@ posterior_samples:
   description: Parameter samples from a posterior (weighted or unweighted)
   providers:
     - fit.mcmc
+    - fit.Posterior
 
 model_evidence:
   description: Marginal likelihood log p(data | model) with a standard error

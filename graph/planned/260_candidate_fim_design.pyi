@@ -23,25 +23,9 @@ from matplotlib.figure import Figure
 
 from mxlpy import fit, identify, select
 from mxlpy.distributions import Prior
-from mxlpy.fit import McmcResult, NoiseLike
+from mxlpy.fit import NoiseLike
 from mxlpy.fit.abstract import Transform
 from mxlpy.types import AnyModel, Array
-
-class Posterior(Protocol):
-    """Weighted parameter samples (MCMC, SMC, sigma points); `parameters=` of designs.
-
-    Module: mxlpy.fit
-    Provides: posterior_samples
-    """
-
-    def samples(self) -> pd.DataFrame: ...
-    def weights(self) -> pd.Series: ...
-
-class McmcResult(Posterior):
-    """Gains the `Posterior` protocol."""
-
-    def weights(self) -> pd.Series:
-        """Equal weights, one per sample."""
 
 class Setting:
     """Experimental condition without data; base of `fit.Condition` and `design.Candidate`.

@@ -34,6 +34,7 @@ __all__ = [
     "JointFit",
     "LOGGER",
     "MixedSettings",
+    "Posterior",
     "PostprocessFn",
 ]
 
@@ -61,6 +62,23 @@ M = TypeVar(
     bound="KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder",
     default="KineticModelBuilder",
 )
+
+
+class Posterior(Protocol):
+    """Weighted parameter samples of a posterior (MCMC, SMC, sigma points).
+
+    `samples()` holds one row per sample and one column per parameter (in
+    natural units), `weights()` the weight of each sample, indexed like the
+    rows of `samples()` and summing to 1.
+    """
+
+    def samples(self) -> pd.DataFrame:
+        """Parameter samples, one row per sample."""
+        ...
+
+    def weights(self) -> pd.Series:
+        """Weight of every sample, summing to 1."""
+        ...
 
 
 class FitResidual(Protocol):

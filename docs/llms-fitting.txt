@@ -235,10 +235,13 @@ res = fit.mcmc(
 res.chains            # (n_chains, n_samples, n_params), names in res.parameter_names
 res.log_posterior     # (n_chains, n_samples), unnormalised, natural units
 res.acceptance_rates  # per chain, ~0.15-0.5 is healthy
+res.log_likelihood    # (n_chains, n_samples, n_data_sets), normalised; sum over data sets + log prior = log_posterior
+res.data_set_names    # data set keys ("data" for a single data set), last axis of log_likelihood
 res.r_hat()           # rank-normalised split R-hat per parameter, < ~1.01 = converged
 res.ess()             # bulk effective sample size per parameter
 res.credible_intervals(level=0.95)  # DataFrame: lower / median / upper per parameter
 res.samples()         # DataFrame, MultiIndex (chain, draw)
+res.weights()         # equal weights summing to 1, indexed like samples(); McmcResult is a fit.Posterior (Protocol: samples() + weights())
 res.plot_traces(); res.plot_marginals()
 ```
 

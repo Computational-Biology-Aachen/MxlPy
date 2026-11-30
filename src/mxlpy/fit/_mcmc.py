@@ -12,7 +12,7 @@ natural units.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
@@ -265,6 +265,13 @@ class McmcResult:
         Unnormalised log posterior density of each sample, shape (n_chains, n_samples)
     acceptance_rates
         Fraction of accepted proposals per chain
+    log_likelihood
+        Normalised log-likelihood of each data set at each sample, shape
+        (n_chains, n_samples, n_data_sets); summed over the data sets plus
+        the log prior it is `log_posterior`
+    data_set_names
+        Names of the data sets, the last axis of `log_likelihood` (the keys
+        of mapping data, `"data"` for a single data set)
 
     """
 
@@ -272,6 +279,8 @@ class McmcResult:
     chains: Array
     log_posterior: Array
     acceptance_rates: Array
+    log_likelihood: Array
+    data_set_names: list[str]
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -286,6 +295,17 @@ class McmcResult:
                 [range(n_chains), range(n_samples)], names=["chain", "draw"]
             ),
             columns=self.parameter_names,
+        )
+
+    def weights(self) -> pd.Series:
+        """Equal weights summing to 1, indexed like the rows of `samples()`."""
+        n_chains, n_samples = self.chains.shape[:2]
+        return pd.Series(
+            np.full(n_chains * n_samples, 1 / (n_chains * n_samples)),
+            index=pd.MultiIndex.from_product(
+                [range(n_chains), range(n_samples)], names=["chain", "draw"]
+            ),
+            name="weight",
         )
 
     def credible_intervals(self, level: float = 0.95) -> pd.DataFrame:
@@ -351,7 +371,9 @@ class _Posterior:
 
     The log-likelihood sums the normalised Gaussian log-likelihoods (with
     the noise model of each data set) of all data sets, each simulated in
-    its own condition.
+    its own condition. Calls remember the log-likelihoods per data set of
+    every evaluated point (`evaluated`), so that those of a chain's samples
+    need no further simulations.
     """
 
     names: list[str]
@@ -359,6 +381,7 @@ class _Posterior:
     log_scaled: NDArray[np.bool_]
     residuals: list[GradientResidual]
     sources: list[dict[str, str]]
+    evaluated: dict[bytes, Array] = field(default_factory=dict, repr=False)
 
     def to_natural(self, z: Array) -> Array:
         theta = np.array(z, dtype=float)
@@ -402,10 +425,23 @@ class _Posterior:
 
     def __call__(self, z: Array) -> float:
         """Log posterior of the natural parameters, plus the log-transform's Jacobian."""
+        z = np.asarray(z, dtype=float)
         theta = self.to_natural(z)
-        if not np.isfinite(lp := self.log_posterior(theta)):
+        if not np.isfinite(lp := self.log_prior(theta)):
+            return -np.inf
+        lls = self.log_likelihoods(theta)
+        self.evaluated[z.tobytes()] = lls
+        if not np.isfinite(lp := lp + float(np.sum(lls))):
             return -np.inf
         return lp + float(np.sum(z[self.log_scaled]))
+
+    def sample_log_likelihoods(self, samples: Array) -> Array:
+        """Log-likelihoods per data set of samples (rows), evaluated before if possible."""
+        out = np.empty((len(samples), len(self.residuals)))
+        for i, z in enumerate(np.asarray(samples, dtype=float)):
+            lls = self.evaluated.get(z.tobytes())
+            out[i] = self.log_likelihoods(self.to_natural(z)) if lls is None else lls
+        return out
 
 
 def _run_chain(
@@ -414,9 +450,11 @@ def _run_chain(
     posterior: _Posterior,
     sampler: McmcSampler,
     n_samples: int,
-) -> McmcChain:
+) -> tuple[McmcChain, Array]:
+    """One chain and the log-likelihoods per data set of its samples."""
     z0, seed = inp
     rng = np.random.default_rng(seed)
+    posterior.evaluated.clear()
     # Spread the starts, so that R-hat can detect chains that don't mix
     start = z0
     for _ in range(_START_ATTEMPTS):
@@ -426,7 +464,10 @@ def _run_chain(
         if np.isfinite(posterior(candidate)):
             start = candidate
             break
-    return sampler(posterior, start, n_samples, rng)
+    chain = sampler(posterior, start, n_samples, rng)
+    log_likelihoods = posterior.sample_log_likelihoods(chain.samples)
+    posterior.evaluated.clear()
+    return chain, log_likelihoods
 
 
 def _start_values(
@@ -609,10 +650,11 @@ def mcmc(
         )
         return Result(ValueError(msg))
 
+    posterior.evaluated.clear()
     seeds = np.random.SeedSequence(seed).spawn(n_chains)
-    chains = [
-        chain
-        for _, chain in sorted(
+    runs = [
+        run
+        for _, run in sorted(
             parallelise(
                 partial(
                     _run_chain,
@@ -629,8 +671,9 @@ def mcmc(
             key=lambda x: x[0],
         )
     ]
-    if not chains:
+    if not runs:
         return Result(TimeoutError("No chain finished within the timeout"))
+    chains = [chain for chain, _ in runs]
 
     jacobian = np.array(
         [c.samples[:, posterior.log_scaled].sum(axis=1) for c in chains]
@@ -641,5 +684,7 @@ def mcmc(
             chains=np.array([posterior.to_natural(c.samples) for c in chains]),
             log_posterior=np.array([c.log_density for c in chains]) - jacobian,
             acceptance_rates=np.array([c.acceptance_rate for c in chains]),
+            log_likelihood=np.array([lls for _, lls in runs]),
+            data_set_names=[part.name for part in problem.parts],
         )
     )

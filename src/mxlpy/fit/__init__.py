@@ -162,6 +162,7 @@ from .abstract import (
     GroupFit,
     JointFit,
     MixedSettings,
+    Posterior,
 )
 from .callbacks import Callback, FitEvent, JsonlCallback
 from .diagnostics import check_residuals, chi2_test, estimate_sigma
@@ -212,6 +213,7 @@ __all__: list[str] = [
     "MixedSettings",
     "OptimisationState",
     "Penalty",
+    "Posterior",
     "PriorPenalty",
     "Noise",
     "NoiseLike",
