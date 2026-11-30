@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
-from mxlpy import KineticModelBuilder, Simulator, fns
+from mxlpy import KineticModelBuilder, OdeModelBuilder, Simulator, fns
 from mxlpy.meta import (
     generate_latex_diff,
     generate_latex_document,
@@ -337,3 +337,39 @@ def test_latex_glossary_renames_blocks() -> None:
     _assert_balanced(diff)
     assert r"Targets & $\mathrm{\acrfull{substrate}}, \mathrm{\acrfull{rtwo}}$" in diff
     assert r"Scale & $\mathrm{scl}$" in diff
+
+
+def _ode_model() -> OdeModelBuilder:
+    return (
+        OdeModelBuilder()
+        .add_parameters({"k": 1.0, "kd": 0.1})
+        .add_diff_eq("S", fn=fns.mass_action_1s, args=["S", "k"], initial_value=1.0)
+    )
+
+
+def test_latex_ode_builder_diff_eq_is_its_rate() -> None:
+    tex = generate_model_code_latex(_ode_model()).full()
+    _assert_balanced(tex)
+    assert r"\frac{d\ \mathrm{S}}{dt} &= S \cdot k" in tex
+    assert "dxdt" not in tex
+    assert r"1.0 \cdot" not in tex
+
+
+def test_latex_ode_builder_term_corrects_rate() -> None:
+    model = _ode_model().add_term(
+        "t", fns.constant, args=["kd"], target="S", mechanism="additive"
+    )
+    tex = generate_model_code_latex(model).full()
+    _assert_balanced(tex)
+    assert "dxdt" not in tex
+    assert r"\frac{d\ \mathrm{S}}{dt} &= S \cdot k + t" in tex
+
+
+def test_latex_diff_ode_builder_has_no_internal_rate_names() -> None:
+    new = _ode_model().add_term(
+        "t", fns.constant, args=["kd"], target="S", mechanism="additive"
+    )
+    tex = generate_latex_diff(_ode_model(), new).full()
+    _assert_balanced(tex)
+    assert "dxdt" not in tex
+    assert r"1.0 \cdot" not in tex

@@ -3038,6 +3038,32 @@ def _tex_math_table2_diff(
     return table
 
 
+def _ode_rate_names(model: KineticModelBuilder | OdeModelBuilder) -> dict[str, str]:
+    """Variable of each synthetic `_ode_diff_eq_rate_name` reaction, by rate name."""
+    from mxlpy._ode_builder import OdeModelBuilder
+
+    if not isinstance(model, OdeModelBuilder):
+        return {}
+    return {_ode_diff_eq_rate_name(k): k for k in model.get_raw_diff_eqs()}
+
+
+def _display_diffeqs(
+    sr: SymbolicRepr, rates: Mapping[str, str]
+) -> dict[str, sympy.Expr]:
+    """Diff eqs from the reaction fluxes, `OdeModelBuilder` rates written inline.
+
+    The synthetic `_ode_diff_eq_rate_name` reactions are an implementation
+    detail of the shared reaction machinery, so for display `dS/dt = f`
+    replaces the reaction `_dxdt_S = f` and `dS/dt = 1.0 * _dxdt_S`.
+    Term contributions are not included.
+    """
+    fluxes, _ = sr.all_reactions()
+    diffeqs = sr.fan_out({k: v for k, v in fluxes.items() if k not in rates})
+    for rate, variable in rates.items():
+        diffeqs[variable] += fluxes[rate].fn.expr  # pyright: ignore[reportOperatorIssue]
+    return diffeqs
+
+
 @dataclass
 class _CompactRepr:
     """A reduced model with terms and hidden-state blocks kept compact."""
@@ -3064,9 +3090,13 @@ def _compact_repr(
     """
     sr = model_to_symbolic_repr(model, custom_fns=custom_fns, only_warn=True)
     rsr = sr.reduce()
+    if rates := _ode_rate_names(model):
+        rsr.reactions = {k: v for k, v in rsr.reactions.items() if k not in rates}
     blocks = model.get_raw_hidden_states(as_copy=False)
     user_terms = model.get_raw_terms()
     if not blocks and not user_terms:
+        if rates:
+            rsr.diffeqs = _display_diffeqs(sr, rates)
         return _CompactRepr(rsr=rsr, hidden_states=[], symbol_names={}, networks={})
 
     summaries = [v.summary(k) for k, v in blocks.items()]
@@ -3107,9 +3137,10 @@ def _compact_repr(
         else v
         for k, v in cast(dict[str, SymbolicFn], rsr.reactions).items()
     }
-    fluxes, _ = sr.all_reactions()
     diffeqs = {
-        k: _corrected(k, v) for k, v in sr.fan_out(fluxes).items() if k not in hidden
+        k: _corrected(k, v)
+        for k, v in _display_diffeqs(sr, rates).items()
+        if k not in hidden
     }
     return _CompactRepr(
         rsr=ReducedSymbolicRepr(
@@ -3318,7 +3349,7 @@ class LatexCodegen:
 
 
 def generate_model_code_latex(
-    model: KineticModelBuilder,
+    model: KineticModelBuilder | OdeModelBuilder,
     *,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]] | None = None,
     gls: dict[str, str] | None = None,
@@ -3568,8 +3599,8 @@ class DiffLatexCodegen:
 
 
 def generate_latex_diff(
-    old: KineticModelBuilder,
-    new: KineticModelBuilder,
+    old: KineticModelBuilder | OdeModelBuilder,
+    new: KineticModelBuilder | OdeModelBuilder,
     *,
     only_changes: bool = False,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]] | None = None,
