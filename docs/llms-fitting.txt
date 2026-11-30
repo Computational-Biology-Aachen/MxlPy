@@ -4,7 +4,7 @@
 
 ## Parameter fitting (`mxlpy.fit`)
 
-Fit parameters to data. The base routines take `(model, *, p0, data, minimizer, ...)` and return `Result[Fit]`. `p0` is a `dict[str, float]` initial guess; `data` is a `pd.Series` for steady states or a `pd.DataFrame` (index = time) for time courses. The `Fit` has `.model`, `.best_pars` (dict) and `.loss`.
+Fit parameters to data. The base routines take `(model, *, p0, data, minimizer, ...)` and return `Result[Fit]`. `p0` is a `dict[str, float]` initial guess; `data` is a `pd.Series` for steady states or a `pd.DataFrame` (index = time) for time courses. The time index may be unsorted and hold replicates (also at t = 0): the model is simulated at the sorted unique times and every data row is compared as its own observation; the data isn't reordered. The `Fit` has `.model`, `.best_pars` (dict) and `.loss`.
 
 ```python
 from mxlpy import fit

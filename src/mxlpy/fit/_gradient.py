@@ -29,7 +29,7 @@ from mxlpy.fit.residuals import (
     steady_state_residual,
     time_course_residual,
 )
-from mxlpy.simulation import _align_time
+from mxlpy.simulation import _align_time, _simulation_times
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -260,8 +260,7 @@ class GradientResidual:
         if self.kind == "steady_state":
             res = runner.steady_state(s.model)
         else:
-            # Replicates share time points, which the integrators reject
-            times = np.unique(np.asarray(s.data.index, dtype=float))
+            times = _simulation_times(s.data.index)
             if self.kind == "time_course":
                 res = runner.time_course(s.model, times)
             else:
@@ -535,8 +534,7 @@ class GradientResidual:
             if self.kind == "steady_state":
                 res = runner.steady_state_pullback(s.model, wrt, columns=self.names)
             else:
-                # Replicates share time points, which the integrators reject
-                times = np.unique(np.asarray(s.data.index, dtype=float))
+                times = _simulation_times(s.data.index)
                 if self.kind == "time_course":
                     res = runner.time_course_pullback(
                         s.model, times, wrt, columns=self.names
@@ -584,9 +582,8 @@ class GradientResidual:
             if self.kind == "steady_state":
                 res = runner.steady_state_sensitivities(s.model, wrt)
             else:
-                # Replicates share time points, which the integrators reject
                 res = runner.time_course_sensitivities(
-                    s.model, np.unique(np.asarray(s.data.index, dtype=float)), wrt
+                    s.model, _simulation_times(s.data.index), wrt
                 )
         except Exception as e:  # noqa: BLE001
             # Models the sensitivity codegen can't handle with

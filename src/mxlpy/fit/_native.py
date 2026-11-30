@@ -347,9 +347,14 @@ def _build(
     else:
         exp_kind = _TIME_COURSE
         data_t = np.asarray(raw.index, dtype=float)
-        if (data_t < 0).any() or (np.diff(data_t) < 0).any():
-            msg = "data time points must be ascending and non-negative"
+        if (data_t < 0).any():
+            msg = "data time points must be non-negative"
             raise _Unsupported(msg)
+        if (np.diff(data_t) < 0).any():
+            # The compiled loop walks the data in time order, and the order of
+            # the residuals doesn't change the least-squares fit
+            order = np.argsort(data_t, kind="stable")
+            data_t, values_y = data_t[order], values_y[order]
         if residual.kind == "time_course":
             seg_t_end = [float(data_t.max())]
         else:

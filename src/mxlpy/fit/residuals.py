@@ -11,7 +11,7 @@ import pandas as pd
 
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.runners import DynamicRunner
-from mxlpy.simulation import Evaluation, _align_time
+from mxlpy.simulation import Evaluation, _align_time, _simulation_times
 from mxlpy.types import cast
 
 if TYPE_CHECKING:
@@ -117,7 +117,7 @@ def time_course_residual(
     runner = cast(DynamicRunner[Any, Any], settings.runner)
     return _loss(
         settings,
-        runner.time_course(settings.model, cast(list, settings.data.index)),
+        runner.time_course(settings.model, _simulation_times(settings.data.index)),
         cast(list, settings.data.columns),
     )
 
@@ -149,6 +149,8 @@ def protocol_time_course_residual(
     runner = cast(DynamicRunner[Any, Any], settings.runner)
     return _loss(
         settings,
-        runner.protocol_time_course(settings.model, protocol, settings.data.index),
+        runner.protocol_time_course(
+            settings.model, protocol, _simulation_times(settings.data.index)
+        ),
         cast(list, settings.data.columns),
     )

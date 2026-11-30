@@ -43,6 +43,7 @@ from mxlpy.fit.losses import GaussianNll, Noise, NoiseLike, _merge_noise, as_noi
 from mxlpy.fit.penalties import PriorPenalty
 from mxlpy.fit.residuals import predicted
 from mxlpy.minimizers._scipy import LocalScipyMinimizer
+from mxlpy.simulation import _simulation_times
 from mxlpy.simulator import Simulator
 from mxlpy.types import InitialAssignment, Result
 
@@ -126,8 +127,8 @@ def _simulate(
     protocol: pd.DataFrame | None,
     integrator: IntegratorType | None,
 ) -> Any:
-    """Simulation at the (unique) data time points."""
-    unique = pd.Index(np.unique(np.asarray(times, dtype=float)))
+    """Simulation at the (sorted unique) data time points."""
+    unique = _simulation_times(times)
     sim = Simulator(model, integrator=integrator)
     if protocol is None:
         sim.simulate_time_course(unique)

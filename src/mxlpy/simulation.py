@@ -57,6 +57,19 @@ def _normalise_split_results(
     return results
 
 
+def _simulation_times(time_points: ArrayLike) -> Array:
+    """Time points to simulate data indexed by `time_points` at.
+
+    The integrators need strictly increasing time points, so replicates and
+    unsorted data are simulated at their sorted unique time points. Map the
+    result back onto every data row with `_align_time`.
+    """
+    times = np.asarray(time_points, dtype=float)
+    if times.size <= 1 or bool((times[1:] > times[:-1]).all()):
+        return times
+    return np.unique(times)
+
+
 def _align_time(prediction: pd.DataFrame, time_points: ArrayLike) -> pd.DataFrame:
     """Rows of a time-indexed simulation result at the requested time points.
 
