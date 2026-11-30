@@ -18,11 +18,11 @@ from wadler_lindig import pformat
 from mxlpy import _topo
 from mxlpy._terms import TermNode, lower_terms
 from mxlpy.meta.codegen_latex import (
-    apply_corrections,
-    hidden_states_lhs_tex,
-    hidden_states_rhs_tex,
-    hidden_states_table_tex,
-    hidden_states_term_tex,
+    _apply_corrections,
+    _hidden_states_lhs_tex,
+    _hidden_states_rhs_tex,
+    _hidden_states_table_tex,
+    _hidden_states_term_tex,
 )
 from mxlpy.meta.identifiers import canonical_identifier_map
 from mxlpy.meta.source_tools import fn_to_sympy_expr, fn_to_sympy_exprs
@@ -3080,11 +3080,11 @@ def _compact_repr(
     for summary in summaries:
         for target in summary.targets:
             sym = sympy.Symbol(f"__hidden_states_{summary.name}_{target}")
-            symbol_names[sym] = hidden_states_term_tex(summary, target)
+            symbol_names[sym] = _hidden_states_term_tex(summary, target)
             corrections.setdefault(target, []).append((sym, summary.mechanism))
         if summary.n_hidden > 0:
             sym = sympy.Symbol(f"__hidden_states_{summary.name}")
-            symbol_names[sym] = hidden_states_rhs_tex(summary)
+            symbol_names[sym] = _hidden_states_rhs_tex(summary)
             networks[summary.name] = sym
 
     hidden = {h for b in summaries for h in b.states}
@@ -3099,7 +3099,7 @@ def _compact_repr(
         )
 
     def _corrected(name: str, expr: sympy.Expr) -> sympy.Expr:
-        return apply_corrections(expr, corrections.get(name, []), origin=name)
+        return _apply_corrections(expr, corrections.get(name, []), origin=name)
 
     reactions = {
         k: SymbolicFn(fn_name=v.fn_name, expr=_corrected(k, v.expr), args=v.args)
@@ -3132,14 +3132,14 @@ def _diff_eq_exprs(compact: _CompactRepr) -> dict[str, sympy.Expr]:
     }
     for b in compact.hidden_states:
         if (network := compact.networks.get(b.name)) is not None:
-            out[hidden_states_lhs_tex(b)] = network
+            out[_hidden_states_lhs_tex(b)] = network
     return out
 
 
 def _with_block_tables(section: str, blocks: list[HiddenStatesSummary]) -> str:
     """`section` followed by the table of every hidden-state block."""
     return "\n\n".join(
-        [i for i in (section, *map(hidden_states_table_tex, blocks)) if i]
+        [i for i in (section, *map(_hidden_states_table_tex, blocks)) if i]
     )
 
 
@@ -3360,7 +3360,7 @@ def generate_model_code_latex(
     compact = _compact_repr(model, custom_fns={} if custom_fns is None else custom_fns)
     rsr = compact.rsr
     networks = [
-        (hidden_states_lhs_tex(b), compact.networks[b.name])
+        (_hidden_states_lhs_tex(b), compact.networks[b.name])
         for b in compact.hidden_states
         if b.name in compact.networks
     ]

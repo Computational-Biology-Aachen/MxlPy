@@ -23,14 +23,9 @@ __all__ = [
     "TexExport",
     "TexReaction",
     "TexTerm",
-    "apply_corrections",
     "default_init",
     "generate_latex_code",
     "get_model_tex_diff",
-    "hidden_states_lhs_tex",
-    "hidden_states_rhs_tex",
-    "hidden_states_table_tex",
-    "hidden_states_term_tex",
     "to_tex_export",
 ]
 
@@ -148,7 +143,7 @@ def _fn_to_latex(
 ###############################################################################
 
 
-def apply_corrections(
+def _apply_corrections(
     base: sympy.Expr,
     corrections: Sequence[tuple[sympy.Expr, Mechanism]],
     *,
@@ -196,7 +191,7 @@ def _block_tex(name: str) -> str:
     return _mathrm(_name_to_latex(name))
 
 
-def hidden_states_term_tex(summary: HiddenStatesSummary, target: str) -> str:
+def _hidden_states_term_tex(summary: HiddenStatesSummary, target: str) -> str:
     """Term of a hidden-state block on one target.
 
     `s^b_x (W_b h_b)_x`, `s^b_x NN_b(u_b / s^b_u)_x` without hidden states,
@@ -213,12 +208,12 @@ def hidden_states_term_tex(summary: HiddenStatesSummary, target: str) -> str:
     return rf"{scale}s^{{{b}}}_{{{t}}}\, {readout}"
 
 
-def hidden_states_lhs_tex(summary: HiddenStatesSummary) -> str:
+def _hidden_states_lhs_tex(summary: HiddenStatesSummary) -> str:
     """`dh_b/dt`."""
     return rf"\frac{{d h_{{{_block_tex(summary.name)}}}}}{{dt}}"
 
 
-def hidden_states_rhs_tex(summary: HiddenStatesSummary) -> str:
+def _hidden_states_rhs_tex(summary: HiddenStatesSummary) -> str:
     """`NN_b(u_b / s^b_u, h_b)`: the block's network as one function."""
     b = _block_tex(summary.name)
     return (
@@ -234,7 +229,7 @@ def _names(names: Sequence[str]) -> str:
     return ", ".join(_block_tex(i) for i in names)
 
 
-def hidden_states_table_tex(summary: HiddenStatesSummary) -> str:
+def _hidden_states_table_tex(summary: HiddenStatesSummary) -> str:
     """Structure of a hidden-state block as a `tabular`, without its weights."""
     b = _block_tex(summary.name)
     mechanism = summary.mechanism.name or "custom"
@@ -672,7 +667,7 @@ class TexExport:
         for block in self.hidden_states:
             if target in block.targets:
                 sym = sympy.Symbol(f"__hidden_states_{block.name}_{target}")
-                names[sym] = hidden_states_term_tex(block, target)
+                names[sym] = _hidden_states_term_tex(block, target)
                 corrections.append((sym, block.mechanism))
         return corrections, names
 
@@ -802,7 +797,7 @@ class TexExport:
                 rf"\textcolor{{red}}{{{k}}}"
                 if expr is None
                 else _sympy_to_latex(
-                    apply_corrections(expr, corrections, origin=k), names
+                    _apply_corrections(expr, corrections, origin=k), names
                 )
             )
             rows.append(f"    {_mathrm(_name_to_latex(k))} &= {fn_str} \\\\")
@@ -844,7 +839,7 @@ class TexExport:
             )
             corrections, names = self._corrections(var_name)
             stoich_str = _sympy_to_latex(
-                apply_corrections(expr, corrections, origin=var_name), names
+                _apply_corrections(expr, corrections, origin=var_name), names
             )
 
             rows.append(f"    {dxdt} &= {stoich_str} \\\\")
@@ -884,12 +879,12 @@ class TexExport:
 
         """
         rows = [
-            f"    {hidden_states_lhs_tex(b)} &= {hidden_states_rhs_tex(b)} \\\\"
+            f"    {_hidden_states_lhs_tex(b)} &= {_hidden_states_rhs_tex(b)} \\\\"
             for b in self.hidden_states
             if b.n_hidden > 0
         ]
         parts = [_latex_align(rows)] if rows else []
-        parts.extend(hidden_states_table_tex(b) for b in self.hidden_states)
+        parts.extend(_hidden_states_table_tex(b) for b in self.hidden_states)
         return "\n\n".join(parts)
 
     def export_all(
