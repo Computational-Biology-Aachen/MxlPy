@@ -67,7 +67,7 @@ def run(state: LabState) -> StepResult:
             current.model,
             current.conditions,
             current.estimates,
-            n_starts=config.n_pull_fits,
+            n_starts=config.n_pull_starts,
             recursive=True,
             alpha=1 - config.significance,
             seed=config.seed,

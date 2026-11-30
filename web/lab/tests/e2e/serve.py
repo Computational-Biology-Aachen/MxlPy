@@ -39,7 +39,7 @@ def main() -> None:
         tempfile.mkdtemp(prefix="mxlpy-lab-e2e-"),
         n_samples=4,
         n_starts=3,
-        n_pull_fits=2,
+        n_pull_starts=2,
         prediction_times=3,
         parallel=False,
         max_hidden=1,

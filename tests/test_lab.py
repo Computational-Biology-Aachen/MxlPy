@@ -21,7 +21,7 @@ SIGMA = 0.01
 FAST: dict[str, Any] = {
     "n_samples": 4,
     "n_starts": 3,
-    "n_pull_fits": 2,
+    "n_pull_starts": 2,
     "prediction_times": 3,
     "parallel": False,
     "max_hidden": 1,
@@ -135,6 +135,12 @@ def test_store(tmp_path: Path) -> None:
         "b": 1.5,
         "c": {"x": 1},
     }
+
+
+def test_config_of_old_run_directories_loads() -> None:
+    config = lab.LabConfig.from_dict({"sigma": {"a": 0.1}, "n_pull_fits": 3})
+    assert config.noise == {"a": 0.1}
+    assert config.n_pull_starts == 3
 
 
 def test_parse_duration() -> None:
@@ -524,7 +530,9 @@ def test_waiting_run_goes_on_after_decisions(tmp_path: Path) -> None:
     lab.FittingLab.resume(tmp_path / "run").step1_select_parameters()
 
 
-@pytest.mark.timeout(180)  # ~25 s locally, profile bands dominate; slow runners hit 60 s
+@pytest.mark.timeout(
+    180
+)  # ~25 s locally, profile bands dominate; slow runners hit 60 s
 def test_mcmc_samples_all_data_sets(tmp_path: Path) -> None:
     data = {
         "a": _data(_decay(), 11),

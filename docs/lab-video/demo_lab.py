@@ -17,7 +17,7 @@ START = {"k_in": 0.4, "k1": 1.5, "k2": 0.8, "k_out": 1.0}
 SETTINGS = {
     "n_samples": 8,
     "n_starts": 24,
-    "n_pull_fits": 4,
+    "n_pull_starts": 4,
     "prediction_times": 6,
     "parallel": False,  # progress events in order, one start after the other
     "max_hidden": 1,

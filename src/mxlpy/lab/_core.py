@@ -122,7 +122,7 @@ _STEP_SETTINGS: dict[str, tuple[str, ...]] = {
         "seed",
         # runtime estimates of the later steps
         "n_starts",
-        "n_pull_fits",
+        "n_pull_starts",
         "prediction_times",
     ),
     "fit": ("bounds", "spread", "n_starts", "significance", "converged", "seed"),
@@ -138,7 +138,7 @@ _STEP_SETTINGS: dict[str, tuple[str, ...]] = {
         "spline_knots",
         "seed",
     ),
-    "identifiability": ("bounds", "significance", "n_pull_fits", "profile", "seed"),
+    "identifiability": ("bounds", "significance", "n_pull_starts", "profile", "seed"),
     "uncertainty": (
         "bounds",
         "significance",
@@ -200,8 +200,8 @@ class LabConfig:
         Intermediate states of the generic delay variant
     spline_knots
         Knots of the generic unknown-input variant
-    n_pull_fits
-        Fits per round of the pulling test of step 4
+    n_pull_starts
+        Random starts per round of the identifiability test of step 4
     profile
         Parameters profiled in step 4: `all` or only `flagged` ones
     prediction_times
@@ -237,7 +237,7 @@ class LabConfig:
     structure_search: bool = True
     delay_stages: int = 2
     spline_knots: int = 6
-    n_pull_fits: int = 5
+    n_pull_starts: int = 5
     profile: Literal["all", "flagged"] = "all"
     prediction_times: int = 20
     mcmc: bool = False
@@ -263,8 +263,11 @@ class LabConfig:
     def from_dict(cls, data: Mapping[str, Any]) -> LabConfig:
         """Restore a config written by `to_dict`."""
         values = dict(data)
-        if "sigma" in values:  # run directories written before the rename
+        # run directories written before the renames
+        if "sigma" in values:
             values["noise"] = values.pop("sigma")
+        if "n_pull_fits" in values:
+            values["n_pull_starts"] = values.pop("n_pull_fits")
         values["observables"] = {
             k: Observable(**v) for k, v in values.get("observables", {}).items()
         }

@@ -66,12 +66,12 @@ def estimate_runtime(
         parallel_tasks=2 * n_parameters,
     ) + runtime.estimate(
         (
-            config.n_pull_fits * lo,
-            config.n_pull_fits * typ,
-            config.n_pull_fits * hi * n_parameters,
+            config.n_pull_starts * lo,
+            config.n_pull_starts * typ,
+            config.n_pull_starts * hi * n_parameters,
         ),
         n_parameters,
-        parallel_tasks=config.n_pull_fits,
+        parallel_tasks=config.n_pull_starts,
     )
     # Both sides of every time point of every band, ~10 refits each
     sides = 2 * config.prediction_times * n_bands
