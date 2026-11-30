@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -132,20 +131,6 @@ def generic_variants(
     return out
 
 
-def _augmented_conditions(current: Current) -> dict[str, fit.Condition]:
-    """Conditions with condition-specific estimates fixed at their values."""
-    out = {}
-    for name, cond in current.conditions.items():
-        if not cond.local:
-            out[name] = cond
-            continue
-        fixed = {k: current.estimates[v] for k, v in cond.local.items()}
-        out[name] = replace(
-            cond, local=None, parameters={**(cond.parameters or {}), **fixed}
-        )
-    return out
-
-
 def _targets(current: Current, state: LabState) -> list[str]:
     """Model names the hidden states correct: targets of the flagged observables."""
     model = current.model
@@ -172,11 +157,13 @@ def run(state: LabState) -> StepResult:
     config = state.config
     current = state.current("diagnose")
     callback = state.callback("diagnose")
-    conditions = _augmented_conditions(current)
-    model_names = set(current.model.get_addressable_names()) | set(
-        current.model.get_variable_names()
+    conditions = current.conditions
+    names = (
+        set(current.model.get_addressable_names())
+        | set(current.model.get_variable_names())
+        | {v for c in conditions.values() for v in (c.local or {}).values()}
     )
-    p0 = {k: v for k, v in current.estimates.items() if k in model_names}
+    p0 = {k: v for k, v in current.estimates.items() if k in names}
     targets = _targets(current, state)
     messages = [f"Hidden states correct {', '.join(targets)}"]
 

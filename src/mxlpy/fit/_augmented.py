@@ -37,8 +37,10 @@ from wadler_lindig import pformat
 from mxlpy import fns
 from mxlpy._computed_names import _check_not_computed
 from mxlpy.distributions import Normal
-from mxlpy.fit._joint import joint_protocol_time_course, joint_time_course
-from mxlpy.fit.abstract import Condition, FitSettings, as_conditions
+from mxlpy.fit._joint import _minimize_joint
+from mxlpy.fit._problem import _joint
+from mxlpy.fit._single import _settings_for
+from mxlpy.fit.abstract import Condition, as_conditions
 from mxlpy.fit.callbacks import Callback, tagged
 from mxlpy.fit.losses import GaussianNll, Noise, NoiseLike, _merge_noise, as_noise
 from mxlpy.fit.penalties import PriorPenalty
@@ -53,8 +55,9 @@ if TYPE_CHECKING:
 
     from mxlpy.distributions import Prior
     from mxlpy.fit.abstract import JointFit
+    from mxlpy.fit.penalties import Penalty
     from mxlpy.integrators import IntegratorType
-    from mxlpy.minimizers.abstract import Bounds, MinimizerProtocol
+    from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
     from mxlpy.runners import DynamicRunner
 
 __all__ = [
@@ -77,8 +80,8 @@ class AugmentedFit:
         data sets, its hidden states start at the blocks' original `h0`; the
         data sets' own models are in `models`
     best_pars
-        Fitted values by name: weights, the values of `p0` (refined or not),
-        and the initial values of the hidden states per data set if fitted
+        Fitted values by name: weights, the values of `p0` (refined or not,
+        condition-specific names included), and the initial values of the hidden states per data set if fitted
     loss
         Negative log-likelihood of the data at the optimum, without the
         correction penalty and the priors
@@ -142,11 +145,19 @@ def _block_terms(model: DynamicModel, blocks: Sequence[str]) -> list[str]:
     return [f"{b}_{t}" for b in blocks for t in raw[b].targets]
 
 
-def _condition_model(model: DynamicModel, condition: Condition) -> DynamicModel:
-    """A copy of the model with the parameters and initial values of a condition."""
+def _condition_model(
+    model: DynamicModel, condition: Condition, values: Mapping[str, float]
+) -> DynamicModel:
+    """A copy of the model with the settings of a condition.
+
+    Its parameters, initial values and condition-specific names, which take
+    their value from `values`.
+    """
     part = deepcopy(model)
     if condition.parameters:
         part.update_addressable(dict(condition.parameters))
+    if local := {k: values[v] for k, v in (condition.local or {}).items()}:
+        part.update_addressable(local)
     if condition.y0:
         part.update_variables(dict(condition.y0))
     return part
@@ -158,6 +169,8 @@ def _scale_blocks(
     conditions: Mapping[str, Condition],
     protocols: Mapping[str, pd.DataFrame],
     integrator: IntegratorType | None,
+    *,
+    values: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
     """Scales of the block terms along the mechanistic trajectory.
 
@@ -174,7 +187,7 @@ def _scale_blocks(
         args, rhs, fluxes = [], [], []
         for name, cond in conditions.items():
             sim = _simulate(
-                _condition_model(model, cond),
+                _condition_model(model, cond, values or {}),
                 cond.data.index,
                 protocols.get(name),
                 integrator,
@@ -231,6 +244,65 @@ def _local_h0(
     return out
 
 
+@dataclass(kw_only=True, eq=False)
+class _Part:
+    """One data set of the fits: its model, data with pseudo observations and loss."""
+
+    model: DynamicModel
+    data: pd.DataFrame
+    loss_fn: LossFn
+    protocol: pd.DataFrame | None
+    local: dict[str, str]
+
+
+def _fit_stage(
+    parts: Sequence[_Part],
+    start: dict[str, float],
+    *,
+    runner: DynamicRunner[Any, Any] | None,
+    minimizer: MinimizerProtocol,
+    penalty: Penalty,
+    bounds: Bounds | None,
+    callback: Callback | None,
+) -> Result[JointFit]:
+    """Joint fit of `start` to all data sets.
+
+    A condition-specific name (`Condition.local`) gives a model parameter of
+    one data set the value of another fitted name.
+    """
+    residuals, sources = [], []
+    for part in parts:
+        model = deepcopy(part.model)
+        names = set(model.get_addressable_names()) | set(model.get_variable_names())
+        src = {k: k for k in start if k in names and k not in part.local} | {
+            k: v for k, v in part.local.items() if v in start
+        }
+        sources.append(src)
+        residuals.append(
+            _settings_for(
+                model,
+                part.data,
+                part.protocol,
+                y0=None,
+                runner=runner,
+                loss_fn=part.loss_fn,
+                postprocess_fn=None,
+                standard_scale=False,
+                names=list(src),
+            )
+        )
+    return _minimize_joint(
+        _joint(residuals, sources, start),
+        parts=residuals,
+        p0=start,
+        minimizer=minimizer,
+        bounds=bounds,
+        prior=None,
+        penalty=penalty,
+        callback=callback,
+    )
+
+
 def _noise_of(
     noise: NoiseLike | Mapping[str, Any], name: str, data_sets: Mapping[str, Any]
 ) -> Noise:
@@ -282,14 +354,23 @@ def _augmented(
     if protocols and (missing := sorted(set(data_sets) - set(protocols))):
         msg = f"Some data sets have a protocol, but not {missing}"
         raise KeyError(msg)
-    if renamed := sorted({k for c in conditions.values() for k in (c.local or {})}):
-        msg = f"Condition-specific names (local) aren't supported here, set {renamed} as parameters"
-        raise ValueError(msg)
     if refined := sorted(
-        {k for c in conditions.values() for k in c.overridden if k in p0}
+        {k for c in conditions.values() for k in (c.parameters or {}) if k in p0}
     ):
         msg = f"Parameters set by a condition can't be refined: {refined}"
         raise ValueError(msg)
+    renamed = {v for c in conditions.values() for v in (c.local or {}).values()}
+    for name, cond in conditions.items():
+        renames = dict(cond.local or {})
+        if missing := sorted(set(renames.values()) - set(p0)):
+            msg = f"Condition-specific names of {name!r} need a value in p0: {missing}"
+            raise ValueError(msg)
+        if unknown := sorted(set(renames) - set(model.get_parameter_names())):
+            msg = f"Condition {name!r} renames unknown parameters {unknown}"
+            raise KeyError(msg)
+        if both := sorted(set(renames) & set(cond.parameters or {})):
+            msg = f"Condition {name!r} both sets and renames {both}"
+            raise ValueError(msg)
     model = deepcopy(model)
     raw = model.get_raw_hidden_states(as_copy=False)
     blocks = list(raw) if blocks is None else list(blocks)
@@ -299,20 +380,26 @@ def _augmented(
     if unknown := sorted(set(blocks) - set(raw)):
         msg = f"Unknown hidden-state blocks {unknown}"
         raise KeyError(msg)
-    _check_not_computed(model, p0)
+    shared = {k: v for k, v in p0.items() if k not in renamed}
+    _check_not_computed(model, shared)
     states = set(model.get_variable_names())
-    if unknown := sorted(set(p0) - set(model.get_parameter_names()) - states):
-        msg = f"p0 can only hold parameters and initial values, not {unknown}"
+    if unknown := sorted(set(shared) - set(model.get_parameter_names()) - states):
+        msg = (
+            "p0 can only hold parameters, initial values and condition-specific "
+            f"names, not {unknown}"
+        )
         raise KeyError(msg)
-    model.update_addressable({k: v for k, v in p0.items() if k not in states})
-    model.update_variables({k: v for k, v in p0.items() if k in states})
+    model.update_addressable({k: v for k, v in shared.items() if k not in states})
+    model.update_variables({k: v for k, v in shared.items() if k in states})
     minimizer = (
         LocalScipyMinimizer(method="L-BFGS-B") if minimizer is None else minimizer
     )
 
     terms = _block_terms(model, blocks)
     if rescale:
-        scales = _scale_blocks(model, blocks, conditions, protocols, integrator)
+        scales = _scale_blocks(
+            model, blocks, conditions, protocols, integrator, values=p0
+        )
     else:
         scales = {
             f"{b}_{t}": float(s)
@@ -321,12 +408,12 @@ def _augmented(
         }
     weights = [w for b in blocks for w in raw[b].weight_names(b)]
 
-    settings: list[FitSettings[Any]] = []
+    parts: list[_Part] = []
     noises: dict[str, Noise] = {}
     local: dict[str, float] = {}
     for name, df in data_sets.items():
         cond = conditions[name]
-        part = _condition_model(model, cond)
+        part = _condition_model(model, cond, p0)
         if fit_h0:
             local |= _local_h0(part, blocks, name)
         observed = df.copy()
@@ -348,37 +435,38 @@ def _augmented(
                     for t in terms
                 },
             )
-        settings.append(
-            FitSettings(
+        parts.append(
+            _Part(
                 model=part,
                 data=observed,
                 loss_fn=GaussianNll(data_noise),
                 protocol=protocols.get(name),
-                runner=runner,
+                local=dict(cond.local or {}),
             )
         )
 
     priors: dict[str, Prior] = dict(prior or {}) | {
         w: Normal(0.0, weight_prior_scale) for w in weights
     }
-    values = model.get_addressable_values() | model.get_initial_conditions()
+    values = (
+        model.get_addressable_values()
+        | model.get_initial_conditions()
+        | {k: float(p0[k]) for k in renamed}
+    )
 
     def stage(label: str, names: list[str]) -> Result[JointFit]:
         start = {k: float(values[k]) for k in names if k not in local} | {
             k: local[k] for k in names if k in local
         }
-        kwargs: dict[str, Any] = {
-            "p0": start,
-            "minimizer": minimizer,
-            "penalty": PriorPenalty({k: v for k, v in priors.items() if k in start}),
-            "bounds": bounds,
-            "parallel": False,
-            "standard_scale": False,
-            "callback": tagged(callback, label),
-        }
-        if protocols:
-            return joint_protocol_time_course(settings, **kwargs)
-        return joint_time_course(settings, **kwargs)
+        return _fit_stage(
+            parts,
+            start,
+            runner=runner,
+            minimizer=minimizer,
+            penalty=PriorPenalty({k: v for k, v in priors.items() if k in start}),
+            bounds=bounds,
+            callback=tagged(callback, label),
+        )
 
     stages: dict[str, JointFit] = {}
     if isinstance(fit := stage("weights", weights + list(local)).value, Exception):
@@ -394,18 +482,21 @@ def _augmented(
         local |= {k: v for k, v in fit.best_pars.items() if k in local}
 
     fitted = {k: float(values[k]) for k in [*p0, *weights]}
-    model.update_addressable({k: v for k, v in fitted.items() if k not in states})
+    model.update_addressable(
+        {k: v for k, v in fitted.items() if k not in states and k not in renamed}
+    )
     model.update_variables({k: v for k, v in fitted.items() if k in states})
     models: dict[str, DynamicModel] = {}
     predictions: dict[str, pd.DataFrame] = {}
     residuals: dict[str, pd.DataFrame] = {}
     corrections = []
     loss = 0.0
-    for (name, df), s in zip(data_sets.items(), settings, strict=True):
+    for (name, df), s in zip(data_sets.items(), parts, strict=True):
         part = s.model
         names = set(part.get_addressable_names())
         part.update_addressable(
             {k: v for k, v in (fitted | local).items() if k in names}
+            | {k: fitted[v] for k, v in s.local.items()}
         )
         part.update_variables({k: v for k, v in fitted.items() if k in states})
         models[name] = part
@@ -483,10 +574,11 @@ def augmented_time_course(
         Time course, or time courses (or `fit.Condition`s with their own
         initial values, parameters, protocol and noise) by data set name, all
         fitted jointly with the same weights. Parameters a condition sets
-        can't be in `p0`, and conditions can't have condition-specific
-        (`local`) names
+        can't be in `p0`. A condition's `local` names (e.g.
+        `{"k1": "k1_mut"}`) give it its own value of a parameter
     p0
-        Fitted mechanistic parameters (and initial values), the start
+        Fitted mechanistic parameters (and initial values), the start.
+        Includes the values of the conditions' `local` names
     noise
         Measurement noise of the data: a `fit.Noise` or a standard deviation
         (scalar, per observable (Series or mapping) or per data point
@@ -579,11 +671,13 @@ def augmented_protocol_time_course(
     model
         Model with hidden-state blocks
     data
-        Time course, or time courses (or `fit.Condition`s) by data set name
+        Time course, or time courses (or `fit.Condition`s, also with `local`
+        names) by data set name
     protocol
         Protocol, or protocols by data set name
     p0
-        Fitted mechanistic parameters (and initial values), the start
+        Fitted mechanistic parameters (and initial values), the start,
+        including the values of the conditions' `local` names
     noise
         Measurement noise of the data, see `augmented_time_course`
     blocks

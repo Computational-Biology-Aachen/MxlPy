@@ -231,3 +231,46 @@ def test_mixed_protocols_raise() -> None:
             data={"a": fit.Condition(_data(), protocol=protocol), "b": _data()},
             p0={"k": 1.0},
         )
+
+
+def test_condition_specific_names() -> None:
+    fast = Simulator(_truth().update_parameter("k", 2.0))
+    data_b = fast.simulate_time_course(T).get_result().unwrap_or_err()
+    data = {
+        "a": fit.Condition(_data(), noise=SIGMA),
+        "b": fit.Condition(
+            data_b.variables.loc[:, ["S", "P"]], local={"k": "k_b"}, noise=SIGMA
+        ),
+    }
+    model = _mechanistic().add_hidden_states(
+        "aug", n_hidden=1, layers=(3,), targets=["P"], mechanism="additive"
+    )
+    # each data set's S decays with its own k
+    fixed = fit.augmented_time_course(
+        model, data=data, p0={"k": 1.0, "k_b": 2.0}, joint_refinement=False
+    ).unwrap_or_err()
+    assert fixed.best_pars["k_b"] == 2.0
+    assert fixed.models["b"].get_parameter_values()["k"] == 2.0
+    assert fixed.models["a"].get_parameter_values()["k"] == 1.0
+    for res in fixed.residuals.values():
+        assert np.max(np.abs(np.asarray(res["S"]))) < 1e-3
+
+    # refined separately, the model of every data set has its own value
+    res = fit.augmented_time_course(
+        model, data=data, p0={"k": 1.0, "k_b": 2.0}
+    ).unwrap_or_err()
+    pars = res.best_pars
+    assert pars["k_b"] > pars["k"]
+    assert res.models["a"].get_parameter_values()["k"] == pars["k"]
+    assert res.models["b"].get_parameter_values()["k"] == pars["k_b"]
+    assert res.model.get_parameter_values()["k"] == pars["k"]
+    assert res.loss < fixed.loss
+
+    with pytest.raises(ValueError, match="need a value in p0"):
+        fit.augmented_time_course(model, data=data, p0={"k": 1.0})
+    with pytest.raises(KeyError, match="renames unknown"):
+        fit.augmented_time_course(
+            model,
+            data={"a": fit.Condition(_data(), local={"nope": "k_b"})},
+            p0={"k": 1.0, "k_b": 1.0},
+        )
