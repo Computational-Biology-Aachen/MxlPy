@@ -92,15 +92,19 @@ forward_sensitivities.steady_state(model, ["k1"])   # single row
 # explicit initial values / output subset / method
 forward_sensitivities.time_course(model, time_points, ["k1"], y0={...}, outputs=["v1"], method="auto")
 forward_sensitivities.steady_state(model, ["k1"], method="finite_difference", displacement=1e-3)
+# perturbed simulations of finite differences in worker processes (opt-in)
+forward_sensitivities.time_course(model, time_points, wrt, method="finite_difference", parallel=True, max_workers=8)
 
 # runners provide the same, with their integrator / steady-state settings
 KineticRunner(derivatives="auto", displacement=1e-3).time_course_sensitivities(model, time_points, ["k1"])
 KineticRunner().steady_state_sensitivities(model, ["k1"])
+KineticRunner(parallel=True, max_workers=8)   # OdeRunner too: finite-difference sensitivities of fits, mca, ... in parallel
 ```
 
 - Variable names in `wrt` give sensitivities w.r.t. their initial values. Derived parameters / initial-assignment parameters are rejected (differentiate w.r.t. the parameters they're computed from).
 - Without `y0`, initial values come from the model, so parameter-dependent initial assignments are differentiated too.
 - `method="forward"` raises if symbolic differentiation isn't possible; `displacement` (default `1e-3`) is the relative finite-difference step — smaller steps amplify integrator noise.
+- `parallel=False` / `max_workers=None` on `forward_sensitivities.time_course` / `steady_state` and on `KineticRunner` / `OdeRunner` only affect the finite-difference path (symbolic forward sensitivities and adjoints ignore them). Opt-in because starting the worker pool costs ~1.5 s: worth it for slow simulations or many parameters (two perturbed simulations per parameter), not for a few fast ones.
 - Integrators compiling the model themselves (`compiles_model = True`: `Native`, `Diffrax`) always use finite differences (use (discrete) adjoint gradients with `Native` for loss gradients).
 - Returns `Result[ForwardSensitivities]`; integration failures are values, call `.unwrap_or_err()`.
 - Generated code is cached per model structure: parameter/variable value updates reuse it, structural changes (adding/removing/redefining components, initial assignments) regenerate it. Copies and pickled models share it.
