@@ -25,12 +25,11 @@ import numpy as np
 import pandas as pd
 from wadler_lindig import pformat
 
-from mxlpy import fit
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient
-from mxlpy.fit._problem import _has_no_squares
-from mxlpy.fit._single import _residual_for
-from mxlpy.fit.abstract import _joint_settings, _Settings
+from mxlpy.fit._problem import check_estimable, make_parts, pick_minimizer
+from mxlpy.fit._single import _residual_for, _settings_for
+from mxlpy.fit.abstract import _Settings, _split_p0
 from mxlpy.fit.losses import _is_likelihood
 from mxlpy.fit.penalties import (
     GroupL1Penalty,
@@ -41,7 +40,7 @@ from mxlpy.fit.penalties import (
 )
 from mxlpy.minimizers.abstract import OptimisationState
 from mxlpy.parallel import parallelise
-from mxlpy.runners import precompile
+from mxlpy.runners import default_runner, precompile
 from mxlpy.select._criteria import (
     Criterion,
     FitCriteria,
@@ -55,9 +54,10 @@ if TYPE_CHECKING:
 
     from mxlpy.distributions import Distribution, Prior
     from mxlpy.fit._gradient import Transform
-    from mxlpy.fit.abstract import PostprocessFn
+    from mxlpy.fit._problem import Part
+    from mxlpy.fit.abstract import Data, PostprocessFn
     from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol, Residual
-    from mxlpy.types import Array
+    from mxlpy.types import AnyModel, Array
 
 __all__ = [
     "ConditionFit",
@@ -331,7 +331,9 @@ class _Layout:
 
     structure: Structure
     theta: list[str]
-    local: list[list[str]]  # per condition, the names its model estimates
+    # Per condition, the model names it estimates and the estimated name each
+    # takes its value from (another one for condition-specific names)
+    sources: list[dict[str, str]]
     conditions: list[str]
 
     def __post_init__(self) -> None:
@@ -348,46 +350,43 @@ class _Layout:
             for g in groups[1:]
             for c in g
         }
-        self.theta_index = [[index[k] for k in names] for names in self.local]
+        self.theta_index = [[index[v] for v in src.values()] for src in self.sources]
+
+    def _value(self, c: str, source: str, values: dict[str, float]) -> float:
+        v = values[source]
+        if (j := self.fc_index.get((source, c))) is not None:
+            v *= math.exp(values[self.names[j]])
+        return v
 
     def updates(self, i: int, values: dict[str, float]) -> dict[str, float]:
         """Parameter values of condition `i`."""
         c = self.conditions[i]
-        out = {}
-        for k in self.local[i]:
-            v = values[k]
-            if (j := self.fc_index.get((k, c))) is not None:
-                v *= math.exp(values[self.names[j]])
-            out[k] = v
-        return out
+        return {k: self._value(c, v, values) for k, v in self.sources[i].items()}
 
     def matrix(self, i: int, values: dict[str, float]) -> Array:
         """Derivative of condition `i`'s parameters w.r.t. the estimated values."""
         c = self.conditions[i]
-        out = np.zeros((len(self.local[i]), len(self.names)))
-        for row, (k, col) in enumerate(
-            zip(self.local[i], self.theta_index[i], strict=True)
+        src = self.sources[i]
+        out = np.zeros((len(src), len(self.names)))
+        for row, (v, col) in enumerate(
+            zip(src.values(), self.theta_index[i], strict=True)
         ):
-            if (j := self.fc_index.get((k, c))) is None:
+            if (j := self.fc_index.get((v, c))) is None:
                 out[row, col] = 1.0
             else:
                 factor = math.exp(values[self.names[j]])
                 out[row, col] = factor
-                out[row, j] = values[k] * factor
+                out[row, j] = values[v] * factor
         return out
 
     def parameters(self, values: dict[str, float]) -> pd.DataFrame:
-        """Value of every shared name per condition."""
-        rows = {}
-        for c in self.conditions:
-            row = {}
-            for k in self.theta:
-                v = values[k]
-                if (j := self.fc_index.get((k, c))) is not None:
-                    v *= math.exp(values[self.names[j]])
-                row[k] = v
-            rows[c] = row
-        return pd.DataFrame.from_dict(rows, orient="index")
+        """Value of every estimated model name per condition (NaN if not estimated)."""
+        columns = list(dict.fromkeys(k for src in self.sources for k in src))
+        rows = {
+            c: {k: self._value(c, v, values) for k, v in src.items()}
+            for c, src in zip(self.conditions, self.sources, strict=True)
+        }
+        return pd.DataFrame.from_dict(rows, orient="index").reindex(columns=columns)
 
 
 class _ConditionsLoss:
@@ -435,6 +434,7 @@ class _Problem:
     """Shared settings of all fits of a condition-specific selection."""
 
     settings: list[_Settings[Any]]
+    sources: list[dict[str, str]]
     conditions: list[str]
     theta: list[str]
     minimizer: MinimizerProtocol
@@ -447,7 +447,7 @@ class _Problem:
         return _Layout(
             structure=structure,
             theta=self.theta,
-            local=[[*s.p_names, *s.v_names] for s in self.settings],
+            sources=self.sources,
             conditions=self.conditions,
         )
 
@@ -676,7 +676,7 @@ def _start_for(
 
 
 def _check(
-    conditions: Mapping[str, fit.FitSettings[Any]],
+    conditions: Sequence[str],
     *,
     p0: Mapping[str, float | Distribution],
     candidates: Sequence[str],
@@ -746,23 +746,97 @@ def _check(
             raise ValueError(msg)
 
 
+def _check_parts(
+    model: AnyModel,
+    parts: Sequence[Part],
+    p0: Mapping[str, float | Distribution],
+    candidates: Sequence[str],
+) -> None:
+    """Raise for non-likelihood losses, unknown names and conflicting candidates."""
+    for part in parts:
+        if not _is_likelihood(part.loss_fn):
+            msg = f"Selecting condition-specific parameters needs a likelihood loss like fit.GaussianNll(noise), not the one of condition {part.name!r}"
+            raise ValueError(msg)
+    p_names, v_names = _split_p0(model, dict.fromkeys(p0, 0.0))
+    local = {v for part in parts for v in part.local.values()}
+    if unknown := sorted(set(p0) - set(p_names) - set(v_names) - local):
+        msg = (
+            "p0 has names that are neither parameters nor variables of the model "
+            f"nor condition-specific names: {unknown}"
+        )
+        raise ValueError(msg)
+    if not_model := sorted(set(candidates) - set(p_names) - set(v_names)):
+        msg = f"Candidates have to be parameters or initial values of the model, not {not_model}"
+        raise ValueError(msg)
+    check_estimable(parts, list(p0))
+    for part in parts:
+        if renamed := sorted(set(candidates) & set(part.local)):
+            msg = (
+                f"Condition {part.name!r} already estimates {renamed} condition-"
+                "specifically (local), so they can't be candidates"
+            )
+            raise ValueError(msg)
+        if fixed := sorted(set(candidates) & set(part.parameters)):
+            msg = f"Condition {part.name!r} sets {fixed}, so they can't be candidates"
+            raise ValueError(msg)
+
+
+def _part_settings(
+    model: AnyModel,
+    part: Part,
+    p0: Mapping[str, float | Distribution],
+    *,
+    runner: Any,
+    postprocess_fn: PostprocessFn | None,
+) -> tuple[_Settings[Any], dict[str, str]]:
+    """Settings of a condition and the estimated name of each of its model names."""
+    m = deepcopy(model)
+    if part.parameters:
+        m.update_addressable(part.parameters)
+    p_names, v_names = _split_p0(m, dict.fromkeys(p0, 0.0))
+    skip = set(part.parameters) | set(part.local)
+    names = [k for k in [*p_names, *v_names] if k not in skip]
+    names += [k for k, v in part.local.items() if v in p0]
+    _, settings = _settings_for(
+        m,
+        part.data,
+        part.protocol,
+        y0=part.y0,
+        runner=runner,
+        loss_fn=part.loss_fn,
+        postprocess_fn=postprocess_fn,
+        standard_scale=False,
+        names=names,
+    )
+    sources = {k: part.local.get(k, k) for k in [*settings.p_names, *settings.v_names]}
+    return settings, sources
+
+
 def _nominal(
-    p0: Mapping[str, float | Distribution], settings: Mapping[str, _Settings[Any]]
+    model: AnyModel,
+    p0: Mapping[str, float | Distribution],
+    parts: Sequence[Part],
+    y0: Mapping[str, float] | None,
 ) -> dict[str, float]:
-    """Start values: fixed ones as given, the models' values for distributions."""
+    """Start values: fixed ones as given, the model's values for distributions.
+
+    A condition-specific name starts from the value of the model name it
+    replaces, an initial value from the reference condition's `y0`.
+    """
+    renamed = {v: k for part in parts for k, v in part.local.items()}
+    parameters = model.get_parameter_values()
     out = {}
     for k, v in p0.items():
         if isinstance(v, int | float):
             out[k] = float(v)
             continue
-        for s in settings.values():
-            if k in s.p_names:
-                out[k] = float(s.model.get_parameter_values()[k])
-                break
-            if k in s.v_names:
-                model = cast(Any, s.model)
-                out[k] = float({**model.get_initial_conditions(), **(s.y0 or {})}[k])
-                break
+        name = renamed.get(k, k)
+        if name in parameters:
+            out[k] = float(parameters[name])
+        else:
+            out[k] = float(
+                {**cast(Any, model).get_initial_conditions(), **(y0 or {})}[name]
+            )
     return out
 
 
@@ -824,11 +898,12 @@ def _select(
 
 
 def condition_specific(
-    conditions: Mapping[str, fit.FitSettings[Any]],
+    model: AnyModel,
+    data: Data,
     p0: Mapping[str, float | Distribution],
     candidates: Sequence[str],
     *,
-    loss_fn: LossFn,
+    loss_fn: LossFn | None = None,
     reference: str | None = None,
     regularisation: Regularisation = "l1",
     lambdas: Sequence[float] | int = 20,
@@ -841,6 +916,7 @@ def condition_specific(
     n_starts: int = 0,
     minimizer: MinimizerProtocol | None = None,
     y0: dict[str, float] | None = None,
+    protocol: pd.DataFrame | None = None,
     runner: Any | None = None,
     bounds: Bounds | None = None,
     prior: Mapping[str, Prior] | None = None,
@@ -875,22 +951,28 @@ def condition_specific(
 
     Parameters
     ----------
-    conditions
-        Model and data per condition, e.g. `fit.FitSettings(model, data)`.
-        A Series fits a steady state, a DataFrame a time course, or a
-        protocol time course if the settings have a `protocol`. The models
-        may differ (e.g. a knock-out), but all have to have the candidates.
-        A per-condition `loss_fn` has to be a likelihood as well
+    model
+        The model, which isn't modified
+    data
+        At least two data sets: a mapping of names to data or
+        `fit.Condition`s. A Series fits a steady state, a DataFrame a time
+        course, or a protocol time course with a `protocol`. Condition
+        `parameters` model differences known beforehand (e.g. a knock-out
+        with a rate constant of 0), `local` names estimated separately in a
+        condition (these can't be candidates). A condition's `noise` gives
+        its loss
     p0
-        Estimated parameters (and initial values), shared by all conditions,
-        with their start value or the distribution random starts are drawn
-        from (starting from the model's value). Each model estimates those
-        it has
+        Estimated parameters (and initial values) with their start value or
+        the distribution random starts are drawn from (starting from the
+        model's value), shared by all conditions unless a condition sets or
+        renames them. Includes the condition-specific names of `local`
     candidates
         Parameters (or initial values) of `p0` allowed to differ between
-        conditions, with positive values
+        conditions, with positive values. A candidate can't be set
+        (`parameters`) or renamed (`local`) by any condition
     loss_fn
-        A likelihood loss, e.g. `fit.GaussianNll(noise)`
+        A likelihood loss, e.g. `fit.GaussianNll(noise)`, for conditions
+        without a `noise`
     reference
         Condition the fold-changes are relative to, the first by default
     regularisation
@@ -920,9 +1002,11 @@ def condition_specific(
     minimizer
         Minimizer of all fits, `fit.LeastSquaresMinimizer()` by default
     y0
-        Initial conditions of all conditions, unless their settings have one
+        Initial conditions of all conditions without their own
+    protocol
+        Protocol of all conditions without their own
     runner
-        How the models are simulated, unless their settings have one
+        How the model is simulated
     bounds
         Bounds of the shared parameters (the reference's values)
     prior
@@ -952,8 +1036,8 @@ def condition_specific(
     Examples
     --------
         >>> res = select.condition_specific(
-        ...     {"wt": fit.FitSettings(model, df_wt),
-        ...      "mut": fit.FitSettings(model, df_mut)},
+        ...     model,
+        ...     {"wt": df_wt, "mut": fit.Condition(df_mut, parameters={"I": 0.0})},
         ...     p0={"k1": 1.0, "k2": 0.5},
         ...     candidates=["k1", "k2"],
         ...     loss_fn=fit.GaussianNll(0.05),
@@ -963,10 +1047,11 @@ def condition_specific(
         >>> plot.condition_specific_path(res)
 
     """
-    names = list(conditions)
+    parts = make_parts(model, data, loss_fn, y0=y0, protocol=protocol)
+    names = [p.name for p in parts]
     reference = names[0] if reference is None else reference
     _check(
-        conditions,
+        names,
         p0=p0,
         candidates=candidates,
         reference=reference,
@@ -981,44 +1066,26 @@ def condition_specific(
         bounds=bounds,
         transform=transform,
     )
+    _check_parts(model, parts, p0, candidates)
 
     # The reference first, so it leads every structure's first group
-    order = [reference, *(c for c in names if c != reference)]
-    settings = {
-        c: _joint_settings(
-            conditions[c],
-            p0=dict.fromkeys(p0, 0.0),
-            y0=y0,
-            runner=runner,
-            loss_fn=loss_fn,
-            postprocess_fn=postprocess_fn,
-            as_deepcopy=True,
-            standard_scale=False,
-            needs_dynamics=not isinstance(conditions[c].data, pd.Series)
-            or conditions[c].protocol is not None,
+    parts.sort(key=lambda p: p.name != reference)
+    order = [p.name for p in parts]
+    runner = default_runner(model) if runner is None else runner
+    precompile(runner, model)
+    settings: dict[str, _Settings[Any]] = {}
+    sources: list[dict[str, str]] = []
+    for part in parts:
+        settings[part.name], src = _part_settings(
+            model, part, p0, runner=runner, postprocess_fn=postprocess_fn
         )
-        for c in order
-    }
-    for c, s in settings.items():
-        if not _is_likelihood(s.loss_fn):
-            msg = f"Selecting condition-specific parameters needs a likelihood loss like fit.GaussianNll(noise), not the one of condition {c!r}"
-            raise ValueError(msg)
-        if missing := sorted(set(candidates) - set(s.p_names) - set(s.v_names)):
-            msg = f"The model of condition {c!r} doesn't have the candidates {missing}"
-            raise ValueError(msg)
-    if unknown := sorted(
-        set(p0) - {k for s in settings.values() for k in [*s.p_names, *s.v_names]}
-    ):
-        msg = f"p0 has names that are neither parameters nor variables of the models: {unknown}"
-        raise ValueError(msg)
-    theta = _nominal(p0, settings)
+        sources.append(src)
+    theta = _nominal(model, p0, parts, parts[0].y0)
     bounds = {} if bounds is None else dict(bounds)
     starts = [theta, *_random_starts(p0, theta, bounds, n_starts, seed)]
     if bad := sorted({k for st in starts for k in candidates if not st[k] > 0}):
         msg = f"Fold-changes need positive values of the candidates, not of {bad} (start values or random starts)"
         raise ValueError(msg)
-    for s in settings.values():
-        precompile(s.runner, s.model)
 
     candidate_list = list(candidates)
     detector = _Detector(
@@ -1031,23 +1098,16 @@ def condition_specific(
     )
     problem = _Problem(
         settings=list(settings.values()),
+        sources=sources,
         conditions=order,
         theta=list(theta),
-        minimizer=(
-            fit.LocalScipyMinimizer()
-            if any(_has_no_squares(s.loss_fn, s.data) for s in settings.values())
-            else fit.LeastSquaresMinimizer()
-        )
-        if minimizer is None
-        else minimizer,
+        minimizer=pick_minimizer(parts, minimizer),
         bounds=bounds,
         penalties=collect_penalties(prior, penalty, list(theta)),
         transform=transform,
         max_fc=math.log(max_fold_change),
     )
-    n_data = sum(
-        int(np.isfinite(s.data.to_numpy(dtype=float)).sum()) for s in settings.values()
-    )
+    n_data = sum(int(np.isfinite(p.data.to_numpy(dtype=float)).sum()) for p in parts)
 
     outcomes: dict[_Key, tuple[float, float, dict[str, float]] | None] = {}
     shared_key, full_key = detector.shared(), detector.full()

@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from mxlpy import fit, select
+from mxlpy.fit.abstract import _split_p0
 from mxlpy.fit.callbacks import tagged
 from mxlpy.fit.diagnostics import ResidualCheck, check_residuals, chi2_test
 from mxlpy.lab._core import (
@@ -20,7 +21,6 @@ from mxlpy.lab._core import (
     LabState,
     Option,
     StepResult,
-    condition_model,
     nrmse,
     residuals_of,
     safe_name,
@@ -152,10 +152,8 @@ def _local_conditions(
     """
     best = result.best
     conditions = dict(current.conditions)
-    estimates: dict[str, float] = {
-        str(k): float(best.parameters.loc[result.reference, k])
-        for k in best.parameters.columns
-        if k in current.estimates
+    estimates = {
+        k: float(v) for k, v in best.best_pars.items() if k in current.estimates
     }
     for k, groups in best.structure.items():
         for group in groups[1:]:
@@ -240,22 +238,16 @@ def run(state: LabState) -> StepResult:
             messages.append(
                 "Every data set fits on its own: looking for condition-specific parameters"
             )
-            settings = {
-                name: fit.FitSettings(
-                    model=condition_model(current.model, cond, {}),
-                    data=cond.data,
-                    y0=None,
-                    loss_fn=cond.loss(None),
-                    protocol=cond.protocol,
-                    runner=current.runner,
-                )
-                for name, cond in current.conditions.items()
-            }
+            # Names a data set sets or already estimates separately can't differ
+            overridden = {k for c in current.conditions.values() for k in c.overridden}
+            p_names, v_names = _split_p0(current.model, estimates)
             specific = select.condition_specific(
-                settings,
+                current.model,
+                current.conditions,
                 estimates,
-                list(estimates),
+                [k for k in [*p_names, *v_names] if k not in overridden],
                 loss_fn=fit.GaussianNll(1.0),
+                runner=current.runner,
                 transform=current.transform(),
                 bounds=current.bounds(config),
                 seed=config.seed,

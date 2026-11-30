@@ -1,6 +1,7 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
 import math
+from typing import Any
 
 import matplotlib as mpl
 import numpy as np
@@ -44,24 +45,24 @@ def _data(seed: int, **parameters: float) -> pd.DataFrame:
 
 
 @pytest.fixture(scope="module")
-def conditions() -> dict[str, fit.FitSettings]:
+def conditions() -> dict[str, pd.DataFrame]:
     # mut: k2 doubled; stress: k2 doubled and k3 halved
     return {
-        "wt": fit.FitSettings(_chain(), _data(0)),
-        "mut": fit.FitSettings(_chain(), _data(1, k2=4.0)),
-        "stress": fit.FitSettings(_chain(), _data(2, k2=4.0, k3=0.5)),
+        "wt": _data(0),
+        "mut": _data(1, k2=4.0),
+        "stress": _data(2, k2=4.0, k3=0.5),
     }
 
 
 def _run(conditions, **kwargs):  # noqa: ANN001, ANN003, ANN202
     kwargs = {"lambdas": 8, "parallel": False, **kwargs}
     return select.condition_specific(
-        conditions, P0, CANDIDATES, loss_fn=NLL, reference="wt", **kwargs
+        _chain(), conditions, P0, CANDIDATES, loss_fn=NLL, reference="wt", **kwargs
     )
 
 
 @pytest.fixture(scope="module")
-def result(conditions: dict[str, fit.FitSettings]) -> select.ConditionSpecific:
+def result(conditions: dict[str, pd.DataFrame]) -> select.ConditionSpecific:
     return _run(conditions)
 
 
@@ -174,7 +175,7 @@ def test_information_criteria(result: select.ConditionSpecific, criterion: str) 
     assert best == result.best_id
 
 
-def test_criterion_bic(conditions: dict[str, fit.FitSettings]) -> None:
+def test_criterion_bic(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(conditions, criterion="bic", lambdas=[1e3, 3e2, 1e2, 30.0])
     assert res.criterion == "bic"
     np.testing.assert_allclose(res.path.index, [1e3, 3e2, 1e2, 30.0])
@@ -193,11 +194,12 @@ def test_default_grid_starts_shared(result: select.ConditionSpecific) -> None:
     assert result.path.index[0] == pytest.approx(1.2 * result.path.index[-1] * 1e3)
 
 
-def test_multistart(conditions: dict[str, fit.FitSettings]) -> None:
+def test_multistart(conditions: dict[str, pd.DataFrame]) -> None:
     from mxlpy.distributions import LogUniform  # noqa: PLC0415
 
     p0 = {"k1": LogUniform(0.1, 10.0), "k2": 1.0, "k3": LogUniform(0.1, 10.0)}
     res = select.condition_specific(
+        _chain(),
         conditions,
         p0,
         CANDIDATES,
@@ -215,7 +217,7 @@ def test_multistart(conditions: dict[str, fit.FitSettings]) -> None:
     assert all(len(f.objectives) == 1 for k, f in res.fits.items() if k != "shared")
 
 
-def test_explicit_lambdas_are_sorted(conditions: dict[str, fit.FitSettings]) -> None:
+def test_explicit_lambdas_are_sorted(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(conditions, lambdas=[10.0, 1e3, 100.0])
     np.testing.assert_allclose(res.path.index, [1e3, 100.0, 10.0])
 
@@ -225,11 +227,11 @@ def test_explicit_lambdas_are_sorted(conditions: dict[str, fit.FitSettings]) -> 
 ###############################################################################
 
 
-def test_adaptive_lasso(conditions: dict[str, fit.FitSettings]) -> None:
+def test_adaptive_lasso(conditions: dict[str, pd.DataFrame]) -> None:
     assert _run(conditions, regularisation="adaptive").selected == TRUE
 
 
-def test_elastic_net(conditions: dict[str, fit.FitSettings]) -> None:
+def test_elastic_net(conditions: dict[str, pd.DataFrame]) -> None:
     # The ridge part spreads the fold-changes, so the path can miss the true
     # structure; the selection still contains the true differences
     res = _run(conditions, regularisation="elastic_net")
@@ -239,7 +241,7 @@ def test_elastic_net(conditions: dict[str, fit.FitSettings]) -> None:
         assert not res.lrt(res.best_id).rejects()
 
 
-def test_group_lasso(conditions: dict[str, fit.FitSettings]) -> None:
+def test_group_lasso(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(conditions, regularisation="group")
     # A parameter differs in all conditions or none
     for groups in res.best.structure.values():
@@ -247,7 +249,7 @@ def test_group_lasso(conditions: dict[str, fit.FitSettings]) -> None:
     assert res.selected == {"mut": ["k2", "k3"], "stress": ["k2", "k3"]}
 
 
-def test_fused_lasso_shares_values(conditions: dict[str, fit.FitSettings]) -> None:
+def test_fused_lasso_shares_values(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(conditions, regularisation="fused")
     assert res.best_id == "k2[mut,stress]+k3[stress]"
     assert res.best.structure["k2"] == (("wt",), ("mut", "stress"))
@@ -262,11 +264,11 @@ def test_fused_lasso_shares_values(conditions: dict[str, fit.FitSettings]) -> No
 
 
 def test_default_reference_and_parallel(
-    conditions: dict[str, fit.FitSettings],
+    conditions: dict[str, pd.DataFrame],
 ) -> None:
     reordered = {k: conditions[k] for k in ("mut", "wt", "stress")}
     res = select.condition_specific(
-        reordered, P0, ["k2", "k3"], loss_fn=NLL, lambdas=6, parallel=True
+        _chain(), reordered, P0, ["k2", "k3"], loss_fn=NLL, lambdas=6, parallel=True
     )
     assert res.reference == "mut"
     assert res.conditions == ["mut", "wt", "stress"]
@@ -298,7 +300,8 @@ def test_steady_state_conditions() -> None:
         "mut": pd.Series({"x": 1.0, "y": 0.5}),
     }
     res = select.condition_specific(
-        {c: fit.FitSettings(model(), d) for c, d in data.items()},
+        model(),
+        data,
         {"k": 1.0, "kb": 1.0},
         ["k", "kb"],
         loss_fn=fit.GaussianNll(0.01),
@@ -309,7 +312,7 @@ def test_steady_state_conditions() -> None:
     assert res.best.parameters.loc["mut", "k"] == pytest.approx(1.0, rel=1e-3)
 
 
-def test_log_transform_and_bounds(conditions: dict[str, fit.FitSettings]) -> None:
+def test_log_transform_and_bounds(conditions: dict[str, pd.DataFrame]) -> None:
     res = _run(
         conditions,
         transform="log",
@@ -351,11 +354,13 @@ def test_plot(result: select.ConditionSpecific) -> None:
         ({"l1_ratio": 0.0}, "l1_ratio"),
         ({"max_fold_change": 1.0}, "max_fold_change"),
         ({"p0": {"k1": 1.0, "k2": 1.0, "k3": 1.0, "nope": 1.0}}, "neither"),
+        ({"loss_fn": None}, "noise for every condition"),
     ],
 )
-def test_checks(conditions: dict[str, fit.FitSettings], kwargs, match: str) -> None:  # noqa: ANN001
+def test_checks(conditions: dict[str, pd.DataFrame], kwargs, match: str) -> None:  # noqa: ANN001
     args = {
-        "conditions": conditions,
+        "model": _chain(),
+        "data": conditions,
         "p0": P0,
         "candidates": CANDIDATES,
         "loss_fn": NLL,
@@ -365,31 +370,89 @@ def test_checks(conditions: dict[str, fit.FitSettings], kwargs, match: str) -> N
 
 
 def test_condition_loss_has_to_be_a_likelihood(
-    conditions: dict[str, fit.FitSettings],
+    conditions: dict[str, pd.DataFrame],
 ) -> None:
-    wt = conditions["wt"]
-    rmse = fit.FitSettings(wt.model, wt.data, loss_fn=fit.rmse)
+    data = {
+        "wt": fit.Condition(conditions["wt"], noise=SIGMA),
+        "mut": conditions["mut"],
+    }
     with pytest.raises(ValueError, match="condition 'mut'"):
-        select.condition_specific({"wt": wt, "mut": rmse}, P0, CANDIDATES, loss_fn=NLL)
+        select.condition_specific(_chain(), data, P0, CANDIDATES, loss_fn=fit.rmse)
 
 
-def test_needs_two_conditions(conditions: dict[str, fit.FitSettings]) -> None:
+def test_needs_two_conditions(conditions: dict[str, pd.DataFrame]) -> None:
     with pytest.raises(ValueError, match="two conditions"):
-        select.condition_specific({"wt": conditions["wt"]}, P0, CANDIDATES, loss_fn=NLL)
-
-
-def test_models_need_the_candidates(conditions: dict[str, fit.FitSettings]) -> None:
-    other = _chain().remove_reaction("v3").remove_parameter("k3")
-    with pytest.raises(ValueError, match="doesn't have the candidates"):
         select.condition_specific(
-            {
-                "wt": conditions["wt"],
-                "ko": fit.FitSettings(other, conditions["wt"].data),
-            },
-            P0,
-            CANDIDATES,
-            loss_fn=NLL,
+            _chain(), {"wt": conditions["wt"]}, P0, CANDIDATES, loss_fn=NLL
         )
+
+
+@pytest.mark.parametrize(
+    ("condition", "p0", "match"),
+    [
+        ({"local": {"k3": "k3_mut"}}, P0 | {"k3_mut": 1.0}, "local"),
+        ({"parameters": {"k3": 1.0}}, P0, "sets"),
+    ],
+)
+def test_candidates_cant_be_set_or_renamed(
+    conditions: dict[str, pd.DataFrame],
+    condition: dict[str, Any],
+    p0: dict[str, float],
+    match: str,
+) -> None:
+    data = {
+        "wt": conditions["wt"],
+        "mut": fit.Condition(conditions["mut"], **condition),
+    }
+    with pytest.raises(ValueError, match=match):
+        select.condition_specific(_chain(), data, p0, CANDIDATES, loss_fn=NLL)
+
+
+def test_candidates_have_to_be_model_names(
+    conditions: dict[str, pd.DataFrame],
+) -> None:
+    data = {
+        "wt": conditions["wt"],
+        "mut": fit.Condition(conditions["mut"], local={"k3": "k3_mut"}),
+    }
+    with pytest.raises(ValueError, match="parameters or initial values"):
+        select.condition_specific(
+            _chain(), data, P0 | {"k3_mut": 1.0}, ["k2", "k3_mut"], loss_fn=NLL
+        )
+
+
+def test_conditions_with_local_names_and_parameters(
+    conditions: dict[str, pd.DataFrame],
+) -> None:
+    # stress estimates its own k3; k1 is known in mut (set to its true value)
+    data = {
+        "wt": conditions["wt"],
+        "mut": fit.Condition(conditions["mut"], parameters={"k1": 0.5}),
+        "stress": fit.Condition(
+            conditions["stress"], local={"k3": "k3_stress"}, noise=SIGMA
+        ),
+    }
+    res = select.condition_specific(
+        _chain(),
+        data,
+        P0 | {"k3_stress": 1.0},
+        ["k2"],
+        loss_fn=NLL,
+        lambdas=6,
+        parallel=False,
+    )
+    assert res.selected == {"mut": ["k2"], "stress": ["k2"]}
+    best = res.best
+    assert best.best_pars["k3_stress"] == pytest.approx(0.5, rel=0.02)
+    pars = best.parameters
+    assert pars.loc["stress", "k3"] == pytest.approx(0.5, rel=0.02)
+    assert pars.loc["wt", "k3"] == pytest.approx(1.0, rel=0.02)
+    assert math.isnan(pars.loc["mut", "k1"])
+    models = res.models()
+    assert models["stress"].get_parameter_values()["k3"] == pytest.approx(
+        pars.loc["stress", "k3"]
+    )
+    assert models["mut"].get_parameter_values()["k1"] == 0.5
 
 
 ###############################################################################
@@ -431,21 +494,23 @@ def test_detect() -> None:
 def test_layout_matrix_matches_finite_differences() -> None:
     layout = _Layout(
         structure={"k": (("r",), ("a", "b"))},
-        theta=["k", "p"],
-        local=[["k", "p"], ["k", "p"], ["k"]],
+        theta=["k", "p", "p_b"],
+        sources=[{"k": "k", "p": "p"}, {"k": "k", "p": "p"}, {"k": "k", "p": "p_b"}],
         conditions=["r", "a", "b"],
     )
-    assert layout.names == ["k", "p", "k[a,b]"]
-    values = {"k": 2.0, "p": 3.0, "k[a,b]": 0.4}
+    assert layout.names == ["k", "p", "p_b", "k[a,b]"]
+    values = {"k": 2.0, "p": 3.0, "p_b": 5.0, "k[a,b]": 0.4}
     for i in range(3):
         m = layout.matrix(i, values)
         for j, name in enumerate(layout.names):
             h = 1e-6
             up = layout.updates(i, values | {name: values[name] + h})
             down = layout.updates(i, values | {name: values[name] - h})
-            fd = [(up[k] - down[k]) / (2 * h) for k in layout.local[i]]
+            fd = [(up[k] - down[k]) / (2 * h) for k in layout.sources[i]]
             np.testing.assert_allclose(m[:, j], fd, rtol=1e-6, atol=1e-9)
     assert layout.updates(1, values)["k"] == pytest.approx(2.0 * math.exp(0.4))
     pars = layout.parameters(values)
     assert pars.loc["r", "k"] == 2.0
     assert pars.loc["b", "k"] == pytest.approx(2.0 * math.exp(0.4))
+    assert pars.loc["b", "p"] == 5.0
+    assert list(pars.columns) == ["k", "p"]
