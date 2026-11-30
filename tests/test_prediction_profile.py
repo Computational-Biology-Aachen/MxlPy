@@ -513,3 +513,37 @@ def test_prediction_type_is_checked() -> None:
             prediction="x",  # type: ignore[arg-type]
             loss_fn=NLL,
         )
+
+
+def test_prediction_ci_at() -> None:
+    pp = _source_profile(prediction=STEADY, alpha=0.99)
+    assert pp.ci_at() == pp.ci
+    assert pp.ci_at(0.99) == pp.ci
+    # Interpolated between the stored points, which aren't refined for it
+    lower, upper = pp.ci_at(0.95)
+    assert lower == pytest.approx(2 - HALF, abs=5e-3 * HALF)
+    assert upper == pytest.approx(2 + HALF, abs=5e-3 * HALF)
+    assert _source_profile(prediction=STEADY).ci_at(0.99) == (-math.inf, math.inf)
+    # The end of the reachable predictions bounds every level
+    bounded = _source_profile(prediction=STEADY, bounds={"p": (0.01, 2.5)})
+    assert bounded.ci_at(0.95) == bounded.ci
+    assert bounded.ci_at(0.99)[1] == bounded.ci[1]
+
+
+def test_validation_ci_at() -> None:
+    sigma = 0.5
+    val = identify.validation_profile(
+        _source(),
+        pd.Series({"x": 2.0}),
+        {"p": 2.5},
+        prediction=STEADY,
+        noise=sigma,
+        loss_fn=NLL,
+        alpha=0.99,
+        parallel=False,
+    )
+    assert val.validation_ci_at(0.99) == val.validation_ci
+    half = HALF * math.sqrt(1 + sigma**2)
+    lower, upper = val.validation_ci_at(0.95)
+    assert lower == pytest.approx(2 - half, abs=5e-3 * half)
+    assert upper == pytest.approx(2 + half, abs=5e-3 * half)

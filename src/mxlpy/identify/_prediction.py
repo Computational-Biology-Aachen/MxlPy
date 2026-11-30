@@ -36,7 +36,13 @@ from mxlpy.fit._problem import (
     start_values,
 )
 from mxlpy.fit.losses import Noise
-from mxlpy.identify._profile import SideStatus, Step, crossing, march
+from mxlpy.identify._profile import (
+    SideStatus,
+    Step,
+    march,
+    resolve_threshold,
+    side_crossing,
+)
 from mxlpy.parallel import parallelise
 
 if TYPE_CHECKING:
@@ -89,19 +95,28 @@ def _side(
     threshold: float,
     status: SideStatus,
     side: Literal[-1, 1],
+    *,
+    stored: float | None = None,
 ) -> float:
     """Confidence bound of a prediction on one side.
 
     At the end of the reachable predictions (`bound`) that's the most
     extreme prediction found, as none beyond it is reachable within the
-    bounds of the fit.
+    bounds of the fit. `stored` is the threshold the side was profiled
+    for, if `threshold` is another one (see `side_crossing`).
     """
-    if status == "threshold":
-        return crossing(delta, value, threshold, side)
-    if status == "bound":
+    bound = side_crossing(
+        delta,
+        value,
+        threshold,
+        side,
+        status=status,
+        stored=threshold if stored is None else stored,
+    )
+    if math.isinf(bound) and status == "bound":
         x = delta.index.to_numpy(dtype=float)
         return float(x.max() if side > 0 else x.min())
-    return side * math.inf
+    return bound
 
 
 @dataclass(kw_only=True)
@@ -160,6 +175,36 @@ class PredictionProfile:
         """Confidence interval `(lower, upper)` of the prediction."""
         return self.ci_lower, self.ci_upper
 
+    def ci_at(
+        self, alpha: float | None = None, *, threshold: float | None = None
+    ) -> tuple[float, float]:
+        """Confidence interval at another confidence level, without profiling again.
+
+        Like `ProfileLikelihood.ci_at`: a side that crossed the profile's
+        own threshold stopped there, so its bound at a higher one is
+        infinite.
+
+        Parameters
+        ----------
+        alpha
+            Confidence level, for profiles of likelihood losses. Raises a
+            `ValueError` if the profile was computed for a given threshold.
+            The profile's own threshold by default
+        threshold
+            Increase of the objective bounding the interval instead
+
+        """
+        t = resolve_threshold(self.threshold, self.alpha, alpha, threshold)
+        pairs: tuple[tuple[Literal[-1, 1], SideStatus], ...] = (
+            (-1, self.lower_status),
+            (1, self.upper_status),
+        )
+        lower, upper = (
+            _side(self.delta, self.value, t, status, side, stored=self.threshold)
+            for side, status in pairs
+        )
+        return lower, upper
+
 
 @dataclass(kw_only=True)
 class ValidationProfile:
@@ -213,14 +258,36 @@ class ValidationProfile:
 
         Infinite where the profile stopped before crossing the threshold.
         """
+        return self.validation_ci_at()
+
+    def validation_ci_at(
+        self, alpha: float | None = None, *, threshold: float | None = None
+    ) -> tuple[float, float]:
+        """`validation_ci` at another confidence level, without profiling again.
+
+        Like `ProfileLikelihood.ci_at`: a side that crossed the profile's
+        own threshold stopped there, so its bound at a higher one is
+        infinite.
+
+        Parameters
+        ----------
+        alpha
+            Confidence level, for profiles of likelihood losses. Raises a
+            `ValueError` if the profile was computed for a given threshold.
+            The profile's own threshold by default
+        threshold
+            Increase of the objective bounding the values instead
+
+        """
+        t = resolve_threshold(self.threshold, self.alpha, alpha, threshold)
         pairs: tuple[tuple[Literal[-1, 1], SideStatus], ...] = (
             (-1, self.lower_status),
             (1, self.upper_status),
         )
         lower, upper = (
-            crossing(self.delta, self.value, self.threshold, side)
-            if status == "threshold"
-            else side * math.inf
+            side_crossing(
+                self.delta, self.value, t, side, status=status, stored=self.threshold
+            )
             for side, status in pairs
         )
         return lower, upper

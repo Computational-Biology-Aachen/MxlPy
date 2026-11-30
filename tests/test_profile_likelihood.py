@@ -414,3 +414,86 @@ def test_custom_likelihood_loss() -> None:
     assert custom.objective == pytest.approx(gaussian.objective, rel=1e-4)
     assert custom["k1"].ci_lower == pytest.approx(gaussian["k1"].ci_lower, rel=1e-3)
     assert custom["k1"].ci_upper == pytest.approx(gaussian["k1"].ci_upper, rel=1e-3)
+
+
+def _source_pl(**kwargs: object) -> identify.ProfileLikelihood:
+    """Δ = (p - 2)² / 2, so the bounds are 2 ± sqrt(2 * threshold)."""
+    return identify.profile_likelihood(
+        _source(),
+        pd.Series({"x": 2.0}),
+        {"p": 2.5},
+        loss_fn=NLL,
+        parallel=False,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def test_ci_at_own_alpha_reproduces_ci() -> None:
+    pl = _source_pl()
+    pd.testing.assert_frame_equal(pl.ci_at(0.95), pl.ci)
+    pd.testing.assert_frame_equal(pl.ci_at(), pl.ci)
+    pd.testing.assert_frame_equal(pl.ci_at(threshold=pl.threshold), pl.ci)
+
+
+def test_ci_at_lower_alpha_interpolates_stored_profile() -> None:
+    pl = _source_pl(alpha=0.99)
+    ci = pl.ci_at(0.95)
+    half = math.sqrt(2 * THRESHOLD)
+    # Interpolated between the stored points, which aren't refined for it
+    assert ci.loc["p", "lower"] == pytest.approx(2 - half, abs=5e-3 * half)
+    assert ci.loc["p", "upper"] == pytest.approx(2 + half, abs=5e-3 * half)
+    assert ci.loc["p", "identifiability"] == "identifiable"
+    # The stricter level's intervals contain the looser one's
+    assert pl.ci.loc["p", "lower"] < ci.loc["p", "lower"]
+    assert pl.ci.loc["p", "upper"] > ci.loc["p", "upper"]
+
+
+def test_ci_at_higher_alpha_is_inconclusive() -> None:
+    # The profile stopped at the 95% threshold, so it can't bound the 99% one
+    ci = _source_pl().ci_at(0.99)
+    assert ci.loc["p", "lower"] == -math.inf
+    assert ci.loc["p", "upper"] == math.inf
+    assert ci.loc["p", "identifiability"] == "inconclusive"
+
+
+def test_ci_at_keeps_open_sides() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("k", 3.0)
+        .add_variable("x", 1.0)
+        .add_reaction("v", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1})
+    )
+    t = np.array([1.0, 1.5, 2.0])
+    data = pd.DataFrame({"x": np.exp(-3.0 * t)}, index=t)
+    pl = identify.profile_likelihood(
+        model,
+        data,
+        {"k": 3.0},
+        loss_fn=fit.GaussianNll(0.05),
+        transform="log",
+        bounds={"k": (0.1, 100.0)},
+        parallel=False,
+    )
+    pd.testing.assert_frame_equal(pl.ci_at(0.95), pl.ci)
+    # Below the plateau of the upper side (Δ ≈ 0.52) it stays open ...
+    ci = pl.ci_at(0.8)
+    assert pl.ci.loc["k", "lower"] < ci.loc["k", "lower"] < 3.0
+    assert ci.loc["k", "upper"] == math.inf
+    assert ci.loc["k", "identifiability"] == "practically_non_identifiable"
+    # ... above it the side that reached the bound crosses the lower threshold
+    ci = pl.ci_at(0.68)
+    assert 3.0 < ci.loc["k", "upper"] < 100.0
+    assert ci.loc["k", "identifiability"] == "identifiable"
+
+
+def test_ci_at_needs_threshold_for_given_threshold() -> None:
+    threshold = float(THRESHOLD)
+    pl = _source_pl(threshold=threshold)
+    assert pl.alpha is None
+    with pytest.raises(ValueError, match="threshold="):
+        pl.ci_at(0.95)
+    pd.testing.assert_frame_equal(pl.ci_at(threshold=threshold), pl.ci)
+    with pytest.raises(ValueError, match="positive"):
+        pl.ci_at(threshold=0.0)
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        _source_pl().ci_at(1.5)

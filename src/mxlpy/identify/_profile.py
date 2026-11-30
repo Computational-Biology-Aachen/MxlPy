@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 from mxlpy.fit._gradient import _log_names
 from mxlpy.fit._problem import (
@@ -111,6 +112,58 @@ def crossing(
     return side * math.inf
 
 
+def side_crossing(
+    delta: pd.Series,
+    value: float,
+    threshold: float,
+    side: Literal[-1, 1],
+    *,
+    status: SideStatus,
+    stored: float,
+    log: bool = False,
+) -> float:
+    """`crossing` of `threshold` on a side that stopped with `status` at the `stored` one.
+
+    A side that didn't cross the `stored` threshold doesn't cross a higher
+    one either, but may cross a lower one on its way. A side that crossed
+    it stops there, so a higher threshold is only crossed if the last point
+    happens to reach it.
+    """
+    if status != "threshold" and threshold >= stored:
+        return side * math.inf
+    return crossing(delta, value, threshold, side, log=log)
+
+
+def resolve_threshold(
+    stored: float,
+    stored_alpha: float | None,
+    alpha: float | None,
+    threshold: float | None,
+    df: int = 1,
+) -> float:
+    """Threshold for re-evaluating a profile at another confidence level.
+
+    The given `threshold`, else `chi2.ppf(alpha, df) / 2` like
+    `likelihood_threshold`, else the `stored` one. `alpha` needs a profile
+    whose threshold came from a confidence level (`stored_alpha`), i.e. one
+    of a likelihood loss.
+    """
+    if threshold is not None:
+        return check_threshold(threshold)
+    if alpha is None:
+        return stored
+    if stored_alpha is None:
+        msg = (
+            "alpha needs a profile of a likelihood loss whose threshold came "
+            "from a confidence level, pass threshold="
+        )
+        raise ValueError(msg)
+    if not 0 < alpha < 1:
+        msg = f"alpha has to be between 0 and 1, got {alpha}"
+        raise ValueError(msg)
+    return float(stats.chi2.ppf(alpha, df=df) / 2)
+
+
 @dataclass(kw_only=True)
 class Profile:
     """Likelihood profile of one parameter.
@@ -148,21 +201,45 @@ class Profile:
     lower_status: SideStatus
     upper_status: SideStatus
 
-    def _crossing(self, side: Literal[-1, 1]) -> float:
-        status = self.upper_status if side > 0 else self.lower_status
-        if status != "threshold":
-            return side * math.inf
-        return crossing(self.delta, self.value, self.threshold, side, log=self.log)
+    def _crossing(self, side: Literal[-1, 1], threshold: float) -> float:
+        return side_crossing(
+            self.delta,
+            self.value,
+            threshold,
+            side,
+            status=self.upper_status if side > 0 else self.lower_status,
+            stored=self.threshold,
+            log=self.log,
+        )
+
+    def _identifiability(self, threshold: float) -> Identifiability:
+        pairs: tuple[tuple[Literal[-1, 1], SideStatus], ...] = (
+            (-1, self.lower_status),
+            (1, self.upper_status),
+        )
+        open_sides = [
+            status
+            for side, status in pairs
+            if math.isinf(self._crossing(side, threshold))
+        ]
+        if not open_sides:
+            return "identifiable"
+        # max_steps, failed, or a threshold side that stopped short of this one
+        if any(s != "bound" for s in open_sides):
+            return "inconclusive"
+        if len(open_sides) == 2 and self.delta.max() < _FLAT * threshold:  # noqa: PLR2004
+            return "structurally_non_identifiable"
+        return "practically_non_identifiable"
 
     @property
     def ci_lower(self) -> float:
         """Lower confidence bound, `-inf` if the threshold isn't crossed."""
-        return self._crossing(-1)
+        return self._crossing(-1, self.threshold)
 
     @property
     def ci_upper(self) -> float:
         """Upper confidence bound, `inf` if the threshold isn't crossed."""
-        return self._crossing(1)
+        return self._crossing(1, self.threshold)
 
     @property
     def identifiability(self) -> Identifiability:
@@ -174,16 +251,10 @@ class Profile:
           can't be told apart from a parameter the data barely constrains
         - `practically_non_identifiable`: the profile reaches the end of the
           profiled range on at least one side without crossing the threshold
-        - `inconclusive`: a side ran out of steps or its fits failed
+        - `inconclusive`: a side ran out of steps or its fits failed (or,
+          see `ProfileLikelihood.ci_at`, stopped at a lower threshold)
         """
-        sides = (self.lower_status, self.upper_status)
-        if sides == ("threshold", "threshold"):
-            return "identifiable"
-        if any(s in ("max_steps", "failed") for s in sides):
-            return "inconclusive"
-        if sides == ("bound", "bound") and self.delta.max() < _FLAT * self.threshold:
-            return "structurally_non_identifiable"
-        return "practically_non_identifiable"
+        return self._identifiability(self.threshold)
 
 
 @dataclass(kw_only=True)
@@ -233,12 +304,43 @@ class ProfileLikelihood:
         identifiability; bounds are infinite where the profile doesn't cross
         the threshold.
         """
+        return self._ci(self.threshold)
+
+    def ci_at(
+        self, alpha: float | None = None, *, threshold: float | None = None
+    ) -> pd.DataFrame:
+        """Confidence intervals at another confidence level, without profiling again.
+
+        Like `ci`, with the crossings of the new threshold interpolated
+        linearly between the stored points (which, unlike the crossings of
+        the profiles' own threshold, aren't refined, so the bounds are less
+        accurate). Profiles stop at the threshold they were
+        computed for, so at a higher one (a larger `alpha`) a side that
+        crossed it is open, with an infinite bound and identifiability
+        `inconclusive`: profile again with that `alpha` to resolve it.
+
+        Parameters
+        ----------
+        alpha
+            Confidence level, for profiles of likelihood losses
+            (`chi2.ppf(alpha, 1) / 2`, like `profile_likelihood`). Raises a
+            `ValueError` if the profiles were computed for a given
+            threshold (`alpha` is None), as its confidence level is unknown.
+            The profiles' own threshold by default
+        threshold
+            Increase of the objective bounding the intervals instead
+
+        """
+        return self._ci(resolve_threshold(self.threshold, self.alpha, alpha, threshold))
+
+    def _ci(self, threshold: float) -> pd.DataFrame:
+        profiles = self.profiles.values()
         return pd.DataFrame(
             {
-                "value": [p.value for p in self.profiles.values()],
-                "lower": [p.ci_lower for p in self.profiles.values()],
-                "upper": [p.ci_upper for p in self.profiles.values()],
-                "identifiability": [p.identifiability for p in self.profiles.values()],
+                "value": [p.value for p in profiles],
+                "lower": [p._crossing(-1, threshold) for p in profiles],  # noqa: SLF001
+                "upper": [p._crossing(1, threshold) for p in profiles],  # noqa: SLF001
+                "identifiability": [p._identifiability(threshold) for p in profiles],  # noqa: SLF001
             },
             index=pd.Index(list(self.profiles), name="parameter"),
         )

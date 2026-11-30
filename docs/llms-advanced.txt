@@ -58,6 +58,7 @@ profiles = identify.profile_likelihood(
     # transform="log" (profile in log10 steps), postprocess_fn, standard_scale, max_steps=100, parallel=True, max_workers
 )
 profiles.ci                  # DataFrame: value, lower, upper, identifiability (bounds ±inf if not crossed)
+profiles.ci_at(0.68)         # same at another level without re-profiling (or threshold=...); alpha raises if profiled with threshold=; above the profiled threshold sides are open (±inf, "inconclusive")
 profiles["k1"].delta         # Δ objective indexed by the profiled values
 profiles["k1"].parameters    # all fitted values along the profile (which parameters compensate)
 profiles.better_optimum      # set (with a warning) if a profile found a better fit: refit + profile again
@@ -116,7 +117,7 @@ pred = identify.prediction_profile(model, data, res, prediction=pred_spec, loss_
                                    )
 pred.ci                  # (lower, upper); a side that can't move further (status "bound", e.g. parameter bounds) ends at the most extreme prediction found
 pred.delta               # Δ objective indexed by predicted value; pred.z (pseudo data), pred.parameters, pred.sigma
-pred.lower_status, pred.upper_status, pred.value
+pred.lower_status, pred.upper_status, pred.value; pred.ci_at(alpha) / val.validation_ci_at(alpha) re-threshold like profiles.ci_at
 
 band = identify.prediction_band(model, data, res, prediction="x",   # str (fitted condition) or Prediction with time=None
                                 times=np.linspace(0, 60, 31), loss_fn=nll,
