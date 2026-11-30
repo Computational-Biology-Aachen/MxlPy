@@ -15,6 +15,7 @@ import pandas as pd
 from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
+from mxlpy._computed_names import _check_not_computed
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit.losses import GaussianNll, _is_likelihood
@@ -267,7 +268,12 @@ def _split_p0(
     model: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder,
     p0: dict[str, float],
 ) -> tuple[list[str], list[str]]:
-    """Split initial guesses into parameter and variable names."""
+    """Split initial guesses into parameter and variable names.
+
+    Raises for derived parameters and those set by initial assignments, as
+    fitting them would replace their assignment with a constant.
+    """
+    _check_not_computed(model, p0)
     p_names = set(model.get_addressable_names())
     v_names = (
         set()

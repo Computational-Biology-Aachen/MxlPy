@@ -47,6 +47,7 @@ from mxlpy.scan import (
     ProtocolScan,
     SteadyStateScan,
     TimeCourseScan,
+    _check_scannable,
     _protocol_time_course_worker,
     _protocol_worker,
     _steady_state_worker,
@@ -187,6 +188,7 @@ def steady_state(
 
     """
     model = scan._copy_with_y0(model, y0)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -297,6 +299,7 @@ def time_course(
 
     """
     model = scan._copy_with_y0(model, y0)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -409,6 +412,7 @@ def protocol(
 
     """
     model = scan._copy_with_y0(model, y0)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -522,6 +526,7 @@ def protocol_time_course(
 
     """
     model = scan._copy_with_y0(model, y0)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -687,6 +692,7 @@ def scan_steady_state(
 
     """
     model = scan._copy_with_y0(model, y0)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan, to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -793,6 +799,7 @@ def variable_elasticities(
 
     """
     model = deepcopy(model)
+    _check_scannable(model, mc_to_scan)
     res = parallelise(
         partial(
             _update_parameters_and_initial_conditions,
@@ -875,6 +882,7 @@ def parameter_elasticities(
 
     """
     model = deepcopy(model)
+    _check_scannable(model, mc_to_scan)
     res = parallelise(
         partial(
             _update_parameters_and_initial_conditions,
@@ -1007,6 +1015,7 @@ def response_coefficients(
 
     """
     model = scan._copy_with_y0(model, variables)  # noqa: SLF001
+    _check_scannable(model, mc_to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)

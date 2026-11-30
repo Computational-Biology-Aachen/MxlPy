@@ -27,6 +27,7 @@ import pandas as pd
 from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
+from mxlpy._computed_names import _check_not_computed
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
@@ -91,6 +92,14 @@ def _update_parameters_and_initial_conditions[M: _Model, T](
     parameters = set(model.get_addressable_names())
     model.update_addressable({k: v for k, v in pd.items() if k in parameters})
     return fn(model)
+
+
+def _check_scannable(model: _Model, *to_scan: pd.DataFrame) -> None:
+    """Raise for scanned derived parameters and those set by initial assignments.
+
+    Setting them would silently replace their assignment with a constant.
+    """
+    _check_not_computed(model, [str(c) for df in to_scan for c in df.columns])
 
 
 def _copy_with_y0[M: _Model](model: M, y0: dict[str, float] | None) -> M:
@@ -413,6 +422,7 @@ def _steady_state(
     if parallel is None:
         parallel = not isinstance(model, SteadyStateModelBuilder)
     model = _copy_with_y0(model, y0)
+    _check_scannable(model, to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -669,6 +679,7 @@ def time_course(
 
     """
     model = _copy_with_y0(model, y0)
+    _check_scannable(model, to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -910,6 +921,7 @@ def protocol(
 
     """
     model = _copy_with_y0(model, y0)
+    _check_scannable(model, to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)
@@ -1016,6 +1028,7 @@ def protocol_time_course(
 
     """
     model = _copy_with_y0(model, y0)
+    _check_scannable(model, to_scan)
 
     runner = default_runner(model) if runner is None else runner
     precompile(runner, model)

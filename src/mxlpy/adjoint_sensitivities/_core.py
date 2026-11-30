@@ -15,12 +15,11 @@ import numpy as np
 import pandas as pd
 
 from mxlpy import forward_sensitivities
+from mxlpy._computed_names import _assigned_parameters, _computed_from
 from mxlpy.adjoint_sensitivities import _discrete, _native
 from mxlpy.forward_sensitivities._core import (
-    _assigned_parameters,
     _chain_factors,
     _check_names,
-    _computed_from,
     _fd,
     _left_null_space,
     _output_names,

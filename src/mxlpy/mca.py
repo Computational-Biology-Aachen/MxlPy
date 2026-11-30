@@ -31,13 +31,12 @@ import pandas as pd
 from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
+from mxlpy._computed_names import _check_parameters, _free_parameters
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.forward_sensitivities._core import (
-    _check_parameters,
     _Derivatives,
-    _free_parameters,
     _setup,
     _step,
 )
