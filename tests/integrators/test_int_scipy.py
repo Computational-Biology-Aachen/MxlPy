@@ -1,5 +1,6 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+
 def test_scipy_integrate() -> None:
     # FIXME: implement this
     assert True

@@ -152,7 +152,7 @@ class IdentifierReplacer(ast.NodeTransformer):
     def __init__(self, mapping: dict[str, str]) -> None:
         self.mapping = mapping
 
-    def visit_Name(self, node: ast.Name) -> ast.Name:  # noqa: N802
+    def visit_Name(self, node: ast.Name) -> ast.Name:
         """Replace identifier names using the mapping.
 
         Parameters
@@ -173,7 +173,7 @@ class IdentifierReplacer(ast.NodeTransformer):
 
 
 class DocstringRemover(ast.NodeTransformer):
-    def visit_Expr(self, node: ast.Expr) -> ast.Expr | None:  # noqa: N802
+    def visit_Expr(self, node: ast.Expr) -> ast.Expr | None:
         """Remove docstring expression nodes.
 
         Parameters

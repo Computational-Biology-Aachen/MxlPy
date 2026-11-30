@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import fields
 from typing import Any
 
+from .array import At, Index, MaxOf, Mean, MinOf, Simpson, Slice, Std, Sum
 from .base import (
     _FIELD_TO_KEY,
     Base,
@@ -18,7 +19,6 @@ from .base import (
     Pi,
     Unary,
 )
-from .array import At, Index, MaxOf, Mean, MinOf, Simpson, Slice, Std, Sum
 from .binary import Implies, Pow
 from .nary import (
     Add,

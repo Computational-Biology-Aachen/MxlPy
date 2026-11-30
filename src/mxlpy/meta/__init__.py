@@ -56,10 +56,10 @@ from ._via_sym_repr import (
     generate_model_code_latex,
     generate_model_code_matlab,
     generate_model_code_mxlweb,
-    generate_model_data_mxlweb,
     generate_model_code_py,
     generate_model_code_rs,
     generate_model_code_ts,
+    generate_model_data_mxlweb,
 )
 from .codegen_mxlpy import generate_mxlpy_code
 from .identifiers import (

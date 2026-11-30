@@ -194,7 +194,7 @@ def test_penalty_of_prior_without_residual() -> None:
         def log_pdf(self, x: float) -> float:
             return -abs(x)
 
-    assert prior_penalty(Custom(), 2.0) == 2.0  # noqa: PLR2004
+    assert prior_penalty(Custom(), 2.0) == 2.0
 
 
 def test_beta_with_unbounded_density_has_no_penalty() -> None:
