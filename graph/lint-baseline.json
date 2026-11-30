@@ -1,0 +1,458 @@
+{
+ "name-types": {
+  "bounds": [
+   "Bounds",
+   "Mapping[str,tuple[float|None,float|None]]"
+  ],
+  "callback": [
+   "Any",
+   "Callback"
+  ],
+  "candidate": [
+   "Candidate",
+   "Candidate|Sequence[Candidate]"
+  ],
+  "candidates": [
+   "Sequence[Candidate]",
+   "Sequence[str]"
+  ],
+  "color": [
+   "Color",
+   "Color|list[Color]",
+   "Color|list[list[Color]]",
+   "int"
+  ],
+  "columns": [
+   "list[int]",
+   "list[str]"
+  ],
+  "concs": [
+   "DataFrame",
+   "Series"
+  ],
+  "cotangents": [
+   "DataFrame",
+   "Series"
+  ],
+  "criterion": [
+   "Criterion",
+   "DesignCriterion",
+   "InformationCriterion"
+  ],
+  "customs": [
+   "Mapping[str,Any]",
+   "dict[str,dict[str,str]]"
+  ],
+  "dashed": [
+   "Mapping[str,DataFrame|None]",
+   "bool"
+  ],
+  "data": [
+   "Any",
+   "Array|Series",
+   "Condition|DataFrame|Mapping[str,DataFrame|Condition]",
+   "Data",
+   "DataFrame",
+   "DataFrame|Series",
+   "Mapping[str,Any]",
+   "Series"
+  ],
+  "df": [
+   "DataFrame",
+   "int"
+  ],
+  "estimates": [
+   "Mapping[str,float]",
+   "dict[str,float]"
+  ],
+  "ev": [
+   "Evaluation",
+   "Mapping[str,Any]"
+  ],
+  "event": [
+   "FitEvent",
+   "dict[str,Any]"
+  ],
+  "expr": [
+   "Any",
+   "Basic",
+   "Expr",
+   "T"
+  ],
+  "fluxes": [
+   "Series",
+   "T"
+  ],
+  "fn": [
+   "Callable",
+   "Callable[[Tin],Tout]",
+   "Callable[[],T]",
+   "Expr|RateFn"
+  ],
+  "frozen": [
+   "JaxModel",
+   "T"
+  ],
+  "grad_fn": [
+   "GradLossFn",
+   "GradLossSplitFn",
+   "ProtoGradLossFn",
+   "ProtoGradLossSplitFn"
+  ],
+  "inputs": [
+   "Collection[Tin]",
+   "Collection[tuple[K,Tin]]",
+   "list[str]"
+  ],
+  "key": [
+   "Array",
+   "Hashable",
+   "str"
+  ],
+  "level": [
+   "_Level",
+   "float"
+  ],
+  "mechanism": [
+   "Mechanism",
+   "Mechanism|MechanismLike"
+  ],
+  "method": [
+   "DerivativeMethod",
+   "ForwardMethod",
+   "Literal[boundary,slices]",
+   "Literal[chain_rule,expanded]",
+   "Literal[integrated,pointwise]",
+   "Literal[slices,grid]",
+   "Method"
+  ],
+  "model": [
+   "Any",
+   "AnyModel",
+   "AnyModel|Mapping[str,tuple[AnyModel,Fit]]|Selection",
+   "DynamicModel",
+   "JaxModel",
+   "KineticModelBuilder",
+   "KineticModelBuilder|OdeModelBuilder",
+   "KineticModelBuilder|OdeModelBuilder|SteadyStateModelBuilder",
+   "M",
+   "Model",
+   "Module",
+   "OdeModelBuilder",
+   "SteadyStateModelBuilder",
+   "StrikepyModel",
+   "SymbolicModel",
+   "T",
+   "_Model",
+   "object"
+  ],
+  "models": [
+   "Iterable[KineticModelBuilder|OdeModelBuilder|SteadyStateModelBuilder]",
+   "Mapping[str,M]",
+   "Mapping[str,tuple[AnyModel,Fit]]|Selection",
+   "list[T]"
+  ],
+  "name": [
+   "InformationCriterion",
+   "str"
+  ],
+  "names": [
+   "Iterable[str]",
+   "Sequence[str]",
+   "list[str]"
+  ],
+  "noise": [
+   "Mapping[str,Any]|NoiseLike",
+   "NoiseLike",
+   "Noise|float"
+  ],
+  "outputs": [
+   "list[Symbol]",
+   "list[str]"
+  ],
+  "p0": [
+   "DataFrame",
+   "Mapping[str,float]",
+   "Mapping[str,float|Distribution]",
+   "dict[str,float]"
+  ],
+  "parameters": [
+   "DataFrame|Fit|Mapping[str,float]|Posterior",
+   "Fit|Mapping[str,float]",
+   "Mapping[str,float]",
+   "dict[str,ArrayLike]",
+   "dict[str,Distribution]",
+   "dict[str,Iterable[float]]",
+   "dict[str,Parameter]",
+   "dict[str,float]"
+  ],
+  "path": [
+   "Path",
+   "Path|str"
+  ],
+  "penalties": [
+   "Sequence[Penalty]",
+   "list[Penalty]"
+  ],
+  "prediction": [
+   "DataFrame|Series",
+   "Prediction",
+   "Prediction|str"
+  ],
+  "prior": [
+   "Mapping[str,Prior]",
+   "Prior"
+  ],
+  "profile": [
+   "PredictionProfile|ValidationProfile",
+   "ProfileLikelihood2D"
+  ],
+  "protocol": [
+   "Array",
+   "DataFrame",
+   "DataFrame|Mapping[str,DataFrame]",
+   "Series",
+   "bool"
+  ],
+  "readouts": [
+   "Array",
+   "dict[str,Readout]"
+  ],
+  "res": [
+   "AugmentedFit",
+   "Simulation"
+  ],
+  "residual": [
+   "Any",
+   "Residual"
+  ],
+  "residual_fn": [
+   "FitResidual",
+   "Residual"
+  ],
+  "residuals": [
+   "Array",
+   "Mapping[str,DataFrame]",
+   "dict[str,DataFrame]"
+  ],
+  "result": [
+   "Any",
+   "ConditionSpecific",
+   "StepResult"
+  ],
+  "row_height": [
+   "float",
+   "int"
+  ],
+  "runner": [
+   "Any",
+   "DynamicRunner",
+   "DynamicRunner[Any,Any]",
+   "DynamicRunner[KineticModelBuilder,Simulation]",
+   "DynamicRunner[M,Any]",
+   "SteadyStateRunner",
+   "SteadyStateRunner[Any,Any]",
+   "SteadyStateRunner[KineticModelBuilder,Simulation]",
+   "SteadyStateRunner[M,Any]",
+   "object"
+  ],
+  "split_grad_fn": [
+   "GradLossSplitFn",
+   "ProtoGradLossSplitFn"
+  ],
+  "start": [
+   "Iterable[str]",
+   "object",
+   "str"
+  ],
+  "state": [
+   "LabState",
+   "ThompsonState",
+   "dict[str,object]"
+  ],
+  "steps": [
+   "int",
+   "list[tuple[float,dict[str,float]]]"
+  ],
+  "symbols": [
+   "dict[str,Symbol|Expr]",
+   "list[Symbol]"
+  ],
+  "targets": [
+   "Sequence[str|Prediction]",
+   "list[str]"
+  ],
+  "time_points": [
+   "Array",
+   "ArrayLike"
+  ],
+  "to_fit": [
+   "Sequence[FitSettings[Any]]",
+   "Sequence[MixedSettings[Any]]"
+  ],
+  "to_scan": [
+   "DataFrame",
+   "list[str]"
+  ],
+  "trainable": [
+   "JaxModel",
+   "T"
+  ],
+  "ts": [
+   "Array",
+   "list[Array]"
+  ],
+  "units": [
+   "dict[Symbol,Expr]",
+   "dict[str,AtomicUnit]"
+  ],
+  "value": [
+   "Any",
+   "Derived|Expr|float|str",
+   "float"
+  ],
+  "values": [
+   "Array",
+   "Mapping[str,float]",
+   "Series"
+  ],
+  "variables": [
+   "DataFrame",
+   "dict[str,Variable]",
+   "dict[str,float]",
+   "list[str]"
+  ],
+  "wrt": [
+   "Sequence[Symbol]",
+   "list[str]"
+  ],
+  "x1": [
+   "float",
+   "tuple[str,ArrayLike]"
+  ],
+  "x2": [
+   "float",
+   "tuple[str,ArrayLike]"
+  ],
+  "y0": [
+   "Array",
+   "Mapping[str,float]",
+   "dict[str,float]"
+  ]
+ },
+ "return-types": {
+  "adequacy": [
+   "Adequacy",
+   "tuple[Figure,Axes]"
+  ],
+  "identifiability_test": [
+   "FigAxs",
+   "IdentifiabilityTest"
+  ],
+  "load": [
+   "AbstractOdeSurrogate|AbstractSurrogate",
+   "Any",
+   "KineticModelBuilder|OdeModelBuilder|SteadyStateModelBuilder"
+  ],
+  "prediction_band": [
+   "FigAx",
+   "PredictionBand"
+  ],
+  "prediction_profile": [
+   "FigAx",
+   "PredictionProfile"
+  ],
+  "profile_likelihood": [
+   "FigAxs",
+   "ProfileLikelihood"
+  ],
+  "profile_likelihood_2d": [
+   "FigAx",
+   "ProfileLikelihood2D"
+  ],
+  "protocol_time_course": [
+   "ProtocolScan[OdeSimulation]|ProtocolScan[Simulation]",
+   "Result[AdjointSensitivities]",
+   "Result[Fit[M]]"
+  ],
+  "response_coefficients": [
+   "ResponseCoefficientsByPars[Evaluation]|ResponseCoefficientsByPars[OdeSimulation]|ResponseCoefficientsByPars[Simulation]",
+   "ResponseCoefficients[Evaluation]|ResponseCoefficients[OdeSimulation]|ResponseCoefficients[Simulation]"
+  ],
+  "run": [
+   "Selection[M]",
+   "StepResult"
+  ],
+  "steady_state": [
+   "Result[AdjointSensitivities]",
+   "Result[Fit[M]]",
+   "Result[ForwardSensitivities]",
+   "SteadyStateScan[Evaluation]|SteadyStateScan[OdeSimulation]|SteadyStateScan[Simulation]"
+  ],
+  "time_course": [
+   "Result[AdjointSensitivities]",
+   "Result[Fit[M]]",
+   "Result[ForwardSensitivities]",
+   "TimeCourseScan[OdeSimulation]|TimeCourseScan[Simulation]"
+  ],
+  "trajectory_similarity": [
+   "TrajectorySimilarity",
+   "tuple[Figure,Axes,QuadMesh]"
+  ]
+ },
+ "type-names": {
+  "Array": [
+   "boundaries",
+   "expected",
+   "global_step",
+   "got",
+   "input_scales",
+   "key",
+   "pars",
+   "protocol",
+   "readouts",
+   "residuals",
+   "t0_args",
+   "time_points",
+   "total_steps",
+   "ts",
+   "values",
+   "y0",
+   "y_mean",
+   "y_scale",
+   "ys"
+  ],
+  "GradLossSplitFn": [
+   "grad_fn",
+   "split_grad_fn"
+  ],
+  "InformationCriterion": [
+   "criterion",
+   "name"
+  ],
+  "IntegrationSettings": [
+   "ctx",
+   "integration_settings"
+  ],
+  "JaxModel": [
+   "frozen",
+   "model",
+   "trainable"
+  ],
+  "KineticModelBuilder": [
+   "m1",
+   "m2",
+   "model",
+   "new",
+   "old"
+  ],
+  "ProtoGradLossSplitFn": [
+   "grad_fn",
+   "split_grad_fn"
+  ],
+  "Residual": [
+   "residual",
+   "residual_fn"
+  ]
+ }
+}

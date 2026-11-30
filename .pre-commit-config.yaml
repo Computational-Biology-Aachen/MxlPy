@@ -15,6 +15,12 @@ repos:
         stages: [pre-commit]
         language: system
         entry: uvx --from nbconvert jupyter-nbconvert --ClearOutputPreprocessor.enabled=True --inplace
+      - id: dependency-graph
+        name: dependency graph (stubs, capabilities, convention lint)
+        files: ^(src/mxlpy/.*\.py|graph/.*|scripts/mxlgraph/.*)$
+        language: system
+        pass_filenames: false
+        entry: bash -c 'uv run python scripts/graph.py check && uv run python scripts/graph.py lint'
       - id: no-session-trailer
         name: Block leaked Claude-Session URLs in commit messages
         entry: bash scripts/check-commit-msg.sh

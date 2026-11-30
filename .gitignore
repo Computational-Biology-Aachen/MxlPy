@@ -120,3 +120,4 @@ CLAUDE.md
 
 # Cached results of docs notebook cells (scripts/execute_docs.py)
 .docs-cache/
+graph/build/

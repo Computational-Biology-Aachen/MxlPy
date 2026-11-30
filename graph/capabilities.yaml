@@ -1,0 +1,194 @@
+# Capability catalogue of the MxlPy dependency graph (scripts/mxlgraph, docs/dev/graph.md).
+#
+# A capability is something planned functionality needs, independent of which symbol
+# delivers it. Providers / requirers are dotted paths (the `mxlpy.` prefix is optional)
+# of code or planned symbols (graph/planned/*.pyi); `graph.py check` fails on names that
+# don't resolve. Planned symbols usually declare their own `Requires:` / `Provides:` in
+# the stub; list them here only for existing code. `issue:` marks a capability delivered
+# by an issue without a stub (e.g. a branch that is not merged yet).
+#
+# Status (derived): implemented = a code symbol provides it, planned = only planned
+# symbols / an issue do, none = nothing does (a gap to plan for).
+
+# --- Sensitivities and gradients ------------------------------------------------------
+
+forward_sensitivities:
+  description: Parameter sensitivities dy/dθ along a time course or at steady state
+  providers:
+    - forward_sensitivities.time_course
+    - forward_sensitivities.steady_state
+    - runners.SensitivityRunner.time_course_sensitivities
+  requirers:
+    - identify.fisher_information
+
+adjoint_gradient:
+  description: Vector-Jacobian products (pullbacks) of time courses and steady states w.r.t. parameters
+  providers:
+    - adjoint_sensitivities.time_course_pullback
+    - adjoint_sensitivities.steady_state_pullback
+    - runners.SensitivityRunner.time_course_pullback
+
+discrete_adjoint:
+  description: Exact discrete adjoint through the Native solvers (pullbacks consistent with the integrator's steps)
+  issue: 256
+
+second_order_sensitivities:
+  description: Mixed second derivatives d²y/dθ dd (criterion gradients w.r.t. inputs and initial values)
+
+sensitivity_time_derivative:
+  description: dS/dt from the sensitivity right-hand side (J S + ∂f/∂θ), exact gradients w.r.t. sampling times
+
+prediction_jacobian:
+  description: Jacobian of predictions w.r.t. estimated parameters for given conditions
+  providers:
+    - fit._problem._Problem.prediction_jacobian
+  requirers:
+    - identify.fisher_information
+    - identify.prediction_band
+
+data_free_prediction_rows:
+  description: Prediction Jacobian rows for experiments that have no data yet (candidates)
+
+weight_sensitivities:
+  description: Prediction Jacobians w.r.t. correction / hidden-state weights (augmented models), not only parameters
+
+loss_gradient:
+  description: Gradient of a fit's loss w.r.t. the estimated parameters
+  providers:
+    - fit.loss_gradient
+
+# --- Noise, likelihood, information -----------------------------------------------------
+
+noise_model:
+  description: Known absolute + relative measurement noise σ = a + b·|y| per observable
+  providers:
+    - fit.Noise
+  requirers:
+    - fit.mcmc
+    - identify.fisher_information
+
+data_free_noise_weights:
+  description: Noise weights and dσ/dy evaluated on predictions without data (variance term of the Gaussian FIM)
+
+multi_condition_fit:
+  description: Fits and likelihoods over several data sets / experimental conditions
+  providers:
+    - fit.Condition
+    - fit.abstract.as_conditions
+
+constrained_fit:
+  description: Refit under equality constraints on parameters or predictions (profiles, likelihood regions)
+  providers:
+    - fit._problem._Problem.fit_constrained
+
+fisher_information:
+  description: Observed / expected Fisher information and asymptotic covariance of fitted parameters
+  providers:
+    - identify.fisher_information
+
+prior_precision:
+  description: Prior information as precision added to the Fisher information (posterior precision)
+  providers:
+    - identify.fisher_information
+    - fit.penalties.PriorPenalty.jacobian
+
+# --- Bayesian inference --------------------------------------------------------------------
+
+posterior_samples:
+  description: Parameter samples from a posterior (weighted or unweighted)
+  providers:
+    - fit.mcmc
+
+model_evidence:
+  description: Marginal likelihood log p(data | model) with a standard error
+
+sequential_update:
+  description: Update a posterior with a new experiment without starting over (data tempering)
+
+model_weights:
+  description: Relative support of rival models (Akaike weights from information criteria)
+  providers:
+    - select.model_weights
+    - select.compare
+
+posterior_model_probabilities:
+  description: Posterior probabilities of rival models from their evidence
+
+# --- Identifiability and profiles -------------------------------------------------------------
+
+profile_likelihood:
+  description: Profile likelihood of parameters and its confidence intervals
+  providers:
+    - identify.profile_likelihood
+
+prediction_profile:
+  description: Profile likelihood of predictions (prediction / validation profiles, bands)
+  providers:
+    - identify.prediction_profile
+    - identify.prediction_band
+
+profile_2d:
+  description: Two-dimensional profiles of parameter pairs or a parameter against a prediction
+  providers:
+    - identify.profile_likelihood_2d
+
+# --- Augmented models and adequacy ---------------------------------------------------------------
+
+augmented_ode:
+  description: Correction terms and hidden states on top of a mechanistic model, fitted jointly
+  providers:
+    - _terms.TermsMixin.add_term
+    - _hidden_states.HiddenStatesMixin.add_hidden_states
+    - fit.augmented_time_course
+
+residual_diagnostics:
+  description: Residual whiteness / runs tests, χ² goodness of fit and σ estimates
+  providers:
+    - fit.check_residuals
+    - fit.chi2_test
+    - fit.estimate_sigma
+
+# --- Infrastructure -------------------------------------------------------------------------------
+
+parallel_map:
+  description: Parallel map over inputs with optional content-hash caching
+  providers:
+    - parallel.parallelise
+    - parallel.Cache
+
+input_functions:
+  description: Parameterised time-dependent inputs whose parameters can be estimated or designed
+  providers:
+    - fns_input.multi_step
+
+# --- Experimental design (planned) ------------------------------------------------------------------
+
+candidate_experiments:
+  description: Experiments described like fit.Condition but without data (observables, times, costs)
+
+design_criterion:
+  description: Common scoring interface of designs, used by every selection routine (local, robust, Bayesian, discrimination)
+
+design_selection:
+  description: Choose the next experiment or a batch under a budget (greedy, exchange, brute force)
+
+discrimination_design:
+  description: Designs that separate rival models
+
+expected_criterion:
+  description: Criteria averaged or bounded over parameter uncertainty (samples, sigma points)
+
+eig_estimation:
+  description: Monte-Carlo estimates of the expected information gain with standard errors
+
+model_adequacy:
+  description: Decide whether the observed states are sufficient (Markov) and which correction type the data demand
+
+mechanism_proposals:
+  description: Turn a learned correction into readable candidate mechanisms
+
+continuous_design:
+  description: Optimise sampling times, input parameters and initial values continuously
+
+stochastic_gradient_eig:
+  description: Stochastic-gradient optimisation of EIG bounds and amortised adaptive design policies

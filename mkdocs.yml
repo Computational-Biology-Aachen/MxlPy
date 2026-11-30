@@ -13,6 +13,7 @@ exclude_docs: |
   lab-video/
 hooks:
   - scripts/mkdocs_shrink_html.py
+  - scripts/mkdocs_graph.py
 
 nav:
   - About: index.md
@@ -58,6 +59,8 @@ nav:
       - General: tips.ipynb
       - Parallel execution: parallel.ipynb
   - How to cite: citing.md
+  - Developer:
+      - Dependency graph: dev/graph.md
 
 theme:
   name: material
@@ -114,3 +117,7 @@ plugins:
 
 extra_css:
   - stylesheets/extra.css
+  - assets/graph/viewer.css
+
+extra_javascript:
+  - assets/graph/viewer.js
