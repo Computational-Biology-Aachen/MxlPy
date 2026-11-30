@@ -17,7 +17,9 @@ def piecewise_extrema(expr: Any) -> Any:
     Differentiating them directly gives Heaviside and, for symbols that aren't
     declared real, re / im terms.
     """
-    if not isinstance(expr, sympy.Basic):
+    if not isinstance(expr, sympy.Basic) or not expr.has(
+        sympy.Abs, sympy.Max, sympy.Min
+    ):
         return expr
     expr = expr.replace(
         lambda e: isinstance(e, sympy.Abs),

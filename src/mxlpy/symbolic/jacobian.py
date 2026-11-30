@@ -383,10 +383,14 @@ def _local_partials(
         for a in _arguments(expr, ident)
         if a != "time"
     }
-    exprs = [expr, *partial_derivatives(expr, [sympy.Symbol(a) for a in active])]
-    repl, (value, *partials) = sympy.cse(
-        [e.xreplace(rename) for e in exprs], symbols=sympy.numbered_symbols(prefix)
-    )
+    exprs = [
+        e.xreplace(rename)
+        for e in [expr, *partial_derivatives(expr, [sympy.Symbol(a) for a in active])]
+    ]
+    if all(e.is_Atom for e in exprs[1:]):
+        # nothing to share, e.g. mass action or a diff eq's sum of fluxes
+        return cast(str, printer.doprint(exprs[0])), exprs[1:]
+    repl, (value, *partials) = sympy.cse(exprs, symbols=sympy.numbered_symbols(prefix))
     lines.extend(f"    {s} = {printer.doprint(e)}" for s, e in repl)
     return cast(str, printer.doprint(value)), cast(list[sympy.Expr], partials)
 
