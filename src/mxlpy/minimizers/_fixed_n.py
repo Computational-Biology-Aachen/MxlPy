@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from scipy.optimize import minimize
 
 from mxlpy.types import Result
 
@@ -80,6 +79,8 @@ class FixedNMinimizer(AbstractMinimizer):
 
         """
         res_fn = _FiniteResidual(residual_fn, list(p0))
+
+        from scipy.optimize import minimize  # noqa: PLC0415
 
         res = minimize(
             res_fn,

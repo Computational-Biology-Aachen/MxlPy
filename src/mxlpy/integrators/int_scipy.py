@@ -8,7 +8,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import scipy.integrate as spi
 
 from mxlpy.integrators.abstract import (
     AbstractIntegrator,
@@ -294,6 +293,8 @@ class Scipy(AbstractIntegrator):
 
             seg_t_start, seg_y_start = t_current, y_current
 
+            import scipy.integrate as spi  # noqa: PLC0415
+
             res = spi.solve_ivp(
                 fun=self.rhs,
                 y0=tuple(y_current),
@@ -415,6 +416,8 @@ class Scipy(AbstractIntegrator):
         if time_points[0] != self.t0:
             time_points = np.insert(time_points, 0, self.t0)
 
+        import scipy.integrate as spi  # noqa: PLC0415
+
         res = spi.solve_ivp(
             fun=self.rhs,
             y0=self.y0,
@@ -492,6 +495,8 @@ class Scipy(AbstractIntegrator):
 
         for _ in range(max_steps):
             t_end = t0 + step_size
+            import scipy.integrate as spi  # noqa: PLC0415
+
             res = spi.solve_ivp(
                 fun=self.rhs,
                 y0=y1,
@@ -574,6 +579,8 @@ class Scipy(AbstractIntegrator):
                     else t_end
                 )
                 seg_t_start, seg_y_start = t_current, y_current
+
+                import scipy.integrate as spi  # noqa: PLC0415
 
                 res = spi.solve_ivp(
                     fun=self.rhs,

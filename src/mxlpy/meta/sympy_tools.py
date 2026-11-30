@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import linecache
 import math
 import re
@@ -12,8 +13,6 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import scipy.integrate  # bound as `scipy`, used by generated fns
-import scipy.special
 import sympy
 from sympy.printing.codeprinter import CodePrinter
 from sympy.printing.numpy import JaxPrinter as _SympyJaxPrinter
@@ -31,6 +30,7 @@ from mxlpy.meta.source_tools import fn_to_sympy_expr
 from mxlpy.types import Derived
 
 if TYPE_CHECKING:
+    import types
     from collections.abc import Callable, Iterable, Mapping
 
     from mxlpy.types import RateFn
@@ -198,6 +198,29 @@ def stoichiometries_to_sympy(
 ###############################################################################
 
 
+class _LazyScipy:
+    """`scipy` for generated functions, importing a submodule on first use.
+
+    Generated code calls e.g. `scipy.special.factorial`. Importing scipy
+    eagerly would cost every process importing mxlpy (each parallel worker)
+    tens of MiB, though only few models need it.
+    """
+
+    def __getattr__(self, name: str) -> types.ModuleType:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        module = importlib.import_module(f"scipy.{name}")
+        setattr(self, name, module)
+        return module
+
+    def __reduce__(self) -> str:
+        # Generated functions get pickled with their globals (parallel workers)
+        return "_LAZY_SCIPY"
+
+
+_LAZY_SCIPY = _LazyScipy()
+
+
 def compile_fn(
     expr: sympy.Expr,
     args: list[str],
@@ -243,7 +266,7 @@ def compile_fn(
         "math": math,
         "numpy": np,
         "np": np,
-        "scipy": scipy,
+        "scipy": _LAZY_SCIPY,
     }
     exec(compile(src, filename, "exec"), namespace)  # noqa: S102
     fn = namespace[name]

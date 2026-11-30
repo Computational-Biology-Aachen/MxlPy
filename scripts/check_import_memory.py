@@ -26,8 +26,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 122 MiB with CPython 3.13 on Linux in 2026-11 (175 MiB before the analysis
-# subpackages became lazy)
+# 82 MiB with CPython 3.13 on Linux in 2026-11 (126 MiB before scipy became
+# lazy, 175 MiB before the analysis subpackages became lazy)
 BUDGET_MIB = 150
 
 _PROBE = r"""

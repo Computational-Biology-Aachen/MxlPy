@@ -25,6 +25,7 @@ HEAVY_MODULES = (
     "mxlpy_native",
     "networkx",
     "requests",
+    "scipy",
     "seaborn",
     "symbtools",
     "tensorflow",

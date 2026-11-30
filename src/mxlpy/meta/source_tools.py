@@ -22,7 +22,7 @@ import numpy as np
 import sympy
 from wadler_lindig import pformat
 
-from mxlpy.meta.array_fns import ARRAY_FNS, array_fn_from_call
+from mxlpy.meta.array_fns import array_fn_from_call, is_array_fn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -993,7 +993,7 @@ def _handle_call(node: ast.Call, ctx: Context) -> sympy.Expr | None:
     if py_fn is None:
         return None
 
-    if py_fn in ARRAY_FNS:
+    if is_array_fn(py_fn):
         return array_fn_from_call(py_fn, model_args, model_kwargs)
 
     if model_kwargs:

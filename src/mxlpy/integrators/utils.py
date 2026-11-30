@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import numpy as np
-from scipy.signal import find_peaks  # type: ignore[import-untyped]
 
 from mxlpy.types import OscillationDetected
 
@@ -308,6 +307,8 @@ class DetectOscillationsScipY:
                 continue  # flat signal - not oscillating
 
             prominence = self.min_prominence_factor * std
+            from scipy.signal import find_peaks  # type: ignore[import-untyped]  # noqa: PLC0415
+
             peaks, _ = find_peaks(y, prominence=prominence)
             if len(peaks) < self.min_peaks:
                 continue

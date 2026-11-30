@@ -19,10 +19,10 @@ operand (`d Sum(a) = Sum(d a)`), so `sympy.diff` works on array expressions.
 
 from __future__ import annotations
 
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import scipy.integrate
 import sympy
 
 if TYPE_CHECKING:
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ARRAY_FNS",
+    "is_array_fn",
     "ARRAY_NODE_TYPES",
     "ArrayAt",
     "ArrayIndex",
@@ -237,20 +238,43 @@ ARRAY_FNS: dict[
     np.amax: _reduction(ArrayMaxOf),
     np.min: _reduction(ArrayMinOf),
     np.amin: _reduction(ArrayMinOf),
-    scipy.integrate.simpson: _simpson,
 }
+
+
+def _array_fn_handler(
+    py_fn: Callable,
+) -> Callable[[list[sympy.Expr], dict[str, sympy.Expr]], sympy.Expr | None] | None:
+    if (handle := ARRAY_FNS.get(py_fn)) is not None:
+        return handle
+    # scipy is imported lazily (its import is costly), so `simpson` can only be
+    # the callee if whoever wrote the call already imported scipy.integrate
+    integrate = sys.modules.get("scipy.integrate")
+    if integrate is not None and py_fn is integrate.simpson:
+        return _simpson
+    return None
+
+
+def is_array_fn(py_fn: Callable) -> bool:
+    """Whether calls of `py_fn` parse into array nodes."""
+    return _array_fn_handler(py_fn) is not None
 
 
 def array_fn_from_call(
     py_fn: Callable, args: list[sympy.Expr], kwargs: dict[str, sympy.Expr]
 ) -> sympy.Expr | None:
     """The array-node expression for a call of `py_fn`, or None if it isn't one (or its arguments aren't supported)."""
-    if (handle := ARRAY_FNS.get(py_fn)) is None:
+    if (handle := _array_fn_handler(py_fn)) is None:
         return None
     return handle(args, kwargs)
 
 
 # sympy stand-in -> its numpy/scipy kernel, matching the `_pythoncode` printers above
+def _simpson_kernel(y: Any, x: Any) -> Any:
+    import scipy.integrate  # noqa: PLC0415 (costly, only needed here)
+
+    return scipy.integrate.simpson(y, x=x)
+
+
 _ARRAY_KERNELS: dict[type, Callable[..., Any]] = {
     ArraySum: np.sum,
     ArrayMean: np.mean,
@@ -262,7 +286,7 @@ _ARRAY_KERNELS: dict[type, Callable[..., Any]] = {
     ArrayAt: lambda a, t, times: np.asarray(a)[
         np.argmin(np.abs(np.asarray(times) - t))
     ],
-    ArraySimpson: lambda y, x: scipy.integrate.simpson(y, x=x),
+    ArraySimpson: _simpson_kernel,
 }
 
 
@@ -296,7 +320,7 @@ def _evaluate(expr: sympy.Basic, data: Mapping[str, Any]) -> Any:
 def simpson_weights(x: Any) -> np.ndarray:
     """Weights w with `simpson(y, x=x) == w @ y` for every y (Simpson's rule is linear in y)."""
     x = np.asarray(x, dtype=float)
-    return np.asarray(scipy.integrate.simpson(np.eye(len(x)), x=x), dtype=float)
+    return np.asarray(_simpson_kernel(np.eye(len(x)), x), dtype=float)
 
 
 def constant_value(expr: sympy.Basic, data: Mapping[str, Any], where: str) -> Any:

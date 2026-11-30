@@ -8,16 +8,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
-from scipy.optimize import (
-    BFGS,
-    basinhopping,
-    differential_evolution,
-    direct,
-    dual_annealing,
-    least_squares,
-    minimize,
-    shgo,
-)
 
 from mxlpy.types import Array, FitFailure, Result
 
@@ -166,6 +156,8 @@ class _FiniteResidual:
         if method in _HESSIAN_REQUIRED:
             msg = f"Only the rmse and mean_squared losses have a Gauss-Newton Hessian, use method='trust-constr' instead of {method!r} for others"
             raise ValueError(msg)
+        from scipy.optimize import BFGS  # noqa: PLC0415
+
         return BFGS() if method == "trust-constr" else None
 
 
@@ -242,6 +234,8 @@ class LocalScipyMinimizer(AbstractMinimizer):
             LOGGER.debug("The trust-exact method ignores bounds")
             kwargs = {}
 
+        from scipy.optimize import minimize  # noqa: PLC0415
+
         res: OptimizeResult = minimize(
             res_fn,
             x0=x0,
@@ -303,6 +297,14 @@ class GlobalScipyMinimizer(AbstractMinimizer):
         res_fn = _FiniteResidual(residual_fn, list(p0))
         # The global methods need finite (low, high) pairs in parameter order
         bounds_seq = [bounds.get(name, _DEFAULT_BOUNDS) for name in p0]
+
+        from scipy.optimize import (  # noqa: PLC0415
+            basinhopping,
+            differential_evolution,
+            direct,
+            dual_annealing,
+            shgo,
+        )
 
         if self.method == "basinhopping":
             res = basinhopping(
@@ -445,6 +447,8 @@ class LeastSquaresMinimizer(AbstractMinimizer):
         # Like L-BFGS-B, start from the closest feasible point
         x0 = np.clip(np.array(list(p0.values()), dtype=float), lb, ub)
         try:
+            from scipy.optimize import least_squares  # noqa: PLC0415
+
             res = least_squares(
                 fun,
                 x0=x0,
