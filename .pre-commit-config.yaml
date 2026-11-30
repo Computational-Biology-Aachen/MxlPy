@@ -28,9 +28,9 @@ repos:
       - id: sort-all
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.6
+    rev: v0.17.6
     hooks:
-      - id: ruff
+      - id: ruff-check
         types_or: [python, pyi] # don't fix notebooks
         args: [--fix]
       - id: ruff-format
