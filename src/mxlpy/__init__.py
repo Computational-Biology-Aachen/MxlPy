@@ -78,6 +78,7 @@ if TYPE_CHECKING:
 
 # dsl imported after fns and model to avoid circular-import ordering issues
 from . import dsl, fns, runners
+from ._hidden_states import NNActivation
 from ._kinetic_builder import KineticModelBuilder
 from ._ode_builder import OdeModelBuilder
 from ._steady_state_builder import SteadyStateModelBuilder
@@ -188,6 +189,7 @@ __all__ = [
     "LinearLabelMapper",
     "MinimizerProtocol",
     "Model",
+    "NNActivation",
     "Native",
     "OdeModelBuilder",
     "OdeRunner",

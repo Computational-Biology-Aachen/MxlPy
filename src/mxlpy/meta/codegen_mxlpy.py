@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import sympy
+
 from mxlpy.meta.source_tools import fn_to_source
 from mxlpy.types import (
     Derived,
@@ -30,7 +32,7 @@ from mxlpy.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mxlpy._hidden_states import HiddenStates
+    from mxlpy._hidden_states import HiddenStates, NNLayer
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.surrogates.abstract import SurrogateProtocol
 
@@ -330,6 +332,17 @@ def _mechanism_source(k: str, mechanism: Mechanism, *, ctx: Context) -> str:
     return _handle_fn_source(f"{k}_mechanism", mechanism.fn, ctx=ctx)
 
 
+def _activation_source(layer: NNLayer, *, ctx: Context) -> str:
+    """A named activation, or a custom one as `NNActivation`."""
+    if layer.expression is None:
+        return repr(layer.activation)
+    ctx.mxlpy_imports.add("NNActivation")
+    expr = str(layer.expression)
+    if sympy.sympify(expr) != layer.expression:
+        expr = sympy.srepr(layer.expression)
+    return f"NNActivation({layer.activation!r}, {expr!r})"
+
+
 def _codegen_hidden_states(k: str, block: HiddenStates, *, ctx: Context) -> str:
     """`add_hidden_states` with the block's structure, then its values as literals.
 
@@ -337,18 +350,6 @@ def _codegen_hidden_states(k: str, block: HiddenStates, *, ctx: Context) -> str:
     block's identity (e.g. for `.mxl.json`).
     """
     *hidden, output = block.layers
-    activations = {layer.activation for layer in hidden}
-    if (
-        any(layer.expression is not None for layer in block.layers)
-        or len(activations) > 1
-        or output.activation is not None
-    ):
-        msg = (
-            f"Hidden-state block {k!r}: only blocks with one activation (named "
-            "or linear) for all hidden layers and a linear output layer can be "
-            "generated as code, save the model with mxlpy.save instead"
-        )
-        raise NotImplementedError(msg)
     s = f"{ctx.space}  "
     args = [
         repr(k),
@@ -357,8 +358,13 @@ def _codegen_hidden_states(k: str, block: HiddenStates, *, ctx: Context) -> str:
         f"mechanism={_mechanism_source(k, block.mechanism, ctx=ctx)}",
         f"layers={tuple(layer.width for layer in hidden)!r}",
     ]
-    if activations:
-        args.append(f"activation={activations.pop()!r}")
+    activations = [_activation_source(layer, ctx=ctx) for layer in hidden]
+    if len(set(activations)) == 1:
+        args.append(f"activation={activations[0]}")
+    elif activations:
+        args.append(f"activation=[{', '.join(activations)}]")
+    if output.activation is not None:
+        args.append(f"output_activation={_activation_source(output, ctx=ctx)}")
     args.append(f"inputs={block.inputs!r}")
     if scales := {
         i: float(v)

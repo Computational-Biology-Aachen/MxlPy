@@ -31,7 +31,13 @@ import numpy as np
 import pandas as pd
 import sympy
 
-from mxlpy._hidden_states import ACTIVATIONS, HiddenStates, NNLayer, init_hidden_states
+from mxlpy._hidden_states import (
+    ACTIVATIONS,
+    HiddenStates,
+    NNActivation,
+    NNLayer,
+    init_hidden_states,
+)
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
@@ -976,13 +982,7 @@ def _block_from_mxl_json(
             layers.append(NNLayer(int(layer["width"])))
             continue
         expr = mathml_to_sympy(mml.node_from_dict(act["expression"]))
-        known = (
-            act["name"] in ACTIVATIONS
-            and sympy.simplify(expr - ACTIVATIONS[act["name"]](_X)) == 0
-        )
-        layers.append(
-            NNLayer(int(layer["width"]), act["name"], None if known else expr)
-        )
+        layers.append(NNLayer.of(int(layer["width"]), NNActivation(act["name"], expr)))
     n_hidden = int(block.get("hidden_states", 0))
     inputs = list(block["inputs"])
     targets = list(block["targets"])

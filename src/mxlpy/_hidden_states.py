@@ -53,6 +53,7 @@ __all__ = [
     "HiddenStatesMixin",
     "HiddenStatesSummary",
     "LoweredHiddenStates",
+    "NNActivation",
     "NNLayer",
     "WEIGHT_WARNING_THRESHOLD",
 ]
@@ -72,12 +73,47 @@ def _softplus(x: sympy.Expr) -> sympy.Expr:
     )
 
 
+_X = sympy.Symbol("x")
+
 ACTIVATIONS: dict[str, Callable[[sympy.Expr], sympy.Expr]] = {
     "tanh": lambda x: cast(sympy.Expr, sympy.tanh(x)),
     "softplus": _softplus,
     "sigmoid": lambda x: cast(sympy.Expr, 1 / (1 + sympy.exp(-x))),
     "relu": lambda x: cast(sympy.Expr, sympy.Max(x, 0)),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class NNActivation:
+    """A named activation with its definition over the symbol `x`.
+
+    For activations not in `ACTIVATIONS` (mxl-schemas `nnActivation`).
+
+    Examples
+    --------
+        >>> NNActivation("swish", "x / (1 + exp(-x))")
+
+    Attributes
+    ----------
+    name
+        Name of the activation
+    expression
+        The activation over the symbol `x`, a sympy expression or a string
+        `sympy.sympify` parses
+
+    """
+
+    name: str
+    expression: sympy.Expr | str
+
+    def expr(self) -> sympy.Expr:
+        """The expression as sympy."""
+        if isinstance(self.expression, str):
+            return cast(sympy.Expr, sympy.sympify(self.expression))
+        return self.expression
+
+
+type ActivationLike = Activation | NNActivation
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,8 +141,24 @@ class NNLayer:
         if self.activation is None:
             return x
         if self.expression is not None:
-            return cast(sympy.Expr, self.expression.xreplace({sympy.Symbol("x"): x}))
+            return cast(sympy.Expr, self.expression.xreplace({_X: x}))
         return ACTIVATIONS[self.activation](x)
+
+    @classmethod
+    def of(cls, width: int, activation: str | NNActivation | None) -> NNLayer:
+        """A layer with a named activation, or a custom one.
+
+        A custom activation equal to the named one in `ACTIVATIONS` is stored
+        by name only.
+        """
+        if not isinstance(activation, NNActivation):
+            return cls(width, activation)
+        expr = activation.expr()
+        if (fn := ACTIVATIONS.get(activation.name)) is not None and (
+            sympy.simplify(expr - fn(_X)) == 0
+        ):
+            return cls(width, activation.name)
+        return cls(width, activation.name, expr)
 
 
 @dataclass(slots=True)
@@ -503,7 +555,8 @@ class HiddenStatesMixin:
         targets: list[str],
         mechanism: MechanismLike | Mechanism,
         layers: Iterable[int] = (8,),
-        activation: Activation | None = "tanh",
+        activation: ActivationLike | Sequence[ActivationLike | None] | None = "tanh",
+        output_activation: ActivationLike | None = None,
         inputs: list[str] | None = None,
         input_scales: Mapping[str, float] | None = None,
         scale: str | None = None,
@@ -546,8 +599,11 @@ class HiddenStatesMixin:
             Widths of the hidden layers of `nn_h`
         activation
             Activation of the hidden layers, `"tanh"`, `"softplus"`,
-            `"sigmoid"`, `"relu"` or None for linear ones (as in mxlweb's
-            `nn_blocks`). The output layer is linear.
+            `"sigmoid"`, `"relu"`, a custom `NNActivation` or None for linear
+            ones (as in mxlweb's `nn_blocks`). A list gives one activation per
+            hidden layer.
+        output_activation
+            Activation of the output layer, None for a linear one
         inputs
             Names `nn_h` reads besides the hidden states, all variables by
             default
@@ -577,9 +633,22 @@ class HiddenStatesMixin:
         if any(i < 1 for i in widths):
             msg = f"Hidden states {name!r}: layer widths must be at least 1"
             raise ValueError(msg)
-        if activation is not None and activation not in ACTIVATIONS:
-            msg = f"Hidden states {name!r}: unknown activation {activation!r}, use one of {sorted(ACTIVATIONS)}"
+        activations: list[ActivationLike | None] = (
+            [activation] * len(widths)
+            if activation is None or isinstance(activation, str | NNActivation)
+            else list(activation)
+        )
+        if len(activations) != len(widths):
+            msg = f"Hidden states {name!r}: {len(activations)} activations for {len(widths)} hidden layers"
             raise ValueError(msg)
+        for act in (*activations, output_activation):
+            if (
+                act is not None
+                and not isinstance(act, NNActivation)
+                and act not in ACTIVATIONS
+            ):
+                msg = f"Hidden states {name!r}: unknown activation {act!r}, use one of {sorted(ACTIVATIONS)} or an NNActivation"
+                raise ValueError(msg)
         if not targets:
             msg = f"Hidden states {name!r}: at least one target is required"
             raise ValueError(msg)
@@ -600,8 +669,8 @@ class HiddenStatesMixin:
             raise KeyError(msg)
         block = init_hidden_states(
             n_hidden=n_hidden,
-            layers=[NNLayer(w, activation) for w in widths]
-            + [NNLayer(n_hidden or len(targets))],
+            layers=[NNLayer.of(w, a) for w, a in zip(widths, activations, strict=True)]
+            + [NNLayer.of(n_hidden or len(targets), output_activation)],
             inputs=inputs,
             input_scales=np.array([float(scales.get(i, 1.0)) for i in inputs]),
             targets=list(targets),

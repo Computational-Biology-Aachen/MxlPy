@@ -9,9 +9,11 @@ import re
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from mxlpy import KineticModelBuilder, OdeModelBuilder, Simulator, fns
+import mxlpy
+from mxlpy import KineticModelBuilder, NNActivation, OdeModelBuilder, Simulator, fns
 from mxlpy.meta import (
     generate_latex_diff,
     generate_latex_document,
@@ -27,6 +29,7 @@ from mxlpy.types import InitialAssignment
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 T = np.linspace(0, 4, 9)
 
@@ -194,12 +197,66 @@ def test_mxlpy_code_readout_after_block() -> None:
     _assert_same(model, _round_trip(model))
 
 
-def test_mxlpy_code_rejects_unsupported_layers() -> None:
-    model = _block((3, 2), "additive", ["S"])
-    block = model.get_raw_hidden_states(as_copy=False)["aug"]
-    block.layers[0] = type(block.layers[0])(3, "tanh")
-    with pytest.raises(NotImplementedError, match="one activation"):
-        generate_mxlpy_code(model)
+def test_mxlpy_code_round_trips_per_layer_and_output_activations() -> None:
+    model = _model().add_hidden_states(
+        "aug",
+        n_hidden=0,
+        layers=(3, 2),
+        targets=["S", "P"],
+        mechanism="additive",
+        activation=["tanh", NNActivation("swish", "x / (1 + exp(-x))")],
+        output_activation="softplus",
+        init_scale=0.5,
+    )
+    source = generate_mxlpy_code(model)
+    assert "activation=['tanh', NNActivation('swish', " in source
+    assert "output_activation='softplus'" in source
+    _assert_same(model, _round_trip(model))
+
+
+def test_mxlpy_code_round_trips_block_from_mxl_json(tmp_path: Path) -> None:
+    """Per-layer, custom and output activations loaded from `.mxl.json`."""
+    model = _model().add_hidden_states(
+        "aug",
+        n_hidden=2,
+        layers=(3, 2),
+        targets=["v1", "v2"],
+        mechanism="relative",
+        activation=[NNActivation("swish", "x / (1 + exp(-x))"), None],
+        output_activation=NNActivation("sigmoid", "1 / (1 + exp(-x))"),
+        init_scale=0.5,
+    )
+    path = tmp_path / "m.mxl.json"
+    mxlpy.save(model, path)
+    loaded = mxlpy.load(path)
+    assert isinstance(loaded, KineticModelBuilder)
+    layers = loaded.get_raw_hidden_states()["aug"].layers
+    assert [layer.activation for layer in layers] == ["swish", None, "sigmoid"]
+    assert layers[0].expression is not None
+    assert layers[2].expression is None  # recognised as the named sigmoid
+    copy = _round_trip(loaded)
+    _assert_same(loaded, copy)
+    state = {k: 0.7 + 0.1 * i for i, k in enumerate(loaded.get_variable_names())}
+    pd.testing.assert_series_equal(
+        copy.get_right_hand_side(state), loaded.get_right_hand_side(state)
+    )
+    summary = copy.get_raw_hidden_states()["aug"].summary("aug")
+    assert summary.activations == ["swish", None, "sigmoid"]
+    tex = generate_model_code_latex(loaded).full()
+    _assert_balanced(tex)
+    assert "Activations & swish, linear, sigmoid" in tex
+
+
+def test_block_rejects_wrong_number_of_activations() -> None:
+    with pytest.raises(ValueError, match="1 activations for 2 hidden layers"):
+        _model().add_hidden_states(
+            "aug",
+            n_hidden=1,
+            layers=(3, 2),
+            targets=["S"],
+            mechanism="additive",
+            activation=["tanh"],
+        )
 
 
 ###############################################################################
