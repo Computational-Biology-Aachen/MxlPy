@@ -282,6 +282,41 @@ def checked_entries(got: Array, expected: Array, *, strict: bool) -> NDArray[np.
     return mask if strict else mask & np.isfinite(got)
 
 
+def central_differences(
+    f: Callable[[Array, Array], Array], y: Array, pars: Array, columns: list[int]
+) -> Array:
+    """Central differences of `f(y, pars)` w.r.t. `z = (y, pars)`.
+
+    One column per index into `z`, with value-relative steps (`check_step`).
+    """
+    n = len(y)
+    z = np.concatenate([y, pars])
+    out = []
+    for j in columns:
+        h = check_step(float(z[j]))
+        dz = np.zeros_like(z)
+        dz[j] = h
+        up, down = z + dz, z - dz
+        out.append((f(up[:n], up[n:]) - f(down[:n], down[n:])) / (2 * h))
+    return np.stack(out, axis=-1)
+
+
+def derivatives_agree(
+    got: Array, expected: Array, *, strict: bool, rtol: float
+) -> bool | None:
+    """Whether compiled derivatives match central differences, None if none compare.
+
+    Compares the entries `checked_entries` selects, with an absolute tolerance
+    relative to the largest expected value.
+    """
+    mask = checked_entries(got, expected, strict=strict)
+    if not mask.any():
+        return None
+    got, expected = got[mask], expected[mask]
+    atol = rtol * max(1.0, float(np.abs(expected).max()))
+    return bool(np.allclose(got, expected, rtol=rtol, atol=atol))
+
+
 def _check_jacobian(
     jac: _Compiled,
     rhs: _Compiled,

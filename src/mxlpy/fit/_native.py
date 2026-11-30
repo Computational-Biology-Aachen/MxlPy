@@ -108,23 +108,38 @@ def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
 def _check_tangents(
     compiled: Any, plain: Any, low: Lowered, *, theta: list[int], pars: Array, y0: Array
 ) -> None:
-    """Compare the compiled sensitivities with central differences of the model."""
+    """Compare the compiled sensitivities with central differences of the model.
+
+    Like the adjoint check: at the model's parameters, at y0 every entry the
+    differences can evaluate must agree, at random states around y0 the
+    finite ones. The expected tangent `J s_j + df/dp_k` uses value-relative
+    steps per state and parameter.
+    """
+    from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        central_differences,
+        check_states,
+        derivatives_agree,
+    )
+
     rng = np.random.default_rng(0)
     n, m = low.n, len(theta)
-    y = np.where(y0 != 0, y0, 1.0) * rng.uniform(0.5, 1.5, n)
-    s = rng.uniform(-1, 1, n * m)
-    out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
-    for j, k in enumerate(theta):
-        h = 1e-6 * max(1.0, float(np.abs(y).max()), abs(pars[k]))
-        e = np.zeros_like(pars)
-        e[k] = h
-        sj = s[j * n : (j + 1) * n]
-        up = plain.rhs(0.0, y + h * sj, pars + e)
-        down = plain.rhs(0.0, y - h * sj, pars - e)
-        fd = (up - down) / (2 * h)
-        got = out[n + j * n : n + (j + 1) * n]
-        scale = _CHECK_RTOL * max(1.0, float(np.abs(fd).max()))
-        if not np.allclose(got, fd, rtol=_CHECK_RTOL, atol=scale):
+    columns = [*range(n), *(n + k for k in theta)]
+    for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
+        s = rng.uniform(-1, 1, n * m)
+        out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
+        d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
+        # j-th tangent: J s_j + df/dp_k, parameter-major like the outputs
+        expected = np.concatenate(
+            [d[:, :n] @ s[j * n : (j + 1) * n] + d[:, n + j] for j in range(m)]
+        )
+        got = out[n : n + n * m]
+        agree = derivatives_agree(got, expected, strict=i == 0, rtol=_CHECK_RTOL)
+        if agree is None:
+            if i == 0:
+                msg = "compiled sensitivities can't be checked, the model isn't finite at y0"
+                raise _Unsupported(msg)
+            continue
+        if not agree:
             msg = "compiled sensitivities disagree with the model"
             raise _Unsupported(msg)
 
@@ -147,9 +162,9 @@ def _check_gradients(
     these functions have other numbers of outputs.
     """
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        central_differences,
         check_states,
-        check_step,
-        checked_entries,
+        derivatives_agree,
     )
 
     m = len(theta)
@@ -158,26 +173,16 @@ def _check_gradients(
     def derived(state: Array, parameters: Array) -> Array:
         return derived_fn.eval_rows(t, state[None, :], parameters, n_derived)[0]
 
+    columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 1, seed=1)):
         grads = gradient_fn.eval_rows(t, y[None, :], pars, n_derived * (n + m))[0]
+        fd = central_differences(derived, y, pars, columns)
         for col in range(n + m):
-            dy, dp = np.zeros(n), np.zeros_like(pars)
-            if col < n:
-                h = check_step(float(y[col]))
-                dy[col] = h
-            else:
-                k = theta[col - n]
-                h = check_step(float(pars[k]))
-                dp[k] = h
-            fd = (derived(y + dy, pars + dp) - derived(y - dy, pars - dp)) / (2 * h)
             # Per derived target: its derivatives along all n + m directions
             got = grads[col :: n + m]
-            mask = checked_entries(got, fd, strict=i == 0)
-            if mask.any() and not np.allclose(
-                got[mask],
-                fd[mask],
-                rtol=_CHECK_RTOL,
-                atol=_CHECK_RTOL * max(1.0, float(np.abs(fd[mask]).max())),
+            if (
+                derivatives_agree(got, fd[:, col], strict=i == 0, rtol=_CHECK_RTOL)
+                is False
             ):
                 msg = "compiled derived-target gradients disagree with the model"
                 raise _Unsupported(msg)
