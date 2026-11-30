@@ -94,3 +94,18 @@ def test_diffrax_simulate_protocol_time_course() -> None:
     pd.testing.assert_index_equal(variables.index, expected.index)
     np.testing.assert_allclose(variables.to_numpy(), expected.to_numpy(), rtol=RTOL)
 
+
+def test_diffrax_steady_state_after_protocol() -> None:
+    def steady_state(integrator: type) -> pd.DataFrame:
+        return (
+            Simulator(get_model(), integrator=integrator)
+            .simulate_protocol(PROTOCOL)
+            .simulate_to_steady_state()
+            .get_result()
+            .unwrap_or_err()
+            .variables
+        )
+
+    np.testing.assert_allclose(
+        steady_state(Diffrax).iloc[-1], steady_state(Scipy).iloc[-1], atol=1e-6
+    )

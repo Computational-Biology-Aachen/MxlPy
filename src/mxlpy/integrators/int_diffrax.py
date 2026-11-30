@@ -169,6 +169,8 @@ class Diffrax(AbstractIntegrator):
             Tuple containing the final time point and the integrated values at steady state.
 
         """
+        # Like the other integrators, search from the initial state
+        self.reset()
         t_start = 0.0
         for t_end in np.geomspace(1000, t_max, 3):
             res = self.integrate_time_course(
