@@ -176,29 +176,13 @@ def test_mxlpy_code_round_trips_linear_hidden_layers() -> None:
     _assert_same(model, copy)
 
 
-def test_mxlpy_code_orders_blocks_and_readouts() -> None:
-    model = (
-        _model()
-        .add_readout("r", fns.twice, args=["S"])
-        .add_hidden_states(
-            "aug",
-            n_hidden=1,
-            targets=["S"],
-            mechanism="additive",
-            inputs=["S", "r"],
-            init_scale=0.5,
+def test_block_rejects_readout_inputs() -> None:
+    model = _model().add_readout("r", fns.twice, args=["S"])
+    with pytest.raises(ValueError, match="readouts \\['r'\\] can't be inputs"):
+        model.add_hidden_states(
+            "aug", n_hidden=1, targets=["S"], mechanism="additive", inputs=["S", "r"]
         )
-        .add_readout("r_aug", fns.twice, args=["aug_S"])
-    )
-    source = generate_mxlpy_code(model)
-    assert (
-        source.index("'r',")
-        < source.index("add_hidden_states(")
-        < source.index("'r_aug'")
-    )
-    copy = _round_trip(model)
-    assert copy.get_readout_names() == model.get_readout_names()
-    assert copy.get_raw_hidden_states()["aug"].inputs == ["S", "r"]
+    assert model.get_hidden_state_names() == []
 
 
 def test_mxlpy_code_readout_after_block() -> None:

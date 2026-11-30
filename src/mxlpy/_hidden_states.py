@@ -589,9 +589,7 @@ class HiddenStatesMixin:
         for target in targets:
             self._check_term_target(name, target)
         inputs = self._user_variable_names() if inputs is None else list(inputs)
-        if unknown := [i for i in inputs if i not in self._ids and i != "time"]:
-            msg = f"Hidden states {name!r}: unknown inputs {unknown}"
-            raise KeyError(msg)
+        self._check_block_inputs(name, inputs)
         scales = {} if input_scales is None else dict(input_scales)
         if unknown := sorted(set(scales) - set(inputs)):
             msg = f"Hidden states {name!r}: scales for unknown inputs {unknown}"
@@ -624,6 +622,19 @@ class HiddenStatesMixin:
             )
         return self._add_block(name, block)
 
+    def _check_block_inputs(self, name: str, inputs: list[str]) -> None:
+        """Inputs must exist and be part of the model, not readouts."""
+        if unknown := [i for i in inputs if i not in self._ids and i != "time"]:
+            msg = f"Hidden states {name!r}: unknown inputs {unknown}"
+            raise KeyError(msg)
+        readouts = getattr(self, "_readouts", {})
+        if outputs := [i for i in inputs if i in readouts]:
+            msg = (
+                f"Hidden states {name!r}: readouts {outputs} can't be inputs, "
+                "they are outputs only; use a derived value instead"
+            )
+            raise ValueError(msg)
+
     def _add_block(self, name: str, block: HiddenStates) -> Self:
         """Add a block as is, e.g. a copy or one read from a file."""
         if len(set(block.targets)) != len(block.targets):
@@ -631,9 +642,7 @@ class HiddenStatesMixin:
             raise ValueError(msg)
         for target in block.targets:
             self._check_term_target(name, target)
-        if unknown := [i for i in block.inputs if i not in self._ids and i != "time"]:
-            msg = f"Hidden states {name!r}: unknown inputs {unknown}"
-            raise KeyError(msg)
+        self._check_block_inputs(name, block.inputs)
         _check_scales(name, dict(zip(block.inputs, block.input_scales, strict=True)))
         _check_scales(name, dict(zip(block.targets, block.output_scales, strict=True)))
         self._insert_block_ids(name, block)
