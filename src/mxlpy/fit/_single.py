@@ -56,16 +56,16 @@ from mxlpy.types import Result
 __all__ = ["loss_gradient", "protocol_time_course", "steady_state", "time_course"]
 
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 
-def _check_y0(model: _Model, y0: dict[str, float] | None) -> None:
+def _check_y0(model: AnyModel, y0: dict[str, float] | None) -> None:
     if y0 is not None and isinstance(model, SteadyStateModelBuilder):
         msg = "A SteadyStateModelBuilder has no variables, so y0 doesn't apply"
         raise TypeError(msg)
 
 
-def _minimize[M: _Model](
+def _minimize[M: AnyModel](
     settings: _Settings[M],
     *,
     p0: dict[str, float],
@@ -194,7 +194,7 @@ def steady_state(
 ) -> Result[Fit[SteadyStateModelBuilder]]: ...
 
 
-def steady_state[M: _Model](
+def steady_state[M: AnyModel](
     model: M,
     *,
     p0: dict[str, float],
@@ -293,7 +293,7 @@ def steady_state[M: _Model](
     )
 
 
-def _steady_state[M: _Model](
+def _steady_state[M: AnyModel](
     model: M,
     *,
     p0: dict[str, float],
@@ -574,7 +574,7 @@ def protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
 
 
 def _fit_data(
-    model: _Model,
+    model: AnyModel,
     data: pd.Series | pd.DataFrame,
     protocol: pd.DataFrame | None,
     **kwargs: Any,
@@ -599,7 +599,7 @@ def _residual_for(
 
 
 def _settings_for(
-    model: _Model,
+    model: AnyModel,
     data: pd.Series | pd.DataFrame,
     protocol: pd.DataFrame | None,
     *,
@@ -632,7 +632,7 @@ def _settings_for(
 
 
 def loss_gradient(
-    model: _Model,
+    model: AnyModel,
     data: pd.Series | pd.DataFrame,
     parameters: dict[str, float],
     *,

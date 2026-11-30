@@ -23,11 +23,10 @@ from mxlpy.simulator import Simulator
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.fit._gradient import Transform
     from mxlpy.lab.runtime import RuntimeModel
     from mxlpy.lab.store import RunStore
+    from mxlpy.types import DynamicModel
 
 __all__ = [
     "STEPS",
@@ -43,7 +42,6 @@ __all__ = [
     "step_status",
 ]
 
-type Model = KineticModelBuilder | OdeModelBuilder
 
 type StepName = Literal[
     "setup", "parameters", "fit", "diagnose", "identifiability", "uncertainty"
@@ -439,7 +437,7 @@ class Current:
 
     """
 
-    model: Model
+    model: DynamicModel
     conditions: dict[str, fit.Condition]
     estimates: dict[str, float]
     runner: Any
@@ -540,7 +538,7 @@ class LabState:
 
     """
 
-    model: Model
+    model: DynamicModel
     conditions: dict[str, fit.Condition]
     config: LabConfig
     runner: Any
@@ -606,8 +604,8 @@ def simulate_conditions(
 
 
 def condition_model(
-    model: Model, cond: fit.Condition, values: Mapping[str, float]
-) -> Model:
+    model: DynamicModel, cond: fit.Condition, values: Mapping[str, float]
+) -> DynamicModel:
     """A copy of `model` with `values` and the settings of a data set."""
     out = deepcopy(model)
     variables = (

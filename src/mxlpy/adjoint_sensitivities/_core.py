@@ -42,14 +42,9 @@ from mxlpy.types import Result
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.integrators import IntegratorType
     from mxlpy.symbolic.jacobian import CompiledVjp
-    from mxlpy.types import Array, ArrayLike, DerivativeMethod, Rhs
-
-    type _Model = KineticModelBuilder | OdeModelBuilder
-
+    from mxlpy.types import Array, ArrayLike, DerivativeMethod, DynamicModel, Rhs
 __all__ = [
     "ADJOINT_THRESHOLD",
     "PROTOCOL_ADJOINT_THRESHOLD",
@@ -261,7 +256,7 @@ class _Segment:
 
 
 @contextlib.contextmanager
-def _overridden(model: _Model, overrides: dict[str, float]) -> Iterator[None]:
+def _overridden(model: DynamicModel, overrides: dict[str, float]) -> Iterator[None]:
     """Apply parameter overrides, restoring the previous values afterwards."""
     if not overrides:
         yield
@@ -276,7 +271,7 @@ def _overridden(model: _Model, overrides: dict[str, float]) -> Iterator[None]:
 
 
 def _segments(
-    model: _Model,
+    model: DynamicModel,
     protocol: pd.DataFrame | None,
     end: float,
     constant_names: list[str],
@@ -320,7 +315,7 @@ def _segments(
 
 @dataclass
 class _Problem:
-    model: _Model
+    model: DynamicModel
     integrator: IntegratorType
     backward_integrator: IntegratorType
     segments: list[_Segment]
@@ -579,13 +574,13 @@ def _scaled(cotangents: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     return cotangents / scale, scale
 
 
-def _x0(model: _Model, y0: dict[str, float] | None) -> Array:
+def _x0(model: DynamicModel, y0: dict[str, float] | None) -> Array:
     start = model.get_initial_conditions() if y0 is None else y0
     return np.array([start[k] for k in model.get_variable_names()], dtype=float)
 
 
 def _discrete_pullback(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],
@@ -644,7 +639,7 @@ def _discrete_pullback(
 
 
 def _continuous_pullback(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],
@@ -693,7 +688,7 @@ def _continuous_pullback(
 
 
 def _compiled_continuous(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],
@@ -756,7 +751,7 @@ def _compiled_continuous(
 
 
 def _python_continuous(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],
@@ -939,7 +934,7 @@ def _sensitivity_pullback(
 ###############################################################################
 
 
-def _check_columns(model: _Model, columns: list[str]) -> None:
+def _check_columns(model: DynamicModel, columns: list[str]) -> None:
     variables = set(model.get_variable_names())
     if all(c in variables for c in columns):
         # The output names cost an evaluation of the model
@@ -997,7 +992,7 @@ def _check_times(times: Array) -> None:
 
 
 def uses_adjoint(
-    model: _Model,
+    model: DynamicModel,
     n_wrt: int,
     integrator: IntegratorType | None = None,
     *,
@@ -1024,7 +1019,7 @@ def uses_adjoint(
 
 def _candidates(
     method: DerivativeMethod,
-    model: _Model,
+    model: DynamicModel,
     n_wrt: int,
     integrator: IntegratorType,
     *,
@@ -1068,7 +1063,7 @@ def _candidates(
 
 
 def time_course_pullback(
-    model: _Model,
+    model: DynamicModel,
     time_points: ArrayLike,
     wrt: list[str],
     *,
@@ -1140,7 +1135,7 @@ def time_course_pullback(
 
 
 def protocol_time_course_pullback(
-    model: _Model,
+    model: DynamicModel,
     protocol: pd.DataFrame,
     time_points: ArrayLike,
     wrt: list[str],
@@ -1221,7 +1216,7 @@ def protocol_time_course_pullback(
 
 
 def _time_course_pullback(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     wrt: list[str],
     *,
@@ -1273,7 +1268,7 @@ def _time_course_pullback(
 
 def _build(
     method: _Method,
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],
@@ -1333,7 +1328,7 @@ def _build(
     return Result(_sensitivity_pullback(sens, columns, wrt))
 
 
-def _check_protocol(model: _Model, protocol: pd.DataFrame) -> None:
+def _check_protocol(model: DynamicModel, protocol: pd.DataFrame) -> None:
     """Raise if initial assignments depend on parameters the protocol sets.
 
     Their chain-rule factors would then differ between the steps.
@@ -1348,7 +1343,7 @@ def _check_protocol(model: _Model, protocol: pd.DataFrame) -> None:
 
 
 def _protocol_finite_difference(
-    model: _Model,
+    model: DynamicModel,
     protocol: pd.DataFrame,
     times: Array,
     columns: list[str],
@@ -1393,7 +1388,7 @@ def _protocol_finite_difference(
 
 
 def time_course(
-    model: _Model,
+    model: DynamicModel,
     cotangents: pd.DataFrame,
     wrt: list[str],
     *,
@@ -1452,7 +1447,7 @@ def time_course(
 
 
 def protocol_time_course(
-    model: _Model,
+    model: DynamicModel,
     protocol: pd.DataFrame,
     cotangents: pd.DataFrame,
     wrt: list[str],
@@ -1521,7 +1516,7 @@ def protocol_time_course(
 
 
 def steady_state_pullback(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     *,
     columns: list[str] | None = None,
@@ -1614,7 +1609,7 @@ def steady_state_pullback(
 
 
 def steady_state(
-    model: _Model,
+    model: DynamicModel,
     cotangents: pd.Series,
     wrt: list[str],
     *,
@@ -1680,7 +1675,7 @@ def steady_state(
 
 
 def _adjoint_steady_state(
-    model: _Model,
+    model: DynamicModel,
     columns: list[str],
     wrt: list[str],
     *,

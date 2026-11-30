@@ -31,14 +31,12 @@ from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
 from mxlpy.parallel import parallelise
 from mxlpy.runners import DynamicRunner, SteadyStateRunner
 from mxlpy.simulator import _normalise_protocol_index
-from mxlpy.types import Result
-
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel, Result
 
 __all__ = ["group_protocol_time_course", "group_steady_state", "group_time_course"]
 
 
-def _wrap_steady_state[M: _Model](
+def _wrap_steady_state[M: AnyModel](
     task: tuple[Hashable, dict[str, float]],
     *,
     model: M,
@@ -165,7 +163,7 @@ def _iterrows(df: pd.DataFrame) -> Iterable[tuple[Hashable, dict[str, float]]]:
         yield cast(Hashable, name), cast(dict, val.to_dict())
 
 
-def _run_group[M: _Model](
+def _run_group[M: AnyModel](
     fn: Callable[[tuple[Hashable, dict[str, float]]], Result[Fit[M]]],
     p0: pd.DataFrame,
     *,
@@ -237,7 +235,7 @@ def group_steady_state(
 ) -> GroupFit[SteadyStateModelBuilder]: ...
 
 
-def group_steady_state[M: _Model](
+def group_steady_state[M: AnyModel](
     model: M,
     *,
     p0: pd.DataFrame,

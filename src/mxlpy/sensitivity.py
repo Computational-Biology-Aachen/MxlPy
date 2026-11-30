@@ -47,17 +47,14 @@ from SALib.sample.sobol import sample as _sobol_sample
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
-    from mxlpy._steady_state_builder import SteadyStateModelBuilder
-    from mxlpy.types import Array
+    from mxlpy.types import AnyModel, Array
 
 __all__ = ["OutputFn", "morris", "sobol"]
 
 _LOGGER = logging.getLogger(__name__)
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
-type OutputFn[M: _Model] = Callable[[M, pd.DataFrame], Array]
+
+type OutputFn[M: AnyModel] = Callable[[M, pd.DataFrame], Array]
 
 
 def _build_problem(param_bounds: Mapping[str, tuple[float, float]]) -> dict:
@@ -82,7 +79,7 @@ def _build_problem(param_bounds: Mapping[str, tuple[float, float]]) -> dict:
     }
 
 
-def _evaluate[M: _Model](
+def _evaluate[M: AnyModel](
     model: M,
     output: OutputFn[M],
     sample_matrix: Array,
@@ -121,7 +118,7 @@ def _evaluate[M: _Model](
     return y
 
 
-def morris[M: _Model](
+def morris[M: AnyModel](
     model: M,
     *,
     output: OutputFn[M],
@@ -199,7 +196,7 @@ def morris[M: _Model](
     return cast("pd.DataFrame", result.to_df())
 
 
-def sobol[M: _Model](
+def sobol[M: AnyModel](
     model: M,
     *,
     output: OutputFn[M],

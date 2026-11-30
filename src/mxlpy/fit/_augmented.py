@@ -51,8 +51,6 @@ from mxlpy.types import InitialAssignment, Result
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.distributions import Prior
     from mxlpy.fit.abstract import JointFit
     from mxlpy.integrators import IntegratorType
@@ -65,7 +63,7 @@ __all__ = [
     "augmented_time_course",
 ]
 
-type _Model = KineticModelBuilder | OdeModelBuilder
+from mxlpy.types import DynamicModel
 
 
 @dataclass(kw_only=True)
@@ -100,11 +98,11 @@ class AugmentedFit:
 
     """
 
-    model: _Model
+    model: DynamicModel
     best_pars: dict[str, float]
     loss: float
     stages: dict[str, JointFit]
-    models: dict[str, _Model]
+    models: dict[str, DynamicModel]
     predictions: dict[str, pd.DataFrame]
     residuals: dict[str, pd.DataFrame]
     correction: pd.DataFrame
@@ -123,7 +121,7 @@ def _rms(values: Any) -> float:
 
 
 def _simulate(
-    model: _Model,
+    model: DynamicModel,
     times: pd.Index,
     protocol: pd.DataFrame | None,
     integrator: IntegratorType | None,
@@ -138,13 +136,13 @@ def _simulate(
     return sim.get_result().unwrap_or_err()
 
 
-def _block_terms(model: _Model, blocks: Sequence[str]) -> list[str]:
+def _block_terms(model: DynamicModel, blocks: Sequence[str]) -> list[str]:
     """Names of the target terms of `blocks`."""
     raw = model.get_raw_hidden_states(as_copy=False)
     return [f"{b}_{t}" for b in blocks for t in raw[b].targets]
 
 
-def _condition_model(model: _Model, condition: Condition) -> _Model:
+def _condition_model(model: DynamicModel, condition: Condition) -> DynamicModel:
     """A copy of the model with the parameters and initial values of a condition."""
     part = deepcopy(model)
     if condition.parameters:
@@ -155,7 +153,7 @@ def _condition_model(model: _Model, condition: Condition) -> _Model:
 
 
 def _scale_blocks(
-    model: _Model,
+    model: DynamicModel,
     blocks: Sequence[str],
     conditions: Mapping[str, Condition],
     protocols: Mapping[str, pd.DataFrame],
@@ -218,7 +216,9 @@ def _scale_blocks(
     return scales
 
 
-def _local_h0(model: _Model, blocks: Sequence[str], name: str) -> dict[str, float]:
+def _local_h0(
+    model: DynamicModel, blocks: Sequence[str], name: str
+) -> dict[str, float]:
     """Make h(0) of `blocks` a parameter per data set, returns their values."""
     out: dict[str, float] = {}
     raw = model.get_raw_hidden_states(as_copy=False)
@@ -243,7 +243,7 @@ def _noise_of(
 
 
 def _augmented(
-    model: _Model,
+    model: DynamicModel,
     data: pd.DataFrame | Condition | Mapping[str, pd.DataFrame | Condition],
     protocol: pd.DataFrame | Mapping[str, pd.DataFrame] | None,
     *,
@@ -396,7 +396,7 @@ def _augmented(
     fitted = {k: float(values[k]) for k in [*p0, *weights]}
     model.update_addressable({k: v for k, v in fitted.items() if k not in states})
     model.update_variables({k: v for k, v in fitted.items() if k in states})
-    models: dict[str, _Model] = {}
+    models: dict[str, DynamicModel] = {}
     predictions: dict[str, pd.DataFrame] = {}
     residuals: dict[str, pd.DataFrame] = {}
     corrections = []
@@ -444,7 +444,7 @@ def _augmented(
 
 
 def augmented_time_course(
-    model: _Model,
+    model: DynamicModel,
     *,
     data: pd.DataFrame | Condition | Mapping[str, pd.DataFrame | Condition],
     p0: Mapping[str, float],
@@ -550,7 +550,7 @@ def augmented_time_course(
 
 
 def augmented_protocol_time_course(
-    model: _Model,
+    model: DynamicModel,
     *,
     data: pd.DataFrame | Condition | Mapping[str, pd.DataFrame | Condition],
     protocol: pd.DataFrame | Mapping[str, pd.DataFrame],

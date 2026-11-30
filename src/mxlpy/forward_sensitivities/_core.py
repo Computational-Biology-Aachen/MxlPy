@@ -34,9 +34,8 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.integrators import IntegratorType
-    from mxlpy.types import Array, ArrayLike, Rhs
+    from mxlpy.types import Array, ArrayLike, DynamicModel, Rhs
 
 __all__ = ["ForwardMethod", "ForwardSensitivities", "steady_state", "time_course"]
 
@@ -44,7 +43,6 @@ _LOGGER = logging.getLogger(__name__)
 _WARNED: set[str] = set()
 
 type ForwardMethod = Literal["auto", "forward", "finite_difference"]
-type _Model = KineticModelBuilder | OdeModelBuilder
 
 
 @dataclass(slots=True)
@@ -92,7 +90,7 @@ def _step(value: float, rel: float) -> float:
     return rel * abs(value) if value != 0 else rel
 
 
-def _values(model: _Model, variables: pd.DataFrame) -> pd.DataFrame:
+def _values(model: DynamicModel, variables: pd.DataFrame) -> pd.DataFrame:
     """Variables, derived quantities and reactions, excluding parameters."""
     if isinstance(model, KineticModelBuilder):
         return model.get_args_time_course(
@@ -127,7 +125,7 @@ def _select_times(time: Array, time_points: Array) -> NDArray[np.bool_]:
     )
 
 
-def _check_names(model: _Model, wrt: list[str]) -> tuple[list[str], list[str]]:
+def _check_names(model: DynamicModel, wrt: list[str]) -> tuple[list[str], list[str]]:
     """Split `wrt` into parameters and variables (initial values)."""
     _check_not_computed(model, wrt)
     variables = set(model.get_variable_names())
@@ -143,7 +141,7 @@ def _check_names(model: _Model, wrt: list[str]) -> tuple[list[str], list[str]]:
 
 
 def _parameter_fd(
-    model: _Model, parameter: str, displacement: float, read: Callable[[], Array]
+    model: DynamicModel, parameter: str, displacement: float, read: Callable[[], Array]
 ) -> Array:
     """Central difference of `read()` w.r.t. a parameter, restoring it after."""
     value = all_parameter_values(model)[parameter]
@@ -167,7 +165,7 @@ def _parameter_fd(
 class _Derivatives:
     """Evaluates the compiled derivatives for the current model parameters."""
 
-    model: _Model
+    model: DynamicModel
     compiled: CompiledDerivatives
     _cache: object = None
     _params: Array = field(default_factory=lambda: np.empty(0))
@@ -230,7 +228,7 @@ class _Setup:
     outputs: list[str]
 
 
-def _raw_initial_values(model: _Model) -> dict[str, float | InitialAssignment]:
+def _raw_initial_values(model: DynamicModel) -> dict[str, float | InitialAssignment]:
     """Initial values of all states, including those of hidden-state blocks."""
     hidden: dict[str, float | InitialAssignment] = {
         **model._hidden_state_initial_values(),  # noqa: SLF001
@@ -246,7 +244,7 @@ def _raw_initial_values(model: _Model) -> dict[str, float | InitialAssignment]:
     } | hidden
 
 
-def _initial_sources(model: _Model, *, y0_from_model: bool) -> set[str] | None:
+def _initial_sources(model: DynamicModel, *, y0_from_model: bool) -> set[str] | None:
     """Free parameters initial assignments depend on, None if unknown.
 
     Of parameters and, if the initial values come from the model, of
@@ -273,7 +271,7 @@ def _initial_sources(model: _Model, *, y0_from_model: bool) -> set[str] | None:
 
 
 def _chain_factors(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     *,
     y0_from_model: bool,
@@ -323,7 +321,7 @@ def _chain_factors(
 
 
 def _setup(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     outputs: list[str],
     *,
@@ -348,7 +346,7 @@ def _setup(
 class _AugmentedRhs:
     """Model rhs plus `dS/dt = J S + df/dtheta` for the flattened `S`."""
 
-    model: _Model
+    model: DynamicModel
     setup: _Setup
 
     def __post_init__(self) -> None:
@@ -407,7 +405,7 @@ def _assemble(
 
 
 def _forward_time_course(
-    model: _Model,
+    model: DynamicModel,
     time_points: Array,
     *,
     wrt: list[str],
@@ -444,7 +442,7 @@ def _forward_time_course(
 
 
 def _forward_steady_state(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     y0: dict[str, float],
     integrator: IntegratorType,
@@ -497,7 +495,7 @@ def _forward_steady_state(
 
 
 def _fd(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     y0: dict[str, float] | None,
     simulate: Callable[[dict[str, float]], Result[pd.DataFrame]],
@@ -549,7 +547,7 @@ def _fd(
     )
 
 
-def _raw_variables(model: _Model, sim: object) -> pd.DataFrame:
+def _raw_variables(model: DynamicModel, sim: object) -> pd.DataFrame:
     return sim.get_variables(  # type: ignore[attr-defined]
         include_derived_variables=False,
         include_surrogate_variables=False,
@@ -562,7 +560,7 @@ def _raw_variables(model: _Model, sim: object) -> pd.DataFrame:
 ###############################################################################
 
 
-def _output_names(model: _Model) -> list[str]:
+def _output_names(model: DynamicModel) -> list[str]:
     """Derived quantities and reactions sensitivities can be computed for."""
     names = model.get_variable_names()
     y0 = model.get_initial_conditions()
@@ -592,7 +590,7 @@ def _left_null_space(jac: Array) -> Array:
     return u[:, sv <= max(tol, 1e-12)].T
 
 
-def _unsupported(model: _Model, integrator: IntegratorType) -> str | None:
+def _unsupported(model: DynamicModel, integrator: IntegratorType) -> str | None:
     """Why the integrator can't solve the augmented system, if it can't."""
     base = _base_integrator(integrator)
     name = getattr(base, "__name__", type(base).__name__)
@@ -604,7 +602,7 @@ def _unsupported(model: _Model, integrator: IntegratorType) -> str | None:
 
 
 def _resolve(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     outputs: list[str] | None,
     integrator: IntegratorType,
@@ -648,7 +646,7 @@ def _resolve(
 
 
 def time_course(
-    model: _Model,
+    model: DynamicModel,
     time_points: ArrayLike,
     wrt: list[str],
     *,
@@ -739,7 +737,7 @@ def time_course(
 
 
 def steady_state(
-    model: _Model,
+    model: DynamicModel,
     wrt: list[str],
     *,
     y0: dict[str, float] | None = None,

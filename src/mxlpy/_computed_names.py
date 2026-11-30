@@ -16,16 +16,11 @@ from mxlpy.types import InitialAssignment
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
-    from mxlpy._steady_state_builder import SteadyStateModelBuilder
-
-    type _AnyModel = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
-
+    from mxlpy.types import AnyModel
 __all__: list[str] = []
 
 
-def _assigned_parameters(model: _AnyModel) -> list[str]:
+def _assigned_parameters(model: AnyModel) -> list[str]:
     """Parameters computed from other parameters by an initial assignment."""
     return [
         k
@@ -34,13 +29,13 @@ def _assigned_parameters(model: _AnyModel) -> list[str]:
     ]
 
 
-def _free_parameters(model: _AnyModel) -> list[str]:
+def _free_parameters(model: AnyModel) -> list[str]:
     """Parameters that can be perturbed: not computed from other parameters."""
     assigned = set(_assigned_parameters(model))
     return [k for k in model.get_addressable_names() if k not in assigned]
 
 
-def _computed_from(model: _AnyModel) -> dict[str, list[str]]:
+def _computed_from(model: AnyModel) -> dict[str, list[str]]:
     """Derived and assigned parameters with the free parameters they depend on.
 
     Resolved transitively through other derived and assigned parameters.
@@ -64,7 +59,7 @@ def _computed_from(model: _AnyModel) -> dict[str, list[str]]:
     return {k: resolve(k, frozenset({k})) for k in args}
 
 
-def _check_not_computed(model: _AnyModel, names: Iterable[str]) -> None:
+def _check_not_computed(model: AnyModel, names: Iterable[str]) -> None:
     """Raise for derived and assigned parameters, pointing to their sources.
 
     Setting their value is ill-defined: it replaces the assignment with a
@@ -80,7 +75,7 @@ def _check_not_computed(model: _AnyModel, names: Iterable[str]) -> None:
         raise ValueError(msg)
 
 
-def _check_parameters(model: _AnyModel, names: list[str]) -> None:
+def _check_parameters(model: AnyModel, names: list[str]) -> None:
     """Raise unless `names` are distinct parameters that can be perturbed."""
     _check_not_computed(model, names)
     free = set(_free_parameters(model))

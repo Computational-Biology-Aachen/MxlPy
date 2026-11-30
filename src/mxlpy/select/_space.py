@@ -25,7 +25,7 @@ __all__ = [
     "free_parameter",
 ]
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 type Modification = Callable[[Any], object]
 """Changes a model in place, or returns the changed model."""
@@ -81,7 +81,7 @@ def free_parameter(name: str, fixed_value: float = 0.0) -> Switch:
     return Switch(fix_off={name: fixed_value})
 
 
-def _apply(model: _Model, fn: Modification | None) -> _Model:
+def _apply(model: AnyModel, fn: Modification | None) -> AnyModel:
     if fn is None:
         return model
     res = fn(model)
@@ -91,7 +91,7 @@ def _apply(model: _Model, fn: Modification | None) -> _Model:
 
 
 @dataclass
-class ModelSpace[M: _Model]:
+class ModelSpace[M: AnyModel]:
     """Candidate models: a base model and switchable features.
 
     A candidate is a set of switches that are on. Its model is a copy of

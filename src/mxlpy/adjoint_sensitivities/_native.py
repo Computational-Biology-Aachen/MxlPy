@@ -26,14 +26,9 @@ from mxlpy.types import IntegrationFailure
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.integrators import IntegratorType
     from mxlpy.integrators._native.lower import Lowered
-    from mxlpy.types import Array
-
-    type _Model = KineticModelBuilder | OdeModelBuilder
-
+    from mxlpy.types import Array, DynamicModel
 __all__ = ["NativeUnsupported", "supports", "vjp"]
 
 _DP = ct.POINTER(ct.c_double)
@@ -184,7 +179,7 @@ def _check_adjoint(
 
 
 def _compile(
-    model: _Model, wrt: list[str], outputs: list[str], backend_name: str
+    model: DynamicModel, wrt: list[str], outputs: list[str], backend_name: str
 ) -> _Compiled:
     from mxlpy.fit._native import _compile_derived, _Unsupported  # noqa: PLC0415
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
@@ -249,7 +244,7 @@ def _compile(
 
 
 def _try_compile(
-    model: _Model, wrt: list[str], outputs: list[str], backend: str
+    model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
 ) -> _Compiled | NativeUnsupported:
     try:
         return _compile(model, wrt, outputs, backend)
@@ -315,7 +310,7 @@ def _run_wasm(pointers: list[int], args: list[_Arg]) -> int:
 
 
 def vjp(
-    model: _Model,
+    model: DynamicModel,
     cotangents: pd.DataFrame,
     wrt: list[str],
     *,
