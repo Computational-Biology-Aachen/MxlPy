@@ -22,7 +22,6 @@ from mxlpy.fit.residuals import (
     time_course_residual,
 )
 from mxlpy.runners import DynamicRunner, KineticRunner, SteadyStateRunner
-from mxlpy.simulator import _normalise_protocol_index
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
@@ -30,6 +29,7 @@ if TYPE_CHECKING:
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.distributions import Prior
     from mxlpy.fit.abstract import PostprocessFn
+    from mxlpy.fit.callbacks import Callback
     from mxlpy.fit.penalties import Penalty
     from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
     from mxlpy.simulation import Simulation
@@ -306,7 +306,7 @@ def carousel_steady_state(
     carousel: Carousel,
     *,
     p0: dict[str, float],
-    data: pd.Series,
+    data: pd.Series | fit.Condition,
     minimizer: MinimizerProtocol,
     y0: dict[str, float] | None = None,
     residual_fn: mxlpy.fit.abstract.FitResidual = steady_state_residual,
@@ -318,6 +318,7 @@ def carousel_steady_state(
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
     """Fit model parameters to steady-state experimental data over a carousel.
 
@@ -340,9 +341,9 @@ def carousel_steady_state(
     p0
         Initial parameter guesses as {parameter_name: value}
     data
-        Experimental time course data
-    protocol
-        Experimental protocol
+        Experimental data, or a `fit.Condition` whose y0, protocol,
+        parameters (set in every variant) and noise (`GaussianNll(noise)`
+        loss) apply
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -375,6 +376,11 @@ def carousel_steady_state(
         Whether to copy the model to avoid overwriting the state
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every variant's fit, whose `start` is the variant's index, see
+        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
+        to be picklable, like `fit.JsonlCallback`
 
     Returns
     -------
@@ -396,6 +402,7 @@ def carousel_steady_state(
         penalty=penalty,
         as_deepcopy=as_deepcopy,
         timeout=timeout,
+        callback=callback,
     )
 
 
@@ -403,7 +410,7 @@ def carousel_time_course(
     carousel: Carousel,
     *,
     p0: dict[str, float],
-    data: pd.DataFrame,
+    data: pd.DataFrame | fit.Condition,
     minimizer: MinimizerProtocol,
     y0: dict[str, float] | None = None,
     residual_fn: mxlpy.fit.abstract.FitResidual = time_course_residual,
@@ -415,6 +422,7 @@ def carousel_time_course(
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
     """Fit model parameters to time course of experimental data over a carousel.
 
@@ -439,9 +447,9 @@ def carousel_time_course(
     p0
         Initial parameter guesses as {parameter_name: value}
     data
-        Experimental time course data
-    protocol
-        Experimental protocol
+        Experimental data, or a `fit.Condition` whose y0, protocol,
+        parameters (set in every variant) and noise (`GaussianNll(noise)`
+        loss) apply
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -474,6 +482,11 @@ def carousel_time_course(
         Whether to copy the model to avoid overwriting the state
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every variant's fit, whose `start` is the variant's index, see
+        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
+        to be picklable, like `fit.JsonlCallback`
 
     Returns
     -------
@@ -495,6 +508,7 @@ def carousel_time_course(
         penalty=penalty,
         as_deepcopy=as_deepcopy,
         timeout=timeout,
+        callback=callback,
     )
 
 
@@ -502,9 +516,9 @@ def carousel_protocol_time_course(
     carousel: Carousel,
     *,
     p0: dict[str, float],
-    data: pd.DataFrame,
+    data: pd.DataFrame | fit.Condition,
     minimizer: MinimizerProtocol,
-    protocol: pd.DataFrame,
+    protocol: pd.DataFrame | None = None,
     y0: dict[str, float] | None = None,
     residual_fn: mxlpy.fit.abstract.FitResidual = protocol_time_course_residual,
     runner: DynamicRunner[KineticModelBuilder, Simulation] | None = None,
@@ -515,6 +529,7 @@ def carousel_protocol_time_course(
     penalty: Penalty | Sequence[Penalty] | None = None,
     as_deepcopy: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> mxlpy.fit.abstract.EnsembleFit:
     """Fit model parameters to time course of experimental data over a protocol.
 
@@ -540,9 +555,10 @@ def carousel_protocol_time_course(
     p0
         Initial parameter guesses as {parameter_name: value}
     data
-        Experimental time course data
+        Experimental time course data, or a `fit.Condition`, see
+        `carousel_steady_state`
     protocol
-        Experimental protocol
+        Experimental protocol, unless the condition has one
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -575,13 +591,17 @@ def carousel_protocol_time_course(
         Whether to copy the model to avoid overwriting the state
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every variant's fit, whose `start` is the variant's index, see
+        `mxlpy.fit.callbacks`. The variants are fitted in parallel, so it has
+        to be picklable, like `fit.JsonlCallback`
 
     Returns
     -------
         Ensemble fit object
 
     """
-    protocol = _normalise_protocol_index(protocol)
     return fit.ensemble_protocol_time_course(
         carousel.variants,
         p0=p0,
@@ -598,4 +618,5 @@ def carousel_protocol_time_course(
         penalty=penalty,
         as_deepcopy=as_deepcopy,
         timeout=timeout,
+        callback=callback,
     )

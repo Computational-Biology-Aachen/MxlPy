@@ -6,9 +6,10 @@
 ###############################################################################
 
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from functools import partial
-from typing import Any, overload
+from typing import Any, cast, overload
 
 import pandas as pd
 
@@ -18,7 +19,8 @@ from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.distributions import Prior
 from mxlpy.fit import losses
 from mxlpy.fit._single import _steady_state, protocol_time_course, time_course
-from mxlpy.fit.abstract import EnsembleFit, FitResidual, PostprocessFn
+from mxlpy.fit.abstract import Condition, EnsembleFit, FitResidual, PostprocessFn
+from mxlpy.fit.callbacks import Callback, failed, tagged
 from mxlpy.fit.penalties import Penalty
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
@@ -29,7 +31,7 @@ from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
 from mxlpy.parallel import parallelise
 from mxlpy.runners import DynamicRunner, SteadyStateRunner
 from mxlpy.simulator import _normalise_protocol_index
-from mxlpy.types import AnyModel
+from mxlpy.types import AnyModel, Result
 
 __all__ = [
     "ensemble_protocol_time_course",
@@ -38,12 +40,97 @@ __all__ = [
 ]
 
 
+def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
+    ensemble: Sequence[M],
+    data: D | Condition,
+    *,
+    p0: Mapping[str, float],
+    y0: dict[str, float] | None,
+    loss_fn: LossFn,
+    protocol: pd.DataFrame | None,
+    as_deepcopy: bool,
+) -> tuple[list[M], D, dict[str, float] | None, LossFn, pd.DataFrame | None]:
+    """Members, data, y0, loss and protocol of the fit of a `fit.Condition`.
+
+    The condition's own y0 and protocol take precedence, its parameters are
+    set in every member and its noise makes the loss `GaussianNll(noise)`.
+    """
+    if not isinstance(data, Condition):
+        return list(ensemble), data, y0, loss_fn, protocol
+    if data.local:
+        msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
+        raise ValueError(msg)
+    if fixed := sorted(set(data.parameters or {}) & set(p0)):
+        msg = f"Parameters set by the condition can't be fitted: {fixed}"
+        raise ValueError(msg)
+    members = list(ensemble)
+    if data.parameters:
+        members = [deepcopy(m) if as_deepcopy else m for m in members]
+        for m in members:
+            m.update_addressable(dict(data.parameters))
+    return (
+        members,
+        cast(D, data.data),
+        y0 if data.y0 is None else dict(data.y0),
+        data.loss(loss_fn),
+        protocol if data.protocol is None else data.protocol,
+    )
+
+
+def _no_protocol(protocol: pd.DataFrame | None, fn: str) -> None:
+    if protocol is not None:
+        msg = f"The condition has a protocol, use {fn}"
+        raise ValueError(msg)
+
+
+def _member[M: AnyModel](
+    task: tuple[int, M],
+    *,
+    fn: Callable[..., Result[Any]],
+    callback: Callback | None,
+    **kwargs: Any,
+) -> Result[Any]:
+    i, model = task
+    return fn(model, callback=tagged(callback, i), **kwargs)
+
+
+def _fit_ensemble[M: AnyModel](
+    fn: Callable[..., Result[Any]],
+    ensemble: Sequence[M],
+    *,
+    callback: Callback | None,
+    parallel: bool,
+    timeout: float | None,
+    **kwargs: Any,
+) -> EnsembleFit[M]:
+    """Fit every member, keeping the successful fits in order.
+
+    Events of a member carry its index as `start`.
+    """
+    inputs = [(i, (i, m)) for i, m in enumerate(ensemble)]
+    results = dict(
+        parallelise(
+            partial(_member, fn=fn, callback=callback, **kwargs),
+            inputs=inputs,
+            parallel=parallel,
+            timeout=timeout,
+        )
+    )
+    fits = []
+    for i, _ in inputs:
+        if i not in results:
+            failed(tagged(callback, i), None, start=str(i), message="timeout")
+        elif not isinstance(value := results[i].value, Exception):
+            fits.append(value)
+    return EnsembleFit(fits)
+
+
 @overload
 def ensemble_steady_state[M: (KineticModelBuilder, OdeModelBuilder)](
     ensemble: Sequence[M],
     *,
     p0: dict[str, float],
-    data: pd.Series,
+    data: pd.Series | Condition,
     minimizer: MinimizerProtocol,
     y0: dict[str, float] | None = None,
     residual_fn: FitResidual = steady_state_residual,
@@ -56,6 +143,7 @@ def ensemble_steady_state[M: (KineticModelBuilder, OdeModelBuilder)](
     as_deepcopy: bool = True,
     parallel: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> EnsembleFit[M]: ...
 
 
@@ -64,7 +152,7 @@ def ensemble_steady_state(
     ensemble: Sequence[SteadyStateModelBuilder],
     *,
     p0: dict[str, float],
-    data: pd.Series,
+    data: pd.Series | Condition,
     minimizer: MinimizerProtocol,
     residual_fn: FitResidual = steady_state_residual,
     runner: SteadyStateRunner[SteadyStateModelBuilder, Any] | None = None,
@@ -76,6 +164,7 @@ def ensemble_steady_state(
     as_deepcopy: bool = True,
     parallel: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> EnsembleFit[SteadyStateModelBuilder]: ...
 
 
@@ -83,7 +172,7 @@ def ensemble_steady_state[M: AnyModel](
     ensemble: Sequence[M],
     *,
     p0: dict[str, float],
-    data: pd.Series,
+    data: pd.Series | Condition,
     minimizer: MinimizerProtocol,
     y0: dict[str, float] | None = None,
     residual_fn: FitResidual = steady_state_residual,
@@ -96,6 +185,7 @@ def ensemble_steady_state[M: AnyModel](
     as_deepcopy: bool = True,
     parallel: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> EnsembleFit[M]:
     """Fit model ensemble parameters to steady-state experimental data.
 
@@ -118,9 +208,9 @@ def ensemble_steady_state[M: AnyModel](
     p0
         Initial parameter guesses as {parameter_name: value}
     data
-        Experimental time course data
-    protocol
-        Experimental protocol
+        Experimental data, or a `fit.Condition` whose y0, protocol,
+        parameters (set in every member) and noise (`GaussianNll(noise)`
+        loss) apply
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -155,37 +245,44 @@ def ensemble_steady_state[M: AnyModel](
         Whether to run the fits in parallel (default: True).
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every member's fit, whose `start` is the member's index, see
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`
 
     Returns
     -------
         Ensemble fit object
 
     """
-    return EnsembleFit(
-        [
-            fit
-            for i in parallelise(
-                partial(
-                    _steady_state,
-                    p0=p0,
-                    data=data,
-                    y0=y0,
-                    runner=runner,
-                    loss_fn=loss_fn,
-                    postprocess_fn=postprocess_fn,
-                    minimizer=minimizer,
-                    residual_fn=residual_fn,
-                    bounds=bounds,
-                    prior=prior,
-                    penalty=penalty,
-                    as_deepcopy=as_deepcopy,
-                ),
-                inputs=list(enumerate(ensemble)),
-                parallel=parallel,
-                timeout=timeout,
-            )
-            if not isinstance(fit := i[1].value, Exception)
-        ]
+    ensemble, data, y0, loss_fn, protocol = _resolve(
+        ensemble,
+        data,
+        p0=p0,
+        y0=y0,
+        loss_fn=loss_fn,
+        protocol=None,
+        as_deepcopy=as_deepcopy,
+    )
+    _no_protocol(protocol, "ensemble_protocol_time_course")
+    return _fit_ensemble(
+        _steady_state,
+        ensemble,
+        p0=p0,
+        data=data,
+        y0=y0,
+        runner=runner,
+        loss_fn=loss_fn,
+        postprocess_fn=postprocess_fn,
+        minimizer=minimizer,
+        residual_fn=residual_fn,
+        bounds=bounds,
+        prior=prior,
+        penalty=penalty,
+        as_deepcopy=as_deepcopy,
+        callback=callback,
+        parallel=parallel,
+        timeout=timeout,
     )
 
 
@@ -193,7 +290,7 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
     ensemble: Sequence[M],
     *,
     p0: dict[str, float],
-    data: pd.DataFrame,
+    data: pd.DataFrame | Condition,
     minimizer: MinimizerProtocol,
     y0: dict[str, float] | None = None,
     residual_fn: FitResidual = time_course_residual,
@@ -206,6 +303,7 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
     as_deepcopy: bool = True,
     parallel: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> EnsembleFit[M]:
     """Fit model parameters to time course of experimental data over a carousel.
 
@@ -230,9 +328,9 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
     p0
         Initial parameter guesses as {parameter_name: value}
     data
-        Experimental time course data
-    protocol
-        Experimental protocol
+        Experimental data, or a `fit.Condition` whose y0, protocol,
+        parameters (set in every member) and noise (`GaussianNll(noise)`
+        loss) apply
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -267,37 +365,44 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Whether to run the fits in parallel (default: True).
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every member's fit, whose `start` is the member's index, see
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`
 
     Returns
     -------
         Ensemble fit object
 
     """
-    return EnsembleFit(
-        [
-            fit
-            for i in parallelise(
-                partial(
-                    time_course,
-                    p0=p0,
-                    data=data,
-                    y0=y0,
-                    runner=runner,
-                    loss_fn=loss_fn,
-                    postprocess_fn=postprocess_fn,
-                    minimizer=minimizer,
-                    residual_fn=residual_fn,
-                    bounds=bounds,
-                    prior=prior,
-                    penalty=penalty,
-                    as_deepcopy=as_deepcopy,
-                ),
-                inputs=list(enumerate(ensemble)),
-                parallel=parallel,
-                timeout=timeout,
-            )
-            if not isinstance(fit := i[1].value, Exception)
-        ]
+    ensemble, data, y0, loss_fn, protocol = _resolve(
+        ensemble,
+        data,
+        p0=p0,
+        y0=y0,
+        loss_fn=loss_fn,
+        protocol=None,
+        as_deepcopy=as_deepcopy,
+    )
+    _no_protocol(protocol, "ensemble_protocol_time_course")
+    return _fit_ensemble(
+        time_course,
+        ensemble,
+        p0=p0,
+        data=data,
+        y0=y0,
+        runner=runner,
+        loss_fn=loss_fn,
+        postprocess_fn=postprocess_fn,
+        minimizer=minimizer,
+        residual_fn=residual_fn,
+        bounds=bounds,
+        prior=prior,
+        penalty=penalty,
+        as_deepcopy=as_deepcopy,
+        callback=callback,
+        parallel=parallel,
+        timeout=timeout,
     )
 
 
@@ -305,9 +410,9 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
     ensemble: Sequence[M],
     *,
     p0: dict[str, float],
-    data: pd.DataFrame,
+    data: pd.DataFrame | Condition,
     minimizer: MinimizerProtocol,
-    protocol: pd.DataFrame,
+    protocol: pd.DataFrame | None = None,
     y0: dict[str, float] | None = None,
     residual_fn: FitResidual = protocol_time_course_residual,
     runner: DynamicRunner[M, Any] | None = None,
@@ -319,6 +424,7 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
     as_deepcopy: bool = True,
     parallel: bool = True,
     timeout: float | None = None,
+    callback: Callback | None = None,
 ) -> EnsembleFit[M]:
     """Fit model parameters to time course of experimental data over a protocol.
 
@@ -344,9 +450,10 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
     p0
         initial parameter guess
     data
-        Experimental time course data
+        Experimental time course data, or a `fit.Condition`, see
+        `ensemble_steady_state`
     protocol
-        Experimental protocol
+        Experimental protocol, unless the condition has one
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -381,37 +488,46 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Whether to run the fits in parallel (default: True).
     timeout
         Timeout in seconds for each parallel worker
+    callback
+        Called with a `FitEvent` after every evaluation and at the end of
+        every member's fit, whose `start` is the member's index, see
+        `mxlpy.fit.callbacks`. Has to be picklable with `parallel=True`
 
     Returns
     -------
         Ensemble fit object
 
     """
+    ensemble, data, y0, loss_fn, protocol = _resolve(
+        ensemble,
+        data,
+        p0=p0,
+        y0=y0,
+        loss_fn=loss_fn,
+        protocol=protocol,
+        as_deepcopy=as_deepcopy,
+    )
+    if protocol is None:
+        msg = "Pass a protocol, or a condition with one"
+        raise ValueError(msg)
     protocol = _normalise_protocol_index(protocol)
-    return EnsembleFit(
-        [
-            fit
-            for i in parallelise(
-                partial(
-                    protocol_time_course,
-                    p0=p0,
-                    data=data,
-                    protocol=protocol,
-                    y0=y0,
-                    runner=runner,
-                    loss_fn=loss_fn,
-                    postprocess_fn=postprocess_fn,
-                    minimizer=minimizer,
-                    residual_fn=residual_fn,
-                    bounds=bounds,
-                    prior=prior,
-                    penalty=penalty,
-                    as_deepcopy=as_deepcopy,
-                ),
-                inputs=list(enumerate(ensemble)),
-                parallel=parallel,
-                timeout=timeout,
-            )
-            if not isinstance(fit := i[1].value, Exception)
-        ]
+    return _fit_ensemble(
+        protocol_time_course,
+        ensemble,
+        p0=p0,
+        data=data,
+        protocol=protocol,
+        y0=y0,
+        runner=runner,
+        loss_fn=loss_fn,
+        postprocess_fn=postprocess_fn,
+        minimizer=minimizer,
+        residual_fn=residual_fn,
+        bounds=bounds,
+        prior=prior,
+        penalty=penalty,
+        as_deepcopy=as_deepcopy,
+        callback=callback,
+        parallel=parallel,
+        timeout=timeout,
     )

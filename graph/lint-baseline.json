@@ -50,7 +50,9 @@
   "data": [
    "Any",
    "Array|Series",
+   "Condition|DataFrame",
    "Condition|DataFrame|Mapping[str,DataFrame|Condition]",
+   "Condition|Series",
    "Data",
    "DataFrame",
    "DataFrame|Series",
