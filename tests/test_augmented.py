@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import KineticModelBuilder, Simulator, fit, fns, plot
+from mxlpy import InitialAssignment, KineticModelBuilder, Simulator, fit, fns, plot
 
 T = np.linspace(0, 8, 17)
 SIGMA = 0.01
@@ -119,6 +119,20 @@ def test_validation() -> None:
             protocol={"a": _data().iloc[:1, :0]},
             p0={"k": 1.0},
         )
+
+
+def test_rejects_computed_p0() -> None:
+    model = (
+        _mechanistic()
+        .add_parameter("k2", InitialAssignment(fn=fns.twice, args=["k"]))
+        .add_derived("k3", fns.twice, args=["k"])
+        .add_hidden_states("aug", n_hidden=1, targets=["P"], mechanism="additive")
+    )
+    for name in ("k2", "k3"):
+        with pytest.raises(ValueError, match="initial assignments"):
+            fit.augmented_time_course(
+                model, data=_data(), p0={name: 1.0}, joint_refinement=False
+            )
 
 
 def test_protocol_variant_and_plot() -> None:

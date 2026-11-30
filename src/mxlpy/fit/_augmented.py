@@ -35,6 +35,7 @@ import pandas as pd
 from wadler_lindig import pformat
 
 from mxlpy import fns
+from mxlpy._computed_names import _check_not_computed
 from mxlpy.distributions import Normal
 from mxlpy.fit._joint import joint_protocol_time_course, joint_time_course
 from mxlpy.fit.abstract import Condition, FitSettings, as_conditions
@@ -298,6 +299,7 @@ def _augmented(
     if unknown := sorted(set(blocks) - set(raw)):
         msg = f"Unknown hidden-state blocks {unknown}"
         raise KeyError(msg)
+    _check_not_computed(model, p0)
     states = set(model.get_variable_names())
     if unknown := sorted(set(p0) - set(model.get_parameter_names()) - states):
         msg = f"p0 can only hold parameters and initial values, not {unknown}"
