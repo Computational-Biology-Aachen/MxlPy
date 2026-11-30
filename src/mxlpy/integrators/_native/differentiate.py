@@ -15,7 +15,7 @@ from typing import Any
 import sympy
 
 from mxlpy.integrators._native.lower import Lowered
-from mxlpy.symbolic.jacobian import partial_derivatives
+from mxlpy.symbolic._derivatives import partial_derivatives
 
 __all__ = ["adjoint", "augmented", "gradients", "jacobian"]
 

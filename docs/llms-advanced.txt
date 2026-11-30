@@ -20,7 +20,7 @@ sym.jacobian(list(sym.parameters.values()))  # d eqs / d parameters
 lazy = to_symbolic_model(model, expand=False)
 lazy.intermediates    # {name: expr} of derived quantities / reactions, evaluation order
 lazy.jacobian()       # chain rule through the intermediates, refers to them by name
-lazy.expand(lazy.jacobian())  # substitute them -> equals sym.jacobian()
+lazy.substitute_intermediates(lazy.jacobian())  # substitute them -> equals sym.jacobian()
 lazy.expanded()       # SymbolicModel with closed-form eqs
 ```
 

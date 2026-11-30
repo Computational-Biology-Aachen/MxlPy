@@ -12,7 +12,7 @@ import mxlpy.symbolic.jacobian
 from mxlpy import KineticModelBuilder, Simulator, fns
 from mxlpy.surrogates import qss
 from mxlpy.symbolic import jacobian_fn
-from mxlpy.symbolic.jacobian import partial_derivatives
+from mxlpy.symbolic._derivatives import partial_derivatives
 
 METHODS = ["chain_rule", "expanded"]
 

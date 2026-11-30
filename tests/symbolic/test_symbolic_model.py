@@ -165,3 +165,27 @@ def test_jacobian_rejects_intermediates() -> None:
     name = next(iter(lazy.intermediates))
     with pytest.raises(ValueError, match="intermediates"):
         lazy.jacobian([sympy.Symbol(name)])
+
+
+def _hill(s: float, k: float, n: float) -> float:
+    return k * s**n
+
+
+@pytest.mark.parametrize("expand", [True, False])
+def test_jacobian_of_powers_is_zero_safe(*, expand: bool) -> None:
+    model = (
+        KineticModelBuilder()
+        .add_variable("S", 0.0)
+        .add_parameters({"k": 2.0, "n": 1.5})
+        .add_reaction("v", _hill, args=["S", "k", "n"], stoichiometry={"S": -1})
+    )
+    sym = to_symbolic_model(model, expand=expand)
+    s, k, n = sympy.symbols("S k n")
+    jac = sym.substitute_intermediates(sym.jacobian([s, k, n]))
+
+    def at(value: float) -> list[float]:
+        values = {s: value, k: 2, n: sympy.Rational(3, 2)}
+        return [float(sympy.simplify(i.xreplace(values))) for i in jac]
+
+    assert at(0.0) == [0.0, 0.0, 0.0]
+    np.testing.assert_allclose(at(1.0), [-3.0, -1.0, 0.0], rtol=1e-12)

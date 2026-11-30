@@ -18,6 +18,7 @@ from mxlpy.meta._via_sym_repr import (
     _get_order,
     model_to_symbolic_repr,
 )
+from mxlpy.symbolic._derivatives import partial_derivatives
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -67,7 +68,9 @@ class SymbolicModel:
     def __repr__(self) -> str:
         return pformat(self)
 
-    def expand[T: (sympy.Basic, sympy.MatrixBase)](self, expr: T) -> T:
+    def substitute_intermediates[T: (sympy.Basic, sympy.MatrixBase)](
+        self, expr: T
+    ) -> T:
         """Substitute all intermediates into `expr`, e.g. a `jacobian`.
 
         The result can grow exponentially with the nesting depth of the
@@ -87,7 +90,7 @@ class SymbolicModel:
         """Model with all intermediates substituted, giving closed-form `eqs`."""
         if not self.intermediates:
             return self
-        eqs = self.expand(sympy.Tuple(*self.eqs)).args
+        eqs = self.substitute_intermediates(sympy.Tuple(*self.eqs)).args
         return replace(self, eqs=cast(list[sympy.Expr], list(eqs)), intermediates={})
 
     def jacobian(self, wrt: Sequence[sympy.Symbol] | None = None) -> sympy.Matrix:
@@ -95,7 +98,10 @@ class SymbolicModel:
 
         Propagates the derivatives through the intermediates with the chain
         rule, so the result may refer to intermediates. Substituting them
-        (see `expanded`) gives the Jacobian of the expanded model.
+        (see `expanded`) gives the Jacobian of the expanded model. Partial
+        derivatives are taken as in the compiled Jacobians, e.g. `k * S ** n`
+        has finite derivatives at `S = 0` (see
+        `mxlpy.symbolic._derivatives.partial_derivatives`).
 
         Parameters
         ----------
@@ -128,8 +134,10 @@ class SymbolicModel:
 
         def gradient(expr: sympy.Expr) -> dict[int, sympy.Expr]:
             out: dict[int, sympy.Expr] = {}
-            for arg in expr.free_symbols & grad.keys():
-                if not grad[arg] or (partial := expr.diff(arg)) == 0:
+            args = [s for s in expr.free_symbols & grad.keys() if grad[s]]
+            partials = partial_derivatives(expr, cast(list[sympy.Symbol], args))
+            for arg, partial in zip(args, partials, strict=True):
+                if partial == 0:
                     continue
                 for k, dk in grad[arg].items():
                     out[k] = out.get(k, sympy.Integer(0)) + partial * dk
