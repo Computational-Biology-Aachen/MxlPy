@@ -28,9 +28,6 @@ from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
 from mxlpy import mca, scan
-from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy._ode_builder import OdeModelBuilder
-from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.mca import (
     ResponseCoefficientsByPars,
     _require_names,
@@ -59,10 +56,13 @@ from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from mxlpy._kinetic_builder import KineticModelBuilder
+    from mxlpy._ode_builder import OdeModelBuilder
+    from mxlpy._steady_state_builder import SteadyStateModelBuilder
     from mxlpy.types import Array
 
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 # Defaults to Simulation, so bare result types keep their meaning
 SE = TypeVar("SE", Simulation, OdeSimulation, Evaluation, default=Simulation)
@@ -80,7 +80,7 @@ __all__ = [
 ]
 
 
-def _parameter_scan_worker[M: _Model](
+def _parameter_scan_worker[M: AnyModel](
     model: M,
     *,
     parameters: pd.DataFrame,
@@ -134,7 +134,7 @@ def steady_state(
 
 
 def steady_state(
-    model: _Model,
+    model: AnyModel,
     *,
     mc_to_scan: pd.DataFrame,
     y0: dict[str, float] | None = None,
@@ -631,7 +631,7 @@ def scan_steady_state(
 
 
 def scan_steady_state(
-    model: _Model,
+    model: AnyModel,
     *,
     to_scan: pd.DataFrame,
     mc_to_scan: pd.DataFrame,
@@ -952,7 +952,7 @@ def response_coefficients(
 
 
 def response_coefficients(
-    model: _Model,
+    model: AnyModel,
     *,
     mc_to_scan: pd.DataFrame,
     to_scan: list[str],

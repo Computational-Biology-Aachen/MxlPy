@@ -28,7 +28,6 @@ from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
 from mxlpy._computed_names import _check_not_computed
-from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.parallel import Cache, parallelise
@@ -43,7 +42,8 @@ from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 if TYPE_CHECKING:
     from collections.abc import Callable, Hashable, Iterable, Iterator
 
-    from mxlpy.types import Array
+    from mxlpy._kinetic_builder import KineticModelBuilder
+    from mxlpy.types import AnyModel, Array
 
 
 __all__ = [
@@ -61,10 +61,8 @@ __all__ = [
 S = TypeVar("S", Simulation, OdeSimulation, default=Simulation)
 SE = TypeVar("SE", Simulation, OdeSimulation, Evaluation, default=Simulation)
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
 
-
-def _update_parameters_and_initial_conditions[M: _Model, T](
+def _update_parameters_and_initial_conditions[M: AnyModel, T](
     pars: pd.Series,
     fn: Callable[[M], T],
     model: M,
@@ -94,7 +92,7 @@ def _update_parameters_and_initial_conditions[M: _Model, T](
     return fn(model)
 
 
-def _check_scannable(model: _Model, *to_scan: pd.DataFrame) -> None:
+def _check_scannable(model: AnyModel, *to_scan: pd.DataFrame) -> None:
     """Raise for scanned derived parameters and those set by initial assignments.
 
     Setting them would silently replace their assignment with a constant.
@@ -102,7 +100,7 @@ def _check_scannable(model: _Model, *to_scan: pd.DataFrame) -> None:
     _check_not_computed(model, [str(c) for df in to_scan for c in df.columns])
 
 
-def _copy_with_y0[M: _Model](model: M, y0: dict[str, float] | None) -> M:
+def _copy_with_y0[M: AnyModel](model: M, y0: dict[str, float] | None) -> M:
     """Copy the model, so routines never mutate the caller's model."""
     model = deepcopy(model)
     if y0 is not None:
@@ -141,7 +139,7 @@ def _require_variables(
 
 
 def _default_result(
-    model: _Model, time_points: Array
+    model: AnyModel, time_points: Array
 ) -> Simulation | OdeSimulation | Evaluation:
     """Result filled with NaNs, used if a simulation fails."""
     if isinstance(model, SteadyStateModelBuilder):
@@ -151,7 +149,7 @@ def _default_result(
     return Simulation.default(model=model, time_points=time_points)
 
 
-def _steady_state_worker[M: _Model, R](
+def _steady_state_worker[M: AnyModel, R](
     model: M,
     *,
     runner: SteadyStateRunner[M, R],
@@ -161,7 +159,7 @@ def _steady_state_worker[M: _Model, R](
     )
 
 
-def _time_course_worker[M: _Model, R](
+def _time_course_worker[M: AnyModel, R](
     model: M,
     *,
     time_points: Array,
@@ -172,7 +170,7 @@ def _time_course_worker[M: _Model, R](
     )
 
 
-def _protocol_worker[M: _Model, R](
+def _protocol_worker[M: AnyModel, R](
     model: M,
     *,
     protocol: pd.DataFrame,
@@ -189,7 +187,7 @@ def _protocol_worker[M: _Model, R](
     ).default(lambda: cast("R", _default_result(model, time_points)))
 
 
-def _protocol_time_course_worker[M: _Model, R](
+def _protocol_time_course_worker[M: AnyModel, R](
     model: M,
     *,
     protocol: pd.DataFrame,
@@ -334,7 +332,7 @@ def steady_state(
 
 
 def steady_state(
-    model: _Model,
+    model: AnyModel,
     *,
     to_scan: pd.DataFrame,
     y0: dict[str, float] | None = None,
@@ -406,7 +404,7 @@ def steady_state(
 
 
 def _steady_state(
-    model: _Model,
+    model: AnyModel,
     *,
     to_scan: pd.DataFrame,
     y0: dict[str, float] | None = None,

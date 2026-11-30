@@ -38,11 +38,13 @@ from wadler_lindig import pformat
 
 __all__ = [
     "Annotation",
+    "AnyModel",
     "Array",
     "ArrayLike",
     "DerivativeMethod",
     "Derived",
     "DiffEq",
+    "DynamicModel",
     "Event",
     "FitFailure",
     "InitialAssignment",
@@ -68,6 +70,9 @@ __all__ = [
 ]
 
 type RateFn = Callable[..., float]
+# Any model builder, and the ones with a time course (no steady-state-only builder)
+type AnyModel = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+type DynamicModel = KineticModelBuilder | OdeModelBuilder
 # How a term combines with the quantity it targets, see `Mechanism`
 type MechanismLike = Literal["additive", "relative"] | Callable[[Any, Any], Any]
 # How runners compute derivatives of their results, see `mxlpy.runners` and
@@ -99,6 +104,8 @@ if TYPE_CHECKING:
     import sympy
 
     from mxlpy._kinetic_builder import KineticModelBuilder
+    from mxlpy._ode_builder import OdeModelBuilder
+    from mxlpy._steady_state_builder import SteadyStateModelBuilder
 
 
 class StructureToken:

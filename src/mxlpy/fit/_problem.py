@@ -46,17 +46,14 @@ from mxlpy.runners import default_runner, precompile
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.abstract import Data, FitResidual, PostprocessFn, _Settings
     from mxlpy.fit.callbacks import Callback
     from mxlpy.fit.penalties import Penalty
     from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
-    from mxlpy.types import Array
+    from mxlpy.types import AnyModel, Array
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
 
 # A refit improving the objective by more than this fraction of the threshold
 # means the optimum it started from was a local one
@@ -158,7 +155,7 @@ class Constraint:
     """
 
     prediction: Prediction
-    model: _Model
+    model: AnyModel
     z: float
     sigma: float
 
@@ -265,7 +262,7 @@ class _Problem:
     single one is fitted directly.
     """
 
-    model: _Model
+    model: AnyModel
     parts: list[Part]
     minimizer: MinimizerProtocol
     runner: Any
@@ -341,7 +338,7 @@ class _Problem:
 
     def _settings(
         self,
-        model: _Model,
+        model: AnyModel,
         names: Sequence[str],
         fixed: Mapping[str, float],
     ) -> tuple[list[tuple[FitResidual, _Settings[Any]]], list[_Sources]]:
@@ -385,7 +382,7 @@ class _Problem:
             return part.y0
         return {**(part.y0 or {}), **fixed_v}
 
-    def _evaluate(self, model: _Model, fixed: Mapping[str, float]) -> float:
+    def _evaluate(self, model: AnyModel, fixed: Mapping[str, float]) -> float:
         """Loss without free parameters, there is nothing to fit."""
         parts, _ = self._settings(model, [], fixed)
         return float(sum(fn({}, settings) for fn, settings in parts))
@@ -402,7 +399,7 @@ class _Problem:
 
     def fit_result(
         self,
-        model: _Model,
+        model: AnyModel,
         fixed: dict[str, float],
         p0: dict[str, float],
         extra: Sequence[Penalty] = (),
@@ -495,7 +492,7 @@ class _Problem:
 
     def fit(
         self,
-        model: _Model,
+        model: AnyModel,
         fixed: dict[str, float],
         p0: dict[str, float],
         extra: Sequence[Penalty] = (),
@@ -520,7 +517,7 @@ class _Problem:
     def _single(self) -> Part | None:
         return self.parts[0] if len(self.parts) == 1 else None
 
-    def condition(self, prediction: Prediction) -> _Model:
+    def condition(self, prediction: Prediction) -> AnyModel:
         """A copy of the model with the parameters of the prediction's condition."""
         if isinstance(self.model, SteadyStateModelBuilder) and (
             prediction.time is not None or prediction.y0
@@ -547,7 +544,7 @@ class _Problem:
         self,
         prediction: Prediction,
         *,
-        model: _Model,
+        model: AnyModel,
         data: pd.Series | pd.DataFrame,
         names: Sequence[str],
         fixed: Mapping[str, float],
@@ -595,7 +592,7 @@ class _Problem:
     def _prediction_residual(
         self,
         prediction: Prediction,
-        model: _Model,
+        model: AnyModel,
         pars: Mapping[str, float],
         times: Sequence[float],
     ) -> tuple[GradientResidual, _Sources]:
@@ -613,7 +610,7 @@ class _Problem:
     def predict(
         self,
         prediction: Prediction,
-        model: _Model,
+        model: AnyModel,
         pars: Mapping[str, float],
         times: Sequence[float] | None = None,
     ) -> Array | None:
@@ -630,7 +627,7 @@ class _Problem:
     def prediction_jacobian(
         self,
         prediction: Prediction,
-        model: _Model,
+        model: AnyModel,
         pars: Mapping[str, float],
         times: Sequence[float] | None = None,
     ) -> Array:
@@ -716,7 +713,7 @@ class _Problem:
 
     def fit_constrained(
         self,
-        model: _Model,
+        model: AnyModel,
         fixed: dict[str, float],
         p0: dict[str, float],
         constraint: Constraint,
@@ -856,7 +853,7 @@ def start_values(parameters: fit.Fit | Mapping[str, float]) -> dict[str, float]:
 
 
 def make_parts(
-    model: _Model,
+    model: AnyModel,
     data: Data,
     loss_fn: LossFn | None,
     *,
@@ -932,7 +929,7 @@ def pick_minimizer(
 
 
 def setup_problem(
-    model: _Model,
+    model: AnyModel,
     data: Data,
     start: dict[str, float],
     *,

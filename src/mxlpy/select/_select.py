@@ -58,7 +58,7 @@ __all__ = [
     "run",
 ]
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 type Method = Literal["forward", "backward", "adaptive", "brute_force"]
 """Structure search, see `run`."""
@@ -77,7 +77,7 @@ _CONVERGED = 0.5
 
 
 @dataclass(kw_only=True)
-class CandidateFit[M: _Model](FitCriteria):
+class CandidateFit[M: AnyModel](FitCriteria):
     """Best multistart fit of one candidate model.
 
     Attributes
@@ -144,7 +144,7 @@ class CandidateFit[M: _Model](FitCriteria):
 
 
 @dataclass(kw_only=True)
-class Selection[M: _Model]:
+class Selection[M: AnyModel]:
     """Result of a model selection, see `run` and `compare`.
 
     Attributes
@@ -269,7 +269,7 @@ def _fit_start(task: _Task) -> _Outcome | None:
     return res.objective, res.loss, res.penalty, pars
 
 
-def _names(model: _Model) -> tuple[set[str], set[str]]:
+def _names(model: AnyModel) -> tuple[set[str], set[str]]:
     """Parameter and variable names of a model."""
     if isinstance(model, SteadyStateModelBuilder):
         return set(model.get_parameter_names()), set()
@@ -282,7 +282,7 @@ class _Spec:
 
     id: str
     on: frozenset[str]
-    model: _Model
+    model: AnyModel
     fixed: dict[str, float]
     parent: CandidateFit[Any] | None
 
@@ -329,7 +329,7 @@ class _Fitter:
                 )
                 raise ValueError(msg)
 
-    def check_names(self, models: Iterable[_Model]) -> None:
+    def check_names(self, models: Iterable[AnyModel]) -> None:
         """Raise for estimated names that none of `models` has, e.g. typos."""
         known: set[str] = set(self.local)
         for model in models:
@@ -536,7 +536,7 @@ def _check_args(
     data: Data,
     loss_fn: LossFn | None,
     n_starts: int,
-    model: _Model,
+    model: AnyModel,
     y0: dict[str, float] | None,
 ) -> None:
     if not is_likelihood(condition_losses(data, loss_fn)):
@@ -551,7 +551,7 @@ def _check_args(
 
 
 @dataclass(kw_only=True)
-class _Search[M: _Model]:
+class _Search[M: AnyModel]:
     space: ModelSpace[M]
     fitter: _Fitter
     criterion: Criterion
@@ -672,7 +672,7 @@ class _Search[M: _Model]:
 ###############################################################################
 
 
-def run[M: _Model](
+def run[M: AnyModel](
     space: ModelSpace[M],
     data: Data,
     p0: Mapping[str, float | Distribution],
@@ -925,7 +925,7 @@ def run[M: _Model](
     )
 
 
-def compare[M: _Model](
+def compare[M: AnyModel](
     models: Mapping[str, M],
     data: Data,
     p0: Mapping[str, float | Distribution],

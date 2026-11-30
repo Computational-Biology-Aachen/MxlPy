@@ -35,8 +35,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from mxlpy import fit
-    from mxlpy.lab._core import Model
     from mxlpy.lab.server import LabServer
+    from mxlpy.types import DynamicModel
 
 __all__ = ["FittingLab", "LabEvent"]
 
@@ -262,7 +262,7 @@ class FittingLab:
 
     def __init__(
         self,
-        model: Model,
+        model: DynamicModel,
         data: fit.Data,
         run_dir: str | os.PathLike[str],
         *,
@@ -337,7 +337,7 @@ class FittingLab:
         self,
         store: RunStore,
         *,
-        model: Model,
+        model: DynamicModel,
         conditions: dict[str, fit.Condition],
         config: LabConfig,
         runner: Any,

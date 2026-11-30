@@ -32,7 +32,6 @@ from typing_extensions import TypeVar
 from wadler_lindig import pformat
 
 from mxlpy._computed_names import _check_parameters, _free_parameters
-from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.forward_sensitivities._core import (
@@ -64,10 +63,11 @@ if TYPE_CHECKING:
     from matplotlib.axes import Axes
     from numpy.typing import NDArray
 
+    from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.plot import FigAx, FigAxs
     from mxlpy.types import Array, ArrayLike
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ def _unique_times(time_points: ArrayLike) -> Array:
     return times
 
 
-def _outputs[M: _Model](
+def _outputs[M: AnyModel](
     model: M,
     runner: SteadyStateRunner[M, Any],
     time_points: Array | None,
@@ -112,7 +112,7 @@ def _outputs[M: _Model](
     )
 
 
-def _response_coefficient_worker[M: _Model](
+def _response_coefficient_worker[M: AnyModel](
     parameter: str,
     *,
     model: M,
@@ -146,7 +146,7 @@ def _response_coefficient_worker[M: _Model](
 
 
 def _forward_response_coefficients(
-    model: _Model,
+    model: AnyModel,
     to_scan: list[str],
     runner: SteadyStateRunner[Any, Any],
     *,
@@ -214,7 +214,7 @@ def _forward_response_coefficients(
     return resp
 
 
-def _parameters_to_scan(model: _Model, to_scan: list[str] | None) -> list[str]:
+def _parameters_to_scan(model: AnyModel, to_scan: list[str] | None) -> list[str]:
     """Default to all parameters not computed from others, reject computed ones."""
     if to_scan is None:
         return _free_parameters(model)
@@ -222,7 +222,7 @@ def _parameters_to_scan(model: _Model, to_scan: list[str] | None) -> list[str]:
     return to_scan
 
 
-def _ordered(model: _Model, combined: pd.DataFrame) -> pd.DataFrame:
+def _ordered(model: AnyModel, combined: pd.DataFrame) -> pd.DataFrame:
     """Rows ordered like `get_combined`, fluxes last (per time point)."""
     names = list(dict.fromkeys(combined.index.get_level_values(-1)))
     variables, fluxes = _split_outputs(model, names)
@@ -238,7 +238,7 @@ def _ordered(model: _Model, combined: pd.DataFrame) -> pd.DataFrame:
 
 
 def _split_outputs(
-    model: _Model, names: list[str]
+    model: AnyModel, names: list[str]
 ) -> tuple[list[str] | None, list[str] | None]:
     """Split output names into variables and fluxes, if the builder has them."""
     if isinstance(model, SteadyStateModelBuilder):
@@ -744,7 +744,7 @@ def response_coefficients(
 
 
 def response_coefficients(
-    model: _Model,
+    model: AnyModel,
     *,
     to_scan: list[str] | None = None,
     variables: dict[str, float] | None = None,
@@ -832,7 +832,7 @@ def response_coefficients(
 
 
 def _response_coefficients(
-    model: _Model,
+    model: AnyModel,
     *,
     to_scan: list[str] | None = None,
     variables: dict[str, float] | None = None,

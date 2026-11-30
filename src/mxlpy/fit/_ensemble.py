@@ -29,8 +29,7 @@ from mxlpy.minimizers.abstract import Bounds, LossFn, MinimizerProtocol
 from mxlpy.parallel import parallelise
 from mxlpy.runners import DynamicRunner, SteadyStateRunner
 from mxlpy.simulator import _normalise_protocol_index
-
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 __all__ = [
     "ensemble_protocol_time_course",
@@ -80,7 +79,7 @@ def ensemble_steady_state(
 ) -> EnsembleFit[SteadyStateModelBuilder]: ...
 
 
-def ensemble_steady_state[M: _Model](
+def ensemble_steady_state[M: AnyModel](
     ensemble: Sequence[M],
     *,
     p0: dict[str, float],

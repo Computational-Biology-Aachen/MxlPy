@@ -34,13 +34,8 @@ from mxlpy.symbolic.jacobian import _generated, all_parameter_values
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
-    from mxlpy._kinetic_builder import KineticModelBuilder
-    from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy.integrators import IntegratorType
-    from mxlpy.types import Array
-
-    type _Model = KineticModelBuilder | OdeModelBuilder
-
+    from mxlpy.types import Array, DynamicModel
 __all__ = ["NEWTON_SCALE", "Tape", "TapeTooLarge", "forward", "supports"]
 
 _DP = ct.POINTER(ct.c_double)
@@ -133,7 +128,7 @@ class _Functions:
 
 
 def _compile(
-    model: _Model, wrt: list[str], outputs: list[str], backend: str
+    model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
 ) -> _Functions | NativeUnsupported:
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
@@ -435,7 +430,7 @@ class Tape:
 
 
 def forward(
-    model: _Model,
+    model: DynamicModel,
     times: Array,
     columns: list[str],
     wrt: list[str],

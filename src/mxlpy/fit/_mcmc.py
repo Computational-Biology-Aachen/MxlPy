@@ -21,8 +21,6 @@ import pandas as pd
 from scipy import stats
 from wadler_lindig import pformat
 
-from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit._gradient import GradientResidual
 from mxlpy.fit._problem import _Problem, setup_problem
@@ -49,7 +47,7 @@ __all__ = [
     "mcmc",
 ]
 
-type _Model = KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder
+from mxlpy.types import AnyModel
 
 # Relative spread of the chains' starting points around x0
 _START_JITTER = 0.1
@@ -449,7 +447,7 @@ def _start_values(
 
 
 def _check_inputs(
-    model: _Model, data: Data, noise: NoiseLike | None, y0: Mapping[str, float] | None
+    model: AnyModel, data: Data, noise: NoiseLike | None, y0: Mapping[str, float] | None
 ) -> None:
     conditions = as_conditions(data)
     if noise is None and (
@@ -469,7 +467,7 @@ def _check_inputs(
 
 
 def mcmc(
-    model: _Model,
+    model: AnyModel,
     data: Data,
     *,
     prior: Mapping[str, Prior],
