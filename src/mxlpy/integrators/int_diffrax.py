@@ -83,7 +83,7 @@ class Diffrax(AbstractIntegrator):
             Integration result containing time points and values.
 
         """
-        steps = 100 if steps is None else steps
+        steps = 100 if steps is None else steps + 1
 
         return self.integrate_time_course(
             time_points=np.linspace(self.t0, t_end, steps, dtype=float)
@@ -122,11 +122,14 @@ class Diffrax(AbstractIntegrator):
             stepsize_controller=self.stepsize_controller,
         )
 
-        t = np.atleast_1d(np.array(res.ts, dtype=float))
+        # res.ts holds the requested time points, but in JAX's float32
+        t = np.atleast_1d(np.asarray(time_points, dtype=float))
         y = np.atleast_2d(np.array(res.ys, dtype=float).T)
 
-        self.t0 = t[-1]
-        self.y0 = y[-1]
+        # Keep the pytree structure of the rhs output (a tuple) so the next
+        # protocol segment can continue from here
+        self.t0 = float(t[-1])
+        self.y0 = tuple(float(i) for i in y[-1])
         return Result(TimeCourse(time=t, values=y))
 
     def integrate_to_steady_state(
