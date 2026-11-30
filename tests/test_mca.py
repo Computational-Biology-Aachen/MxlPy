@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pandas as pd
 import pytest
+import sympy
 from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
@@ -16,10 +17,12 @@ from matplotlib.figure import Figure
 from mxlpy import (
     KineticModelBuilder,
     KineticRunner,
+    OdeModelBuilder,
     Simulator,
     SteadyStateModelBuilder,
     fns,
     mca,
+    to_symbolic_model,
 )
 from mxlpy.mca import (
     RateCharacteristics,
@@ -565,6 +568,46 @@ def test_steady_state_stability_spectral_abscissa_matches_eigenvalues() -> None:
     result = steady_state_stability(linear_chain(), ss)
     max_real = max(float(ev.real) for ev in result.eigenvalues)
     assert result.spectral_abscissa == pytest.approx(max_real)
+
+
+def test_steady_state_stability_ode_model() -> None:
+    model = (
+        OdeModelBuilder()
+        .add_parameter("k", 2.0)
+        .add_diff_eq("S", 1.0, fns.mass_action_1s, args=["S", "k"])
+    )
+    result = steady_state_stability(model, {"S": 1.0})
+    np.testing.assert_allclose(result.eigenvalues, [2.0])
+    assert result.classification == "unstable node"
+
+
+def test_steady_state_stability_hidden_state_block() -> None:
+    """Deep hidden-state blocks used to be expanded symbolically (#252)."""
+    model = linear_chain().add_hidden_states(
+        "aug",
+        n_hidden=2,
+        layers=(4, 4, 4),
+        targets=["A"],
+        mechanism="additive",
+        init_scale=0.5,
+    )
+    ss = {k: 0.5 + 0.1 * i for i, k in enumerate(model.get_variable_names())}
+    result = steady_state_stability(model, ss)
+
+    sym = to_symbolic_model(model, expand=False)
+    values: dict[sympy.Basic, sympy.Basic] = {
+        sym.variables[k]: sympy.Float(v) for k, v in ss.items()
+    }
+    values |= {
+        sym.parameters[k]: sympy.Float(v) for k, v in sym.parameter_values.items()
+    }
+    for name, expr in sym.intermediates.items():
+        values[sympy.Symbol(name)] = sympy.Float(float(expr.xreplace(values)))  # type: ignore[arg-type]
+    jac = np.array(sym.jacobian().xreplace(values).evalf().tolist(), dtype=float)
+    expected = np.linalg.eigvals(jac)
+    np.testing.assert_allclose(
+        np.sort_complex(result.eigenvalues), np.sort_complex(expected), rtol=1e-10
+    )
 
 
 ###############################################################################

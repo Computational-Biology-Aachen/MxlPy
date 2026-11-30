@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 import sympy
@@ -12,16 +12,16 @@ from wadler_lindig import pformat
 
 from mxlpy.meta._via_sym_repr import (
     SymbolicDerived,
-    SymbolicFn,
     SymbolicReaction,
     SymbolicReadout,
     _get_dependencies_and_leaves,
     _get_order,
     model_to_symbolic_repr,
 )
-from mxlpy.meta.sympy_tools import list_of_symbols
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from mxlpy._kinetic_builder import KineticModelBuilder
 
 __all__ = [
@@ -32,7 +32,29 @@ __all__ = [
 
 @dataclass
 class SymbolicModel:
-    """Symbolic model."""
+    """Symbolic model.
+
+    Attributes
+    ----------
+    variables
+        Variable symbols. `eqs[i]` is the diff eq of the i-th variable
+    parameters
+        Parameter symbols
+    external
+        Symbols of model data
+    eqs
+        Right-hand side of every variable, in the order of `variables`
+    initial_conditions
+        Initial values of the variables
+    parameter_values
+        Values of the parameters
+    intermediates
+        Derived quantities and reactions the `eqs` still refer to by name, in
+        evaluation order. Each expression only depends on variables,
+        parameters, data, time and earlier intermediates. Empty for a fully
+        expanded model, see `expanded`
+
+    """
 
     variables: dict[str, sympy.Symbol]
     parameters: dict[str, sympy.Symbol]
@@ -40,21 +62,93 @@ class SymbolicModel:
     eqs: list[sympy.Expr]
     initial_conditions: dict[str, float]
     parameter_values: dict[str, float]
+    intermediates: dict[str, sympy.Expr] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         return pformat(self)
 
-    def jacobian(self) -> sympy.Matrix:
-        """Get jacobian of symbolic model."""
-        # FIXME: don't rely on ordering of variables
-        return sympy.Matrix(self.eqs).jacobian(
-            sympy.Matrix(list(self.variables.values()))
-        )
+    def expand[T: (sympy.Basic, sympy.MatrixBase)](self, expr: T) -> T:
+        """Substitute all intermediates into `expr`, e.g. a `jacobian`.
+
+        The result can grow exponentially with the nesting depth of the
+        intermediates, e.g. for hidden-state blocks with several layers.
+        """
+        if not self.intermediates:
+            return expr
+        values: dict[sympy.Basic, sympy.Basic] = {}
+        for name, value in self.intermediates.items():
+            values[sympy.Symbol(name)] = value.xreplace(values)
+        # Every value is already fully expanded, so one simultaneous structural
+        # pass suffices, unlike subs, which re-walks the growing expression
+        # once per key.
+        return cast(T, expr.xreplace(values))
+
+    def expanded(self) -> SymbolicModel:
+        """Model with all intermediates substituted, giving closed-form `eqs`."""
+        if not self.intermediates:
+            return self
+        eqs = self.expand(sympy.Tuple(*self.eqs)).args
+        return replace(self, eqs=cast(list[sympy.Expr], list(eqs)), intermediates={})
+
+    def jacobian(self, wrt: Sequence[sympy.Symbol] | None = None) -> sympy.Matrix:
+        """Jacobian of `eqs` w.r.t. `wrt`, by default the variables.
+
+        Propagates the derivatives through the intermediates with the chain
+        rule, so the result may refer to intermediates. Substituting them
+        (see `expanded`) gives the Jacobian of the expanded model.
+
+        Parameters
+        ----------
+        wrt
+            Symbols of variables and / or parameters to differentiate with
+            respect to, e.g. `list(sym.parameters.values())` for the
+            parameter sensitivities of the rhs
+
+        Returns
+        -------
+        sympy.Matrix
+            (len(eqs), len(wrt)) Jacobian
+
+        Raises
+        ------
+        ValueError
+            If `wrt` contains an intermediate
+
+        """
+        cols = list(self.variables.values()) if wrt is None else list(wrt)
+        names = {sympy.Symbol(k) for k in self.intermediates}
+        if bad := [str(s) for s in cols if s in names]:
+            msg = f"Can't differentiate w.r.t. intermediates {bad}"
+            raise ValueError(msg)
+
+        # symbol -> {column: d symbol / d cols[column]}
+        grad: dict[sympy.Basic, dict[int, sympy.Expr]] = {
+            s: {k: sympy.Integer(1)} for k, s in enumerate(cols)
+        }
+
+        def gradient(expr: sympy.Expr) -> dict[int, sympy.Expr]:
+            out: dict[int, sympy.Expr] = {}
+            for arg in expr.free_symbols & grad.keys():
+                if not grad[arg] or (partial := expr.diff(arg)) == 0:
+                    continue
+                for k, dk in grad[arg].items():
+                    out[k] = out.get(k, sympy.Integer(0)) + partial * dk
+            return out
+
+        for name, expr in self.intermediates.items():
+            grad[sympy.Symbol(name)] = gradient(expr)
+
+        jac = sympy.zeros(len(self.eqs), len(cols))
+        for i, eq in enumerate(self.eqs):
+            for k, dk in gradient(eq).items():
+                jac[i, k] = dk
+        return jac
 
 
 def to_symbolic_model(
     model: KineticModelBuilder,
     *,
+    expand: bool = True,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]] | None = None,
 ) -> SymbolicModel:
     """Convert model into symbolic representation.
@@ -63,6 +157,13 @@ def to_symbolic_model(
     ----------
     model
         Model to convert
+    expand
+        Substitute every derived quantity and reaction into the diff eqs, so
+        they only depend on variables, parameters, data and time. Otherwise
+        they are kept as `SymbolicModel.intermediates`, which keeps the
+        expressions linear in the model size, e.g. for hidden-state blocks
+        with several layers, whose expanded form grows exponentially with
+        their depth
     custom_fns
         Sympy expressions to substitute for functions that cannot be parsed
         from source.
@@ -80,44 +181,17 @@ def to_symbolic_model(
     )
     rsr = sr.reduce()
 
+    var_names = model.get_variable_names()
     initial_conditions = model.get_initial_conditions()
     parameter_values = model.get_addressable_values()
 
-    variables: dict[str, sympy.Symbol] = dict(
-        zip(
-            initial_conditions,
-            cast(list[sympy.Symbol], list_of_symbols(initial_conditions)),
-            strict=True,
-        )
-    )
-    parameters: dict[str, sympy.Symbol] = dict(
-        zip(
-            parameter_values,
-            cast(list[sympy.Symbol], list_of_symbols(parameter_values)),
-            strict=True,
-        )
-    )
-    data: dict[str, sympy.Symbol] = dict(
-        zip(
-            model._data,  # noqa: SLF001
-            cast(list[sympy.Symbol], list_of_symbols(model._data)),  # noqa: SLF001
-            strict=True,
-        )
-    )
+    variables = {k: sympy.Symbol(k) for k in var_names}
+    parameters = {k: sympy.Symbol(k) for k in parameter_values}
+    data = {k: sympy.Symbol(k) for k in model._data}  # noqa: SLF001
 
     # Every derived/reaction/surrogate expression only refers to its own
-    # immediate arguments (by name), which is exactly what per-language,
-    # per-statement codegen wants. A Jacobian instead needs one closed-form
-    # expression per diff eq, so we walk components in dependency order,
-    # substituting each one's already-fully-expanded value into its
-    # dependents, until only variables/parameters/data/time remain.
-    subs_map: dict[str, sympy.Expr] = {
-        **variables,
-        **parameters,
-        **data,
-        "time": sympy.Symbol("time"),
-    }
-
+    # immediate arguments (by name), so walking the components in dependency
+    # order gives the intermediates in evaluation order.
     diff_eq_symbols = {
         s.name
         for expr in rsr.diffeqs.values()
@@ -125,19 +199,15 @@ def to_symbolic_model(
         if isinstance(s, sympy.Symbol)
     }
     deps = _get_dependencies_and_leaves(model, diff_eq_symbols)
+    intermediates: dict[str, sympy.Expr] = {}
 
-    def _expand(name: str) -> None:
+    def _add(name: str) -> None:
         fn = rsr.derived.get(name) or rsr.reactions.get(name)
         if fn is None:
             return
-        if isinstance(fn, SymbolicFn):
-            pass
-        elif isinstance(fn, (SymbolicDerived, SymbolicReaction, SymbolicReadout)):
+        if isinstance(fn, (SymbolicDerived, SymbolicReaction, SymbolicReadout)):
             fn = fn.fn
-        subs_map[name] = cast(
-            sympy.Expr,
-            fn.expr.xreplace({sympy.Symbol(a): subs_map[a] for a in fn.args}),
-        )
+        intermediates[name] = fn.expr
 
     for name in _get_order(model):
         if name in variables or name in parameters:
@@ -145,25 +215,18 @@ def to_symbolic_model(
         if (srg := sr.surrogates.get(name)) is not None:
             for output in srg.outputs:
                 if output in deps:
-                    _expand(output)
+                    _add(output)
             continue
         if name in deps:
-            _expand(name)
+            _add(name)
 
-    # Every value is already fully expanded, so one simultaneous structural
-    # pass suffices. subs would apply the keys one after another, re-walking
-    # the growing expression for each of them (98% of the runtime before).
-    full_subs = {sympy.Symbol(k): v for k, v in subs_map.items()}
-    eqs = [
-        cast(sympy.Expr, rsr.diffeqs[name].xreplace(full_subs))
-        for name in model.get_variable_names()
-    ]
-
-    return SymbolicModel(
+    sym = SymbolicModel(
         variables=variables,
         parameters=parameters,
-        eqs=eqs,
-        initial_conditions=initial_conditions,
-        parameter_values=parameter_values,
         external=data,
+        eqs=[rsr.diffeqs[name] for name in var_names],
+        initial_conditions={k: initial_conditions[k] for k in var_names},
+        parameter_values=parameter_values,
+        intermediates=intermediates,
     )
+    return sym.expanded() if expand else sym

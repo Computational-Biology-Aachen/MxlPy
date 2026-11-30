@@ -115,7 +115,7 @@ elas.xs("v1", level=1)       # time x variables of one reaction
 
 ### Steady-state stability
 
-Classify a steady state from the eigenvalues of the Jacobian. `steady_state_stability(model, y0)` returns a `SteadyStateStability` with `eigenvalues`, `spectral_abscissa` (largest real part; negative ⟺ stable), `is_stable`, `has_oscillatory` (any nonzero imaginary part), and `classification` (`"stable node"`, `"stable spiral"`, `"unstable node"`, `"unstable spiral"`, `"saddle point"`, `"centre"`, `"non-hyperbolic"`).
+Classify a steady state from the eigenvalues of the Jacobian. `steady_state_stability(model, y0)` returns a `SteadyStateStability` with `eigenvalues`, `spectral_abscissa` (largest real part; negative ⟺ stable), `is_stable`, `has_oscillatory` (any nonzero imaginary part), and `classification` (`"stable node"`, `"stable spiral"`, `"unstable node"`, `"unstable spiral"`, `"saddle point"`, `"centre"`, `"non-hyperbolic"`). The Jacobian is evaluated numerically at the steady state with the chain rule through the model graph (`symbolic.jacobian_fn`), so its cost grows linearly with the model, also for deep hidden-state blocks.
 
 ```python
 from mxlpy import Simulator

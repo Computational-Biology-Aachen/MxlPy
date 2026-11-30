@@ -56,8 +56,7 @@ from mxlpy.scan import (
     steady_state,
 )
 from mxlpy.simulation import Evaluation, OdeSimulation, Simulation, _align_time
-from mxlpy.symbolic.jacobian import compile_derivatives
-from mxlpy.symbolic.symbolic_model import to_symbolic_model
+from mxlpy.symbolic.jacobian import compile_derivatives, jacobian_fn
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -951,12 +950,16 @@ class SteadyStateStability:
 
 
 def steady_state_stability(
-    model: KineticModelBuilder,
+    model: KineticModelBuilder | OdeModelBuilder,
     steady_state: dict[str, float],
     *,
     threshold: float = 1e-10,
 ) -> SteadyStateStability:
     """Classify local stability of a steady state via Jacobian eigenvalues.
+
+    The Jacobian is evaluated numerically at the steady state (and time 0)
+    with the chain rule through the model graph, see
+    `mxlpy.symbolic.jacobian_fn`, using the model's current parameter values.
 
     Parameters
     ----------
@@ -981,13 +984,10 @@ def steady_state_stability(
         'stable node'
 
     """
-    sym = to_symbolic_model(model)
-    J_sym = sym.jacobian()
-
-    subs: dict = {s: steady_state[name] for name, s in sym.variables.items()}
-    subs |= {s: sym.parameter_values[name] for name, s in sym.parameters.items()}
-    J_num = np.array(J_sym.subs(subs).tolist(), dtype=complex)
-    eigenvalues = np.linalg.eigvals(J_num)
+    jac = jacobian_fn(model)(
+        0.0, np.array([steady_state[k] for k in model.get_variable_names()])
+    )
+    eigenvalues = np.linalg.eigvals(jac)
 
     real_parts = eigenvalues.real
     spectral_abscissa = float(real_parts.max())

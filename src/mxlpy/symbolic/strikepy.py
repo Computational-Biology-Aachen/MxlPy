@@ -608,7 +608,8 @@ def check_identifiability(model: SymbolicModel, outputs: list[sympy.Symbol]) -> 
     Parameters
     ----------
     model
-        Symbolic model to analyse
+        Symbolic model to analyse. Intermediates of a model created with
+        `to_symbolic_model(..., expand=False)` are expanded first
     outputs
         List of symbols representing measured outputs
 
@@ -618,6 +619,7 @@ def check_identifiability(model: SymbolicModel, outputs: list[sympy.Symbol]) -> 
         Identifiability and observability results
 
     """
+    model = model.expanded()
     strike_model = StrikepyModel(
         states=list(model.variables.values()),
         pars=list(model.parameters.values()),

@@ -260,7 +260,8 @@ Support across the library:
 | `fit.*steady_state` (single / group / ensemble / joint) | ✓ | ✓ | ✓ |
 | `fit.*time_course` / `*protocol_time_course`, `joint_mixed` | ✓ | ✓ | — |
 | `mca.response_coefficients`, `mc.response_coefficients`, `sensitivity` | ✓ | ✓ | ✓ |
-| flux elasticities, `mca.rate_characteristics`, `steady_state_stability`, carousel fits, `compare` | ✓ | — | — |
+| flux elasticities, `mca.rate_characteristics`, carousel fits, `compare` | ✓ | — | — |
+| `steady_state_stability` | ✓ | ✓ | — |
 | `save` / `load`, `meta.generate_model_code_mxlweb` | ✓ | ✓ | ✓ |
 
 Results without fluxes (or variables) raise a `TypeError` on `.fluxes` (or `.variables`) and on `(variables, fluxes)` unpacking; use `.combined`. A joint fit may mix builders (`FitSettings` are generic); steady-state models reject a per-model `y0` and time-course fits.

@@ -1,10 +1,12 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import numpy as np
+import pytest
 import sympy
 
-from mxlpy import KineticModelBuilder
+from mxlpy import KineticModelBuilder, fns
 from mxlpy.surrogates import qss
-from mxlpy.symbolic import to_symbolic_model
+from mxlpy.symbolic import SymbolicModel, to_symbolic_model
 from tests.models import m_2v_2p_2d_2r, m_derived_stoichiometry
 
 
@@ -73,3 +75,93 @@ def test_to_symbolic_model_dynamic_stoichiometry() -> None:
     sym = to_symbolic_model(m_derived_stoichiometry())
     assert len(sym.eqs) == 1
     assert sympy.simplify(sym.eqs[0] - 1) == 0
+
+
+def _deep_block(n_layers: int) -> KineticModelBuilder:
+    """S -> P -> with a hidden-state block of `n_layers` hidden layers on S."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k1": 1.0, "k2": 0.5})
+        .add_variables({"S": 1.0, "P": 0.5})
+        .add_reaction(
+            "v1", fns.mass_action_1s, args=["S", "k1"], stoichiometry={"S": -1, "P": 1}
+        )
+        .add_reaction(
+            "v2", fns.mass_action_1s, args=["P", "k2"], stoichiometry={"P": -1}
+        )
+        .add_hidden_states(
+            "aug",
+            n_hidden=2,
+            layers=(4,) * n_layers,
+            targets=["S"],
+            mechanism="additive",
+            init_scale=0.5,
+        )
+    )
+
+
+def _numeric(sym: SymbolicModel, jac: sympy.Matrix, x: dict[str, float]) -> np.ndarray:
+    """Evaluate `jac` with the intermediates evaluated one after another."""
+    values: dict[sympy.Basic, sympy.Basic] = {
+        sym.variables[k]: sympy.Float(v) for k, v in x.items()
+    }
+    values |= {
+        sym.parameters[k]: sympy.Float(v) for k, v in sym.parameter_values.items()
+    }
+    for name, expr in sym.intermediates.items():
+        values[sympy.Symbol(name)] = sympy.Float(float(expr.xreplace(values)))  # type: ignore[arg-type]
+    return np.array(jac.xreplace(values).evalf().tolist(), dtype=float)
+
+
+def test_to_symbolic_model_lazy_keeps_intermediates() -> None:
+    model = m_2v_2p_2d_2r()
+    lazy = to_symbolic_model(model, expand=False)
+    expanded = to_symbolic_model(model)
+
+    assert lazy.intermediates
+    assert not expanded.intermediates
+    assert list(lazy.variables) == model.get_variable_names()
+    for a, b in zip(lazy.expanded().eqs, expanded.eqs, strict=True):
+        assert sympy.simplify(a - b) == 0
+
+
+@pytest.mark.parametrize("n_layers", [1, 2, 3])
+def test_lazy_jacobian_matches_expanded_for_deep_blocks(n_layers: int) -> None:
+    model = _deep_block(n_layers)
+    lazy = to_symbolic_model(model, expand=False)
+    expanded = to_symbolic_model(model)
+    x = {k: 0.3 + 0.2 * i for i, k in enumerate(lazy.variables)}
+
+    np.testing.assert_allclose(
+        _numeric(lazy, lazy.jacobian(), x),
+        _numeric(expanded, expanded.jacobian(), x),
+        rtol=1e-12,
+    )
+
+    # d eqs / d parameters, e.g. for sensitivities
+    pars = list(lazy.parameters.values())
+    np.testing.assert_allclose(
+        _numeric(lazy, lazy.jacobian(pars), x),
+        _numeric(expanded, expanded.jacobian(pars), x),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+
+
+def test_lazy_form_grows_linearly_with_block_depth() -> None:
+    def ops(n_layers: int, *, expand: bool) -> int:
+        sym = to_symbolic_model(_deep_block(n_layers), expand=expand)
+        return sum(sympy.count_ops(e) for e in [*sym.eqs, *sym.intermediates.values()])
+
+    lazy = [ops(n, expand=False) for n in (1, 2, 3)]
+    expanded = [ops(n, expand=True) for n in (1, 2, 3)]
+    # each layer of width 4 adds the same number of operations
+    assert lazy[2] - lazy[1] == lazy[1] - lazy[0]
+    assert expanded[2] - expanded[1] > 2 * (expanded[1] - expanded[0])
+
+
+def test_jacobian_rejects_intermediates() -> None:
+    lazy = to_symbolic_model(m_2v_2p_2d_2r(), expand=False)
+    name = next(iter(lazy.intermediates))
+    with pytest.raises(ValueError, match="intermediates"):
+        lazy.jacobian([sympy.Symbol(name)])

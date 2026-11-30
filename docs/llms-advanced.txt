@@ -13,8 +13,18 @@ import sympy
 from mxlpy import to_symbolic_model, symbolic
 
 sym = to_symbolic_model(model)
-sym.jacobian()        # symbolic Jacobian
+sym.eqs               # closed-form diff eqs, eqs[i] belongs to list(sym.variables)[i]
+sym.jacobian()        # symbolic Jacobian d eqs / d variables
+sym.jacobian(list(sym.parameters.values()))  # d eqs / d parameters
+
+lazy = to_symbolic_model(model, expand=False)
+lazy.intermediates    # {name: expr} of derived quantities / reactions, evaluation order
+lazy.jacobian()       # chain rule through the intermediates, refers to them by name
+lazy.expand(lazy.jacobian())  # substitute them -> equals sym.jacobian()
+lazy.expanded()       # SymbolicModel with closed-form eqs
 ```
+
+`expand=False` keeps the expressions linear in the model size. Fully expanded eqs grow exponentially with the nesting depth of derived quantities, e.g. for hidden-state blocks with several layers. `check_identifiability` expands a lazy model itself.
 
 ### Structural identifiability
 
