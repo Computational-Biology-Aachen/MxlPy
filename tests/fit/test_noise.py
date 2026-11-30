@@ -255,11 +255,11 @@ def test_censored_fit_beats_dropping() -> None:
 )
 def test_tobit_weight_matches_quadrature(lower: float, upper: float) -> None:
     mu, sigma = 0.3, 0.7
-    noise = _bind_noise(
-        fit.Noise(sigma, lower_limit=lower, upper_limit=upper),
-        pd.DataFrame({"x": [mu]}),
+    weight = float(
+        _tobit_weight(
+            np.array([lower]), np.array([upper]), np.array([mu]), np.array([sigma])
+        )[0]
     )
-    weight = float(_tobit_weight(noise, np.array([mu]), np.array([sigma]))[0])
     lo, hi = (lower - mu) / sigma, (upper - mu) / sigma
     inside = integrate.quad(lambda z: z**2 * stats.norm.pdf(z), lo, hi)[0]
     tails = 0.0
@@ -300,6 +300,84 @@ def test_fisher_information_censored_observable_is_less_informative() -> None:
     late = data["x"].to_numpy() < 0.3
     assert (ratio[late] < 0.5).all()
     assert (ratio[data["x"].to_numpy() > 1.0] > 0.99).all()
+
+
+_DATA_FREE_NOISES = [
+    pytest.param(fit.Noise(absolute=0.05), id="absolute"),
+    pytest.param(fit.Noise(absolute=0.02, relative=0.1), id="combined"),
+    pytest.param(fit.Noise(absolute=0.02, relative=0.1, form="sd"), id="combined-sd"),
+    pytest.param(
+        fit.Noise(absolute={"x": 0.03, "y": 0.01}, relative=0.2), id="per-obs"
+    ),
+    pytest.param(fit.Noise(absolute=0.02, relative=0.1, lower_limit=0.4), id="lower"),
+    pytest.param(
+        fit.Noise(absolute=0.05, lower_limit={"x": 0.2}, upper_limit=1.5),
+        id="limits",
+    ),
+]
+
+
+def _prediction() -> pd.DataFrame:
+    x = A * np.exp(-K * T)
+    return pd.DataFrame({"x": x, "y": 1.6 - x}, index=T)
+
+
+@pytest.mark.parametrize("noise", _DATA_FREE_NOISES)
+def test_d_sigma_matches_finite_differences(noise: fit.Noise) -> None:
+    pred = _prediction()
+    d_sigma = noise.d_sigma(pred)
+    assert isinstance(d_sigma, pd.DataFrame)
+    assert d_sigma.index.equals(pred.index)
+    assert d_sigma.columns.equals(pred.columns)
+    h = 1e-6
+    fd = (noise.sigma(pred + h) - noise.sigma(pred - h)) / (2 * h)
+    np.testing.assert_allclose(d_sigma, fd, rtol=1e-6, atol=1e-12)
+    series = noise.d_sigma(pred.iloc[3])
+    assert isinstance(series, pd.Series)
+    np.testing.assert_allclose(series, d_sigma.iloc[3])
+
+
+@pytest.mark.parametrize("noise", _DATA_FREE_NOISES)
+@pytest.mark.parametrize("variance_term", [True, False])
+def test_fisher_weights_match_bound_noise(
+    noise: fit.Noise,
+    variance_term: bool,  # noqa: FBT001
+) -> None:
+    pred = _prediction()
+    weights = noise.fisher_weights(pred, variance_term=variance_term)
+    assert isinstance(weights, pd.DataFrame)
+    assert weights.columns.equals(pred.columns)
+    # the data only sets which entries are censored, not the expected information
+    bound = _bind_noise(noise, pred + 1.0)
+    rows = bound.fisher_weights(pred.to_numpy().ravel(), variance_term=variance_term)
+    expected = sum(r * r for r in rows)
+    np.testing.assert_allclose(weights.to_numpy().ravel(), expected, rtol=1e-12)
+    # closed form w = τ/sigma² + 2(sigma'/sigma)²
+    sigma = noise.sigma(pred).to_numpy()
+    d_sigma = noise.d_sigma(pred).to_numpy()
+    limited = noise.lower_limit is not None or noise.upper_limit is not None
+    if not limited:
+        closed = 1 / sigma**2 + (2 * (d_sigma / sigma) ** 2 if variance_term else 0)
+        np.testing.assert_allclose(weights, closed, rtol=1e-12)
+    else:
+        assert (weights.to_numpy() <= 1 / sigma**2 * (1 + 1e-12)).all()
+
+
+def test_fisher_weights_reproduce_fisher_information() -> None:
+    data = _truth()
+    noise = fit.Noise(absolute=0.02, relative=0.1, lower_limit=0.3)
+    fim = identify.fisher_information(
+        _decay(), data, {"k": K}, noise=noise, variance_term=True
+    )
+    x = data["x"].to_numpy()
+    dx = -T * x  # d x / d k of A exp(-k t)
+    w = np.asarray(noise.fisher_weights(data)["x"])
+    assert float(fim.matrix.iloc[0, 0]) == pytest.approx(np.sum(w * dx**2), rel=1e-4)
+    without = identify.fisher_information(_decay(), data, {"k": K}, noise=noise)
+    w0 = np.asarray(noise.fisher_weights(data, variance_term=False)["x"])
+    assert float(without.matrix.iloc[0, 0]) == pytest.approx(
+        np.sum(w0 * dx**2), rel=1e-4
+    )
 
 
 ###############################################################################

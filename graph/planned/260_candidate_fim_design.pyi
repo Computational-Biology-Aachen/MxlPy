@@ -62,27 +62,6 @@ class Condition(Setting):
     Module: mxlpy.fit
     """
 
-class Noise:
-    """Data-free noise weights on predictions.
-
-    Module: mxlpy.fit
-    """
-
-    def d_sigma(self, prediction: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
-        """dσ/dy evaluated on a prediction (no data needed).
-
-        Provides: data_free_noise_weights
-        """
-
-    def fisher_weights(
-        self, prediction: pd.Series | pd.DataFrame, *, variance_term: bool = True
-    ) -> pd.Series | pd.DataFrame:
-        """Per-entry weights of the Gaussian FIM, incl. the exact variance term.
-
-        Calls: fit.losses._BoundNoise.fisher_weights
-        Provides: data_free_noise_weights
-        """
-
 class Candidate(Setting):
     """A candidate experiment: a condition without data plus observables, times and costs.
 

@@ -69,6 +69,9 @@ noise_model:
 
 data_free_noise_weights:
   description: Noise weights and dσ/dy evaluated on predictions without data (variance term of the Gaussian FIM)
+  providers:
+    - fit.Noise.d_sigma
+    - fit.Noise.fisher_weights
 
 multi_condition_fit:
   description: Fits and likelihoods over several data sets / experimental conditions

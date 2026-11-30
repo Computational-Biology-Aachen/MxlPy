@@ -160,12 +160,15 @@ noise = fit.Noise(
 )
 fit.time_course(model, p0=p0, data=data, loss_fn=fit.GaussianNll(noise), minimizer=fit.LeastSquaresMinimizer())
 noise.sigma(prediction)               # sigma per entry, evaluated on a prediction
+noise.d_sigma(prediction)             # dsigma/dŷ per entry
+noise.fisher_weights(prediction, variance_term=True)  # per-entry FIM weight w: F = Jᵀ diag(w) J
 ```
 
 - sigma is evaluated on the **prediction**, never the data (works without data, e.g. for designs). Nothing is estimated (`fit.estimate_sigma` gives a data-based starting value).
 - NLL = Σ [½z² + log(sigma/a)] over observed entries (log term relative to the absolute part, 1 where a = 0; constant noise reproduces the old chi²/2 exactly) + Σ −log Φ(u) over censored entries, u = (L − ŷ)/sigma (lower) or (ŷ − U)/sigma (upper). Censored entries may be NaN in the data if marked in `censored`.
 - Least squares: residuals = standardised z (√(−2 log Φ) for censored entries) plus a second block sign(ŷ)·√(2 log(sigma/a)) for the log term, so Σr²/2 = NLL exactly; Jacobians by the chain rule from the prediction's sensitivities. Relative noise **without** an absolute part has no least-squares form: `TypeError`, use `LocalScipyMinimizer` (its gradient is dNLL/dŷ directly, adjoints included). The native compiled LM falls back to scipy for relative noise / limits.
 - `identify.fisher_information(..., noise=, variance_term=False)`: expected information, design rows `J/sigma(ŷ)` times √w for observables with detection limits (w = expected information of a censored normal, Tobit: 1 far from the limit, → 0 deep below it); `variance_term=True` adds rows √2·sigma'/sigma·J (exact Gaussian FIM for prediction-dependent sigma) and a last index level `term` ("mean"/"variance") to `design`.
+- `noise.fisher_weights(prediction, variance_term=True)` (data-free, for designs): w = τ/sigma² + 2(sigma'/sigma)², τ the Tobit factor of entries with limits (which get no variance term); same shape as the prediction. Default `variance_term=True` (exact expected FIM), unlike `fisher_information`'s Gauss-Newton default.
 - Losses are called `loss_fn(prediction, data)` (as documented by `(y_pred, y_true)`); custom losses should follow this order.
 
 ### Several data sets (`fit.Condition`)

@@ -167,12 +167,89 @@ class Noise:
             Model prediction (time course or steady state)
 
         """
+        sigma, _ = self._sigma(prediction)
+        return _like(sigma, prediction)
+
+    def d_sigma(self, prediction: pd.Series | pd.DataFrame) -> pd.Series | pd.DataFrame:
+        """Derivative dsigma/dŷ of the standard deviation, shaped like `prediction`.
+
+        - `form="variance"`: dsigma/dŷ = b²ŷ / sigma (0 where sigma = 0)
+        - `form="sd"`: dsigma/dŷ = b·sign(ŷ)
+
+        It needs no data, e.g. for the variance term of the Fisher
+        information of a planned experiment.
+
+        Parameters
+        ----------
+        prediction
+            Model prediction (time course or steady state)
+
+        """
+        _, d_sigma = self._sigma(prediction)
+        return _like(d_sigma, prediction)
+
+    def fisher_weights(
+        self, prediction: pd.Series | pd.DataFrame, *, variance_term: bool = True
+    ) -> pd.Series | pd.DataFrame:
+        """Per-entry weights w of the expected Gaussian Fisher information.
+
+        With J the Jacobian of the prediction w.r.t. the parameters, the
+        expected information of measuring every entry once is
+        F = Jᵀ diag(w) J, with
+
+            w = τ / sigma² + 2 (sigma' / sigma)²
+
+        where sigma' = dsigma/dŷ (`d_sigma`). The second (variance) term is
+        the information in the dependence of sigma on the prediction; it's
+        left out without `variance_term` (the Gauss-Newton weights of the
+        residuals only, like `identify.fisher_information`'s default).
+
+        τ is the expected (Tobit) information of a normal censored at the
+        `lower_limit` L and `upper_limit` U relative to an uncensored one,
+        with l = (L - ŷ)/sigma and h = (U - ŷ)/sigma:
+
+            τ = Φ(h) - Φ(l) + lφ(l) - hφ(h) + φ(l)²/Φ(l) + φ(h)²/(1 - Φ(h))
+
+        and τ = 1 without limits. It depends only on the prediction and the
+        limits, so it needs no data (`censored` marks data and is ignored).
+        Entries with a limit get no variance term.
+
+        Parameters
+        ----------
+        prediction
+            Model prediction (time course or steady state)
+        variance_term
+            Whether to include the information of sigma's dependence on the
+            prediction (the exact expected information)
+
+        """
+        sigma, d_sigma = self._sigma(prediction)
+        lower = _broadcast(cast(float, self.lower_limit), prediction, -np.inf)
+        upper = _broadcast(cast(float, self.upper_limit), prediction, np.inf)
+        rows = _fisher_row_weights(
+            prediction.to_numpy(dtype=float),
+            sigma,
+            d_sigma,
+            lower,
+            upper,
+            variance_term=variance_term,
+        )
+        return _like(np.sum(np.square(rows), axis=0), prediction)
+
+    def _sigma(self, prediction: pd.Series | pd.DataFrame) -> tuple[Array, Array]:
+        """Sigma and dsigma/dŷ at `prediction`, as arrays shaped like it."""
         a = _broadcast(cast(float, self.absolute), prediction, 0.0)
         b = _broadcast(cast(float, self.relative), prediction, 0.0)
-        sigma, _ = _sigma(a, b, prediction.to_numpy(dtype=float), self.form)
-        if isinstance(prediction, pd.Series):
-            return pd.Series(sigma, index=prediction.index, name=prediction.name)
-        return pd.DataFrame(sigma, index=prediction.index, columns=prediction.columns)
+        return _sigma(a, b, prediction.to_numpy(dtype=float), self.form)
+
+
+def _like(
+    values: Array, prediction: pd.Series | pd.DataFrame
+) -> pd.Series | pd.DataFrame:
+    """`values` labelled like `prediction`."""
+    if isinstance(prediction, pd.Series):
+        return pd.Series(values, index=prediction.index, name=prediction.name)
+    return pd.DataFrame(values, index=prediction.index, columns=prediction.columns)
 
 
 def _bind_noise(noise: Noise, data: pd.Series | pd.DataFrame) -> _BoundNoise:
@@ -429,28 +506,46 @@ class _BoundNoise:
         """Row weights of the expected Fisher information, one array per block.
 
         The design rows are the prediction Jacobian times each weight, so
-        that the information is their Gram matrix: 1/sigma per entry, times
-        √w of the expected (Tobit) information of entries with detection
-        limits, and with `variance_term` a second block √2·sigma'/sigma from the
-        dependence of sigma on the prediction (entries without limits only).
+        that the information is their Gram matrix, see `_fisher_row_weights`.
         """
         sigma, d_sigma = self.sigma(pred)
-        limited = np.isfinite(self.lower) | np.isfinite(self.upper)
-        weights: list[Array] = [np.sqrt(_tobit_weight(self, pred, sigma)) / sigma]
-        if variance_term:
-            weights.append(np.where(limited, 0.0, math.sqrt(2) * d_sigma / sigma))
-        return weights
+        return _fisher_row_weights(
+            pred, sigma, d_sigma, self.lower, self.upper, variance_term=variance_term
+        )
 
 
-def _tobit_weight(noise: _BoundNoise, pred: Array, sigma: Array) -> Array:
+def _fisher_row_weights(
+    pred: Array,
+    sigma: Array,
+    d_sigma: Array,
+    lower: Array,
+    upper: Array,
+    *,
+    variance_term: bool,
+) -> list[Array]:
+    """Row weights of the expected Fisher information, one array per block.
+
+    1/sigma per entry times √τ of the expected (Tobit) information of entries
+    with detection limits, and with `variance_term` a second block
+    √2·sigma'/sigma from the dependence of sigma on the prediction (entries
+    without limits only). The per-entry Fisher weight is their sum of squares.
+    """
+    limited = np.isfinite(lower) | np.isfinite(upper)
+    weights: list[Array] = [np.sqrt(_tobit_weight(lower, upper, pred, sigma)) / sigma]
+    if variance_term:
+        weights.append(np.where(limited, 0.0, math.sqrt(2) * d_sigma / sigma))
+    return weights
+
+
+def _tobit_weight(lower: Array, upper: Array, pred: Array, sigma: Array) -> Array:
     """Expected information of a censored normal relative to an uncensored one.
 
     With l = (L - ŷ)/sigma and h = (U - ŷ)/sigma: Φ(h) - Φ(l) + lφ(l) - hφ(h)
     + φ(l)²/Φ(l) + φ(h)²/(1 - Φ(h)); 1 without limits.
     """
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
-        lo = (noise.lower - pred) / sigma
-        hi = (noise.upper - pred) / sigma
+        lo = (lower - pred) / sigma
+        hi = (upper - pred) / sigma
 
         def pdf(x: Array) -> Array:
             return np.where(np.isfinite(x), np.exp(-0.5 * x * x - _LOG_SQRT_2PI), 0.0)
