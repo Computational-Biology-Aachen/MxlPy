@@ -266,9 +266,9 @@ def test_condition_specific_names() -> None:
     assert res.model.get_parameter_values()["k"] == pars["k"]
     assert res.loss < fixed.loss
 
-    with pytest.raises(ValueError, match="need a value in p0"):
+    with pytest.raises(ValueError, match="aren't estimated"):
         fit.augmented_time_course(model, data=data, p0={"k": 1.0})
-    with pytest.raises(KeyError, match="renames unknown"):
+    with pytest.raises(ValueError, match="sets unknown parameters"):
         fit.augmented_time_course(
             model,
             data={"a": fit.Condition(_data(), local={"nope": "k_b"})},

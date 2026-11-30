@@ -27,7 +27,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -38,7 +38,7 @@ from mxlpy import fns
 from mxlpy._computed_names import _check_not_computed
 from mxlpy.distributions import Normal
 from mxlpy.fit._joint import _minimize_joint
-from mxlpy.fit._problem import _joint
+from mxlpy.fit._problem import _joint, check_estimable, make_parts
 from mxlpy.fit._single import _settings_for
 from mxlpy.fit.abstract import Condition, as_conditions
 from mxlpy.fit.callbacks import Callback, tagged
@@ -359,18 +359,20 @@ def _augmented(
     ):
         msg = f"Parameters set by a condition can't be refined: {refined}"
         raise ValueError(msg)
+    # every data set's noise, so the shared checks of joint fits apply
+    conditions = {
+        k: replace(
+            c,
+            noise=_noise_of(noise, k, data_sets)
+            if c.noise is None
+            else as_noise(c.noise),
+        )
+        for k, c in conditions.items()
+    }
+    check_estimable(
+        make_parts(model, conditions, None, y0=None, protocol=None), list(p0)
+    )
     renamed = {v for c in conditions.values() for v in (c.local or {}).values()}
-    for name, cond in conditions.items():
-        renames = dict(cond.local or {})
-        if missing := sorted(set(renames.values()) - set(p0)):
-            msg = f"Condition-specific names of {name!r} need a value in p0: {missing}"
-            raise ValueError(msg)
-        if unknown := sorted(set(renames) - set(model.get_parameter_names())):
-            msg = f"Condition {name!r} renames unknown parameters {unknown}"
-            raise KeyError(msg)
-        if both := sorted(set(renames) & set(cond.parameters or {})):
-            msg = f"Condition {name!r} both sets and renames {both}"
-            raise ValueError(msg)
     model = deepcopy(model)
     raw = model.get_raw_hidden_states(as_copy=False)
     blocks = list(raw) if blocks is None else list(blocks)
@@ -417,11 +419,7 @@ def _augmented(
         if fit_h0:
             local |= _local_h0(part, blocks, name)
         observed = df.copy()
-        data_noise = noises[name] = (
-            _noise_of(noise, name, data_sets)
-            if cond.noise is None
-            else as_noise(cond.noise)
-        )
+        data_noise = noises[name] = cast(Noise, cond.noise)
         if correction_penalty > 0:
             # the corrections as pseudo observations of zero
             for t in terms:
