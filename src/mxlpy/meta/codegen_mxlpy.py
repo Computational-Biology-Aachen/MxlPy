@@ -19,6 +19,7 @@ from mxlpy.meta.source_tools import fn_to_source
 from mxlpy.types import (
     Derived,
     InitialAssignment,
+    Mechanism,
     Parameter,
     Reaction,
     Readout,
@@ -29,6 +30,7 @@ from mxlpy.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from mxlpy._hidden_states import HiddenStates
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.surrogates.abstract import SurrogateProtocol
 
@@ -309,11 +311,7 @@ def _codegen_term(
     ctx: Context,
 ) -> str:
     fn_name = _handle_fn_source(k, term.fn, ctx=ctx)
-    mechanism = term.mechanism
-    if mechanism.name is not None:
-        mechanism_src = repr(mechanism.name)
-    else:
-        mechanism_src = _handle_fn_source(f"{k}_mechanism", mechanism.fn, ctx=ctx)
+    mechanism_src = _mechanism_source(k, term.mechanism, ctx=ctx)
     return (
         f"{ctx.first}.add_term(\n"
         f"{ctx.space}  {k!r},\n"
@@ -324,6 +322,90 @@ def _codegen_term(
         f"{_codegen_names(term, ctx=ctx)}"
         f"{ctx.space})"
     )
+
+
+def _mechanism_source(k: str, mechanism: Mechanism, *, ctx: Context) -> str:
+    if mechanism.name is not None:
+        return repr(mechanism.name)
+    return _handle_fn_source(f"{k}_mechanism", mechanism.fn, ctx=ctx)
+
+
+def _codegen_hidden_states(k: str, block: HiddenStates, *, ctx: Context) -> str:
+    """`add_hidden_states` with the block's structure, then its values as literals.
+
+    The weights overwrite the initial ones, so the seed only keeps the
+    block's identity (e.g. for `.mxl.json`).
+    """
+    *hidden, output = block.layers
+    activations = {layer.activation for layer in hidden}
+    if (
+        any(layer.expression is not None for layer in block.layers)
+        or len(activations) > 1
+        or output.activation is not None
+    ):
+        msg = (
+            f"Hidden-state block {k!r}: only blocks with one named activation for "
+            "all hidden layers and a linear output layer can be generated as "
+            "code, save the model with mxlpy.save instead"
+        )
+        raise NotImplementedError(msg)
+    s = f"{ctx.space}  "
+    args = [
+        repr(k),
+        f"n_hidden={block.n_hidden!r}",
+        f"targets={block.targets!r}",
+        f"mechanism={_mechanism_source(k, block.mechanism, ctx=ctx)}",
+        f"layers={tuple(layer.width for layer in hidden)!r}",
+    ]
+    if activations:
+        args.append(f"activation={activations.pop()!r}")
+    args.append(f"inputs={block.inputs!r}")
+    if scales := {
+        i: float(v)
+        for i, v in zip(block.inputs, block.input_scales, strict=True)
+        if v != 1
+    }:
+        args.append(f"input_scales={scales!r}")
+    if block.scale is not None:
+        args.append(f"scale={block.scale!r}")
+    args.append(f"seed={block.seed!r}")
+
+    values = [
+        repr(k),
+        "weights=[\n"
+        + "".join(f"{s}    {w.tolist()!r},\n" for w in block.weights)
+        + f"{s}]",
+        f"biases={[b.tolist() for b in block.biases]!r}",
+    ]
+    if block.n_hidden > 0:
+        values.append(f"readout={block.readout.tolist()!r}")
+        values.append(f"h0={block.h0.tolist()!r}")
+    if scales := {
+        t: float(v)
+        for t, v in zip(block.targets, block.output_scales, strict=True)
+        if v != 1
+    }:
+        values.append(f"output_scales={scales!r}")
+
+    out = [
+        f"{ctx.first}.add_hidden_states(\n"
+        + "".join(f"{s}{a},\n" for a in args)
+        + f"{ctx.space})",
+        f"{ctx.first}.update_hidden_states(\n"
+        + "".join(f"{s}{a},\n" for a in values)
+        + f"{ctx.space})",
+    ]
+    states = block.state_names(k)
+    for i, ia in block.h0_assignments.items():
+        fn_name = _handle_fn_source(states[i], ia.fn, ctx=ctx)
+        ctx.mxlpy_imports.add("InitialAssignment")
+        out.append(
+            f"{ctx.first}.update_variable(\n"
+            f"{s}{states[i]!r},\n"
+            f"{s}initial_value=InitialAssignment(fn={fn_name}, args={ia.args!r}),\n"
+            f"{ctx.space})"
+        )
+    return "\n".join(out)
 
 
 def _codegen_readout(
@@ -357,6 +439,10 @@ def generate_mxlpy_code(
     docstring: str | None = None,
 ) -> str:
     """Generate MxlPy source code without a symbolic representation round-trip.
+
+    Hidden-state blocks are written with their weights, readout and `h0` as
+    literals, after the user terms, so terms on one target compose in the
+    same order.
 
     Parameters
     ----------
@@ -406,14 +492,14 @@ def generate_mxlpy_code(
         if (gen := _codegen_surrogate(k, surrogate, ctx=ctx)) is not None:
             surrogate_source.append(gen)
 
-    if blocks := list(model.get_raw_hidden_states(as_copy=False)):
-        msg = f"Hidden-state blocks can't be generated as code yet ({blocks}), save the model with mxlpy.serialize instead"
-        raise NotImplementedError(msg)
-
-    # Terms
+    # Terms, then blocks: terms on one target compose in this order
     term_source = [
         _codegen_term(k, term, ctx=ctx) for k, term in model.get_raw_terms().items()
     ]
+    term_source.extend(
+        _codegen_hidden_states(k, block, ctx=ctx)
+        for k, block in model.get_raw_hidden_states(as_copy=False).items()
+    )
 
     # Readouts
     readout_source = []

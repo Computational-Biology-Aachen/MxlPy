@@ -14,6 +14,7 @@ from mxlpy.meta._via_sym_repr import (
     SymbolicDerived,
     SymbolicFn,
     SymbolicReaction,
+    SymbolicReadout,
     _get_dependencies_and_leaves,
     _get_order,
     model_to_symbolic_repr,
@@ -131,7 +132,7 @@ def to_symbolic_model(
             return
         if isinstance(fn, SymbolicFn):
             pass
-        elif isinstance(fn, (SymbolicDerived, SymbolicReaction)):
+        elif isinstance(fn, (SymbolicDerived, SymbolicReaction, SymbolicReadout)):
             fn = fn.fn
         subs_map[name] = cast(
             sympy.Expr,

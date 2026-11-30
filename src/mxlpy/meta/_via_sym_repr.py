@@ -17,6 +17,13 @@ from wadler_lindig import pformat
 
 from mxlpy import _topo
 from mxlpy._terms import TermNode, lower_terms
+from mxlpy.meta.codegen_latex import (
+    apply_corrections,
+    hidden_states_lhs_tex,
+    hidden_states_rhs_tex,
+    hidden_states_table_tex,
+    hidden_states_term_tex,
+)
 from mxlpy.meta.identifiers import canonical_identifier_map
 from mxlpy.meta.source_tools import fn_to_sympy_expr, fn_to_sympy_exprs
 from mxlpy.meta.sympy_tools import (
@@ -39,10 +46,11 @@ from mxlpy.units import Quantity, unit_to_json
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from mxlpy._hidden_states import HiddenStatesSummary
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy._steady_state_builder import SteadyStateModelBuilder
-    from mxlpy.types import DiffEq, Parameter, Reaction, Readout, Variable
+    from mxlpy.types import DiffEq, Mechanism, Parameter, Reaction, Readout, Variable
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -298,7 +306,7 @@ class ReducedSymbolicRepr:
 
     variables: dict[str, SymbolicVariable]
     parameters: dict[str, SymbolicParameter]
-    derived: dict[str, SymbolicDerived]
+    derived: dict[str, SymbolicDerived | SymbolicReadout | SymbolicFn]
     reactions: dict[str, SymbolicReaction]
     diffeqs: dict[str, sympy.Expr]
 
@@ -388,8 +396,17 @@ class SymbolicRepr:
             },
         )
 
-    def reduce(self) -> ReducedSymbolicRepr:
-        all_derived = self.derived | self.readouts
+    def all_reactions(
+        self,
+    ) -> tuple[
+        dict[str, SymbolicReaction],
+        dict[str, SymbolicDerived | SymbolicReadout | SymbolicFn],
+    ]:
+        """Reactions incl. surrogate fluxes, and derived incl. readouts and surrogate outputs."""
+        all_derived: dict[str, SymbolicDerived | SymbolicReadout | SymbolicFn] = {
+            **self.derived,
+            **self.readouts,
+        }
         all_reactions = dict(self.reactions)
 
         for srg in self.surrogates.values():
@@ -402,19 +419,28 @@ class SymbolicRepr:
                     )
                 else:
                     all_derived[out] = fn
+        return all_reactions, all_derived
+
+    def fan_out(self, fluxes: Mapping[str, SymbolicReaction]) -> dict[str, sympy.Expr]:
+        """Sum of `fluxes` times their stoichiometry, by variable."""
+        diffeqs: dict[str, sympy.Expr] = {i: sympy.Integer(0) for i in self.variables}
+        for rate, rxn in fluxes.items():
+            for cpd, factor in rxn.stoichiometry.items():
+                if isinstance(factor, SymbolicFn):
+                    diffeqs[cpd] += sympy.Symbol(rate) * factor.expr  # pyright: ignore[reportOperatorIssue]
+                else:
+                    diffeqs[cpd] += sympy.Symbol(rate) * factor  # pyright: ignore[reportOperatorIssue]
+        return diffeqs
+
+    def reduce(self) -> ReducedSymbolicRepr:
+        all_reactions, all_derived = self.all_reactions()
 
         # Term contributions are computed quantities, not reactions, but fan
         # out into the diff eqs like reaction rates
         for k, term in self.terms.items():
             all_derived[k] = term.fn
 
-        diffeqs: dict[str, sympy.Expr] = {i: sympy.Integer(0) for i in self.variables}
-        for rate, rxn in (all_reactions | self.terms).items():
-            for cpd, factor in rxn.stoichiometry.items():
-                if isinstance(factor, SymbolicFn):
-                    diffeqs[cpd] += sympy.Symbol(rate) * factor.expr  # pyright: ignore[reportOperatorIssue]
-                else:
-                    diffeqs[cpd] += sympy.Symbol(rate) * factor  # pyright: ignore[reportOperatorIssue]
+        diffeqs = self.fan_out(all_reactions | self.terms)
 
         return ReducedSymbolicRepr(
             variables=self.variables,
@@ -3013,8 +3039,117 @@ def _tex_math_table2_diff(
 
 
 @dataclass
+class _CompactRepr:
+    """A reduced model with terms and hidden-state blocks kept compact."""
+
+    rsr: ReducedSymbolicRepr
+    hidden_states: list[HiddenStatesSummary]
+    # LaTeX of the stand-in symbols for block terms and networks
+    symbol_names: dict[sympy.Symbol, str]
+    # dh/dt of every block with hidden states, by block name
+    networks: dict[str, sympy.Symbol]
+
+
+def _compact_repr(
+    model: KineticModelBuilder | OdeModelBuilder,
+    *,
+    custom_fns: dict[str, sympy.Expr | list[sympy.Expr]],
+) -> _CompactRepr:
+    """Reduced model for LaTeX, terms acting through their mechanism.
+
+    User terms are derived quantities, shown with their mechanism on their
+    target (`+ t`, `(1 + t)`, or the callable written out). Hidden-state
+    blocks are stand-in symbols: `s (W h)_x` on each target and one network
+    `NN(u / s_u, h)` per block, without their states, nodes and weights.
+    """
+    sr = model_to_symbolic_repr(model, custom_fns=custom_fns, only_warn=True)
+    rsr = sr.reduce()
+    blocks = model.get_raw_hidden_states(as_copy=False)
+    user_terms = model.get_raw_terms()
+    if not blocks and not user_terms:
+        return _CompactRepr(rsr=rsr, hidden_states=[], symbol_names={}, networks={})
+
+    summaries = [v.summary(k) for k, v in blocks.items()]
+    symbol_names: dict[sympy.Symbol, str] = {}
+    corrections: dict[str, list[tuple[sympy.Expr, Mechanism]]] = {}
+    for k, term in user_terms.items():
+        corrections.setdefault(term.target, []).append(
+            (sympy.Symbol(k), term.mechanism)
+        )
+    networks: dict[str, sympy.Symbol] = {}
+    for summary in summaries:
+        for target in summary.targets:
+            sym = sympy.Symbol(f"__hidden_states_{summary.name}_{target}")
+            symbol_names[sym] = hidden_states_term_tex(summary, target)
+            corrections.setdefault(target, []).append((sym, summary.mechanism))
+        if summary.n_hidden > 0:
+            sym = sympy.Symbol(f"__hidden_states_{summary.name}")
+            symbol_names[sym] = hidden_states_rhs_tex(summary)
+            networks[summary.name] = sym
+
+    hidden = {h for b in summaries for h in b.states}
+    weights = set(model.get_weight_names())
+    lowered = set(model._hidden_state_nodes()) | set(model._all_terms())  # noqa: SLF001
+    derived: dict[str, SymbolicDerived | SymbolicReadout | SymbolicFn] = {
+        k: v for k, v in rsr.derived.items() if k not in lowered
+    }
+    for k, term in user_terms.items():
+        derived[k] = _fn_to_symbolic_repr(
+            k, term.fn, term.args, only_warn=True, custom_fns=custom_fns
+        )
+
+    def _corrected(name: str, expr: sympy.Expr) -> sympy.Expr:
+        return apply_corrections(expr, corrections.get(name, []), origin=name)
+
+    reactions = {
+        k: SymbolicFn(fn_name=v.fn_name, expr=_corrected(k, v.expr), args=v.args)
+        if k in corrections
+        else v
+        for k, v in cast(dict[str, SymbolicFn], rsr.reactions).items()
+    }
+    fluxes, _ = sr.all_reactions()
+    diffeqs = {
+        k: _corrected(k, v) for k, v in sr.fan_out(fluxes).items() if k not in hidden
+    }
+    return _CompactRepr(
+        rsr=ReducedSymbolicRepr(
+            variables={k: v for k, v in rsr.variables.items() if k not in hidden},
+            parameters={k: v for k, v in rsr.parameters.items() if k not in weights},
+            derived=derived,
+            reactions=cast(dict[str, SymbolicReaction], reactions),
+            diffeqs=diffeqs,
+        ),
+        hidden_states=summaries,
+        symbol_names=symbol_names,
+        networks=networks,
+    )
+
+
+def _diff_eq_exprs(compact: _CompactRepr) -> dict[str, sympy.Expr]:
+    """Diff eqs and block networks by their LaTeX left-hand side."""
+    out: dict[str, sympy.Expr] = {
+        _tex_lhs(_math_name(k)): v for k, v in compact.rsr.diffeqs.items()
+    }
+    for b in compact.hidden_states:
+        if (network := compact.networks.get(b.name)) is not None:
+            out[hidden_states_lhs_tex(b)] = network
+    return out
+
+
+def _with_block_tables(section: str, blocks: list[HiddenStatesSummary]) -> str:
+    """`section` followed by the table of every hidden-state block."""
+    return "\n\n".join(
+        [i for i in (section, *map(hidden_states_table_tex, blocks)) if i]
+    )
+
+
+@dataclass
 class LatexCodegen:
-    """Generated code split into four sections ready for emission."""
+    """Generated code split into four sections ready for emission.
+
+    Hidden-state blocks are one network equation each, among the diff eqs,
+    followed by a table of their structure.
+    """
 
     parameters: list[tuple[str, sympy.Expr]]
     variables: list[tuple[str, sympy.Expr]]
@@ -3023,11 +3158,30 @@ class LatexCodegen:
     diff_eqs: list[tuple[str, sympy.Expr]]
     long_name_cutoff: int
     symbol_names: dict[sympy.Symbol, str]
+    hidden_states: list[HiddenStatesSummary] = field(default_factory=list)
 
     def full(self) -> str:
         return "\n\n".join(i for i in self.as_default() if len(i) > 0)
 
+    def _with_tables(
+        self, sections: tuple[str, str, str, str, str]
+    ) -> tuple[str, str, str, str, str]:
+        *rest, diff_eqs = sections
+        return (*rest, _with_block_tables(diff_eqs, self.hidden_states))  # type: ignore[return-value]
+
     def as_default(self) -> tuple[str, str, str, str, str]:
+        """Parameter and variable tables, equations and the block tables."""
+        return self._with_tables(self._as_default())
+
+    def as_aligned(self) -> tuple[str, str, str, str, str]:
+        """All sections as `align*` blocks, and the block tables."""
+        return self._with_tables(self._as_aligned())
+
+    def as_tables(self) -> tuple[str, str, str, str, str]:
+        """All sections as tables, and the block tables."""
+        return self._with_tables(self._as_tables())
+
+    def _as_default(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_math_table2(
                 headers=("Parameter name", "Parameter value"),
@@ -3074,7 +3228,7 @@ class LatexCodegen:
             else "",
         )
 
-    def as_aligned(self) -> tuple[str, str, str, str, str]:
+    def _as_aligned(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_align_block(
                 self.parameters,
@@ -3103,7 +3257,7 @@ class LatexCodegen:
             ),
         )
 
-    def as_tables(self) -> tuple[str, str, str, str, str]:
+    def _as_tables(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_math_table2(
                 headers=("Parameter name", "Parameter value"),
@@ -3203,11 +3357,13 @@ def generate_model_code_latex(
         {} if gls is None else {sympy.Symbol(orig): tex for orig, tex in gls.items()}
     )
 
-    rsr = model_to_symbolic_repr(
-        model,
-        custom_fns={} if custom_fns is None else custom_fns,
-        only_warn=True,
-    ).reduce()
+    compact = _compact_repr(model, custom_fns={} if custom_fns is None else custom_fns)
+    rsr = compact.rsr
+    networks = [
+        (hidden_states_lhs_tex(b), compact.networks[b.name])
+        for b in compact.hidden_states
+        if b.name in compact.networks
+    ]
 
     return LatexCodegen(
         variables=[
@@ -3232,9 +3388,11 @@ def generate_model_code_latex(
             for k, der in rsr.derived.items()
         ],
         reactions=[(_math_name(k), rxn.expr) for k, rxn in rsr.reactions.items()],
-        diff_eqs=[(_tex_lhs(_math_name(k)), eq) for k, eq in rsr.diffeqs.items()],
+        diff_eqs=[(_tex_lhs(_math_name(k)), eq) for k, eq in rsr.diffeqs.items()]
+        + networks,
         long_name_cutoff=long_name_cutoff,
-        symbol_names=symbol_names,
+        symbol_names=compact.symbol_names | symbol_names,
+        hidden_states=compact.hidden_states,
     )
 
 
@@ -3249,11 +3407,31 @@ class DiffLatexCodegen:
     diff_eqs: list[tuple[str, sympy.Expr | None, sympy.Expr | None]]
     long_name_cutoff: int
     symbol_names: dict[sympy.Symbol, str]
+    # Blocks of the new model, only the changed ones with `only_changes`
+    hidden_states: list[HiddenStatesSummary] = field(default_factory=list)
 
     def full(self) -> str:
         return "\n\n".join(i for i in self.as_default() if len(i) > 0)
 
+    def _with_tables(
+        self, sections: tuple[str, str, str, str, str]
+    ) -> tuple[str, str, str, str, str]:
+        *rest, diff_eqs = sections
+        return (*rest, _with_block_tables(diff_eqs, self.hidden_states))  # type: ignore[return-value]
+
     def as_default(self) -> tuple[str, str, str, str, str]:
+        """Parameter and variable tables, equations and the block tables."""
+        return self._with_tables(self._as_default())
+
+    def as_aligned(self) -> tuple[str, str, str, str, str]:
+        """All sections as `align*` blocks, and the block tables."""
+        return self._with_tables(self._as_aligned())
+
+    def as_tables(self) -> tuple[str, str, str, str, str]:
+        """All sections as tables, and the block tables."""
+        return self._with_tables(self._as_tables())
+
+    def _as_default(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_math_table2_diff(
                 headers=("Parameter name", "Parameter value"),
@@ -3300,7 +3478,7 @@ class DiffLatexCodegen:
             else "",
         )
 
-    def as_aligned(self) -> tuple[str, str, str, str, str]:
+    def _as_aligned(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_align_block_diff(
                 self.parameters,
@@ -3329,7 +3507,7 @@ class DiffLatexCodegen:
             ),
         )
 
-    def as_tables(self) -> tuple[str, str, str, str, str]:
+    def _as_tables(self) -> tuple[str, str, str, str, str]:
         return (
             _tex_math_table2_diff(
                 headers=("Parameter name", "Parameter value"),
@@ -3434,8 +3612,9 @@ def generate_latex_diff(
     )
     _custom = {} if custom_fns is None else custom_fns
 
-    old_rsr = model_to_symbolic_repr(old, custom_fns=_custom, only_warn=True).reduce()
-    new_rsr = model_to_symbolic_repr(new, custom_fns=_custom, only_warn=True).reduce()
+    old_compact = _compact_repr(old, custom_fns=_custom)
+    new_compact = _compact_repr(new, custom_fns=_custom)
+    old_rsr, new_rsr = old_compact.rsr, new_compact.rsr
 
     def _build_rows(
         old_items: dict[str, sympy.Expr],
@@ -3474,7 +3653,9 @@ def generate_latex_diff(
         }
 
     def _fn_exprs(
-        items: Mapping[str, SymbolicDerived | SymbolicReaction | SymbolicFn],
+        items: Mapping[
+            str, SymbolicDerived | SymbolicReadout | SymbolicReaction | SymbolicFn
+        ],
     ) -> dict[str, sympy.Expr]:
         # Reduced reactions and surrogate outputs are bare functions
         return {
@@ -3504,12 +3685,17 @@ def generate_latex_diff(
             _math_name,
         ),
         diff_eqs=_build_rows(
-            old_rsr.diffeqs,
-            new_rsr.diffeqs,
-            lambda k: _tex_lhs(_math_name(k)),
+            _diff_eq_exprs(old_compact),
+            _diff_eq_exprs(new_compact),
+            lambda k: k,
         ),
         long_name_cutoff=long_name_cutoff,
-        symbol_names=symbol_names,
+        symbol_names=old_compact.symbol_names | new_compact.symbol_names | symbol_names,
+        hidden_states=[
+            b
+            for b in new_compact.hidden_states
+            if not only_changes or b not in old_compact.hidden_states
+        ],
     )
 
 

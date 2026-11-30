@@ -455,3 +455,95 @@ def test_h0_assignment_gradients() -> None:
         rtol=5e-3,
         atol=1e-5,
     )
+
+
+###############################################################################
+# Public API for code generation (#250)
+###############################################################################
+
+
+def test_block_without_hidden_states() -> None:
+    model = _model().add_hidden_states(
+        "nn", n_hidden=0, layers=(3,), targets=["S", "v2"], mechanism="relative"
+    )
+    block = model.get_raw_hidden_states()["nn"]
+    assert model.get_hidden_state_names() == []
+    assert block.layers[-1].width == 2
+    assert block.readout.shape == (2, 0)
+    # the output layer starts small, so the block starts as a small correction
+    assert np.all(np.abs(block.weights[-1]) <= 1e-2 * math.sqrt(6 / 5))
+    rhs = model.get_right_hand_side()
+    base = _model().get_right_hand_side()
+    np.testing.assert_allclose(_f(rhs["S"]), _f(base["S"]), rtol=0.1)
+    with pytest.raises(ValueError, match="negative"):
+        _model().add_hidden_states(
+            "nn", n_hidden=-1, targets=["S"], mechanism="additive"
+        )
+
+
+def test_scale_parameter() -> None:
+    model = _model().add_parameter("sc", 0.0)
+    model.add_hidden_states(
+        "aug", n_hidden=1, targets=["S"], mechanism="additive", scale="sc"
+    )
+    assert model.get_raw_hidden_states()["aug"].scale == "sc"
+    rhs = model.get_right_hand_side({"S": 1.0, "P": 0.5, "aug_h0": 0.7})
+    assert _f(rhs["S"]) == _f(_model().get_right_hand_side()["S"])
+    with pytest.raises(ValueError, match="read by the hidden-state blocks"):
+        model.remove_parameter("sc")
+    with pytest.raises(KeyError, match="isn't a parameter"):
+        _model().add_hidden_states(
+            "aug", n_hidden=1, targets=["S"], mechanism="additive", scale="nope"
+        )
+
+
+def test_update_hidden_states_weights() -> None:
+    model = _augmented()
+    block = model.get_raw_hidden_states()["aug"]
+    weights = [w + 1 for w in block.weights]
+    biases = [b - 1 for b in block.biases]
+    readout = np.zeros_like(block.readout)
+    model.update_hidden_states(
+        "aug",
+        weights=[w.tolist() for w in weights],
+        biases=biases,
+        readout=readout,
+    )
+    new = model.get_raw_hidden_states()["aug"]
+    for a, b in zip(new.weights + new.biases, weights + biases, strict=True):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(new.readout, readout)
+    expected = _model().get_right_hand_side()
+    rhs = model.get_right_hand_side()
+    assert np.array_equal(np.asarray(rhs[["S", "P"]], dtype=float), expected)
+    with pytest.raises(ValueError, match="expected 2 weights"):
+        model.update_hidden_states("aug", weights=weights[:1])
+    with pytest.raises(ValueError, match="need the shape"):
+        model.update_hidden_states("aug", readout=np.zeros((3, 3)))
+    # nothing was changed by the failed updates
+    np.testing.assert_array_equal(
+        model.get_raw_hidden_states()["aug"].weights[0], weights[0]
+    )
+    with pytest.raises(ValueError, match="need the shape"):
+        model.update_hidden_states(
+            "aug", weights=weights, biases=[np.zeros(1), np.zeros(1)]
+        )
+    np.testing.assert_array_equal(
+        model.get_raw_hidden_states()["aug"].weights[0], weights[0]
+    )
+
+
+def test_summary() -> None:
+    model = _augmented().update_variable(
+        "aug_h1", InitialAssignment(fn=fns.twice, args=["k1"])
+    )
+    summary = model.get_raw_hidden_states()["aug"].summary("aug")
+    assert summary.states == ["aug_h0", "aug_h1"]
+    assert summary.layer_sizes == [4, 3, 2]
+    assert summary.activations == ["tanh", None]
+    assert summary.input_scales == {"S": 1.0, "P": 1.0}
+    assert summary.output_scales == {"S": 1.0, "v2": 1.0}
+    assert summary.mechanism.name == "relative"
+    assert summary.n_weights == len(model.get_weight_names())
+    assert summary.h0["aug_h0"] == 0.0
+    assert isinstance(summary.h0["aug_h1"], InitialAssignment)

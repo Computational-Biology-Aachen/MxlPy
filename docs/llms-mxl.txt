@@ -173,6 +173,8 @@ plot.correction(res)
 - Weight names are mxlweb-core's; fits give them signed default bounds and leave them linear under `transform="log"`.
 - With `W = 0` the derivatives of the mechanistic variables are bit-identical; trajectories agree to solver tolerance (h takes part in step-size control).
 - `.mxl.json`: terms, blocks (`nn_blocks` with `hidden_states`, `input_scales`, `output_scales`) need spec_version 0.5; every `nn_blocks` entry loads as a symbolic block (also mxlweb's, any mechanism).
+- `add_hidden_states(..., n_hidden=0)` is a correction without memory (mxlweb's `nn_blocks`): the network's outputs act on the targets directly. `scale="p"` multiplies every target's term by the parameter `p`. `update_hidden_states(name, weights=..., biases=..., readout=..., h0=..., input_scales=..., output_scales=...)` sets whole arrays.
+- `meta.generate_mxlpy_code` writes blocks with their weights as literals; the LaTeX exporters show one network equation and a structure table per block, see [code & LaTeX generation](llms-io.txt).
 
 ## Reaction carousel (`mxlpy.carousel`)
 

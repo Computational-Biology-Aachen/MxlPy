@@ -41,7 +41,9 @@ from mxlpy.meta.sympy_tools import expr_to_fn
 from mxlpy.types import Derived, InitialAssignment, Mechanism, StructureToken, Term
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from numpy.typing import ArrayLike
 
     from mxlpy.types import Array, MechanismLike
 
@@ -49,6 +51,7 @@ __all__ = [
     "ACTIVATIONS",
     "HiddenStates",
     "HiddenStatesMixin",
+    "HiddenStatesSummary",
     "LoweredHiddenStates",
     "NNLayer",
     "WEIGHT_WARNING_THRESHOLD",
@@ -117,6 +120,60 @@ class LoweredHiddenStates:
     states: list[str]
     nodes: dict[str, Derived]
     terms: dict[str, Term]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class HiddenStatesSummary:
+    """Structure of a hidden-state block, without its weights.
+
+    What a reader needs to understand the block: the LaTeX exporters print it
+    instead of the lowered equations.
+
+    Attributes
+    ----------
+    name
+        Name of the block
+    n_hidden
+        Number of hidden states, 0 for a Markovian correction
+    states
+        Names of the hidden states
+    inputs
+        Names the network reads besides the hidden states
+    input_scales
+        Scale of every input, by input name
+    targets
+        Variables or reactions the block corrects
+    output_scales
+        Scale of every target's term, by target name
+    mechanism
+        How each readout combines with its target
+    layer_sizes
+        Number of units from the network's input (inputs and hidden states)
+        to its output layer
+    activations
+        Activation name of every layer, None for linear
+    scale
+        Parameter multiplying every target's term, None for none
+    n_weights
+        Number of weights, including biases and the readout
+    h0
+        Initial value of every hidden state: a number or an initial assignment
+
+    """
+
+    name: str
+    n_hidden: int
+    states: list[str]
+    inputs: list[str]
+    input_scales: dict[str, float]
+    targets: list[str]
+    output_scales: dict[str, float]
+    mechanism: Mechanism
+    layer_sizes: list[int]
+    activations: list[str | None]
+    scale: str | None
+    n_weights: int
+    h0: dict[str, float | InitialAssignment]
 
 
 @dataclass(kw_only=True, slots=True)
@@ -192,6 +249,36 @@ class HiddenStates:
     def state_names(self, name: str) -> list[str]:
         """Names of the hidden states."""
         return [f"{name}_h{i}" for i in range(self.n_hidden)]
+
+    def summary(self, name: str) -> HiddenStatesSummary:
+        """Structure of the block, without its weights."""
+        states = self.state_names(name)
+        return HiddenStatesSummary(
+            name=name,
+            n_hidden=self.n_hidden,
+            states=states,
+            inputs=list(self.inputs),
+            input_scales={
+                k: float(v) for k, v in zip(self.inputs, self.input_scales, strict=True)
+            },
+            targets=list(self.targets),
+            output_scales={
+                k: float(v)
+                for k, v in zip(self.targets, self.output_scales, strict=True)
+            },
+            mechanism=self.mechanism,
+            layer_sizes=[
+                len(self.inputs) + self.n_hidden,
+                *(layer.width for layer in self.layers),
+            ],
+            activations=[layer.activation for layer in self.layers],
+            scale=self.scale,
+            n_weights=self.n_weights,
+            h0={
+                h: self.h0_assignments.get(i, float(self.h0[i]))
+                for i, h in enumerate(states)
+            },
+        )
 
     def term_names(self, name: str) -> list[str]:
         """Names of the terms: `dh/dt` of every state, then every target."""
@@ -360,6 +447,21 @@ def init_hidden_states(
     )
 
 
+def _checked_arrays(
+    name: str, what: str, old: list[Array], new: Sequence[ArrayLike]
+) -> list[tuple[Array, Array]]:
+    """`(array, new values)` pairs, if every new value has its array's shape."""
+    if len(new) != len(old):
+        msg = f"Hidden states {name!r}: expected {len(old)} {what}, got {len(new)}"
+        raise ValueError(msg)
+    out = [(o, np.asarray(v, dtype=float)) for o, v in zip(old, new, strict=True)]
+    for o, v in out:
+        if v.shape != o.shape:
+            msg = f"Hidden states {name!r}: {what} need the shape {o.shape}, not {v.shape}"
+            raise ValueError(msg)
+    return out
+
+
 def _check_scales(name: str, scales: Mapping[str, float]) -> None:
     if bad := sorted(k for k, v in scales.items() if not (float(v) > 0)):
         msg = (
@@ -404,6 +506,7 @@ class HiddenStatesMixin:
         activation: Activation = "tanh",
         inputs: list[str] | None = None,
         input_scales: Mapping[str, float] | None = None,
+        scale: str | None = None,
         init_scale: float = 1e-2,
         seed: int = 0,
     ) -> Self:
@@ -413,6 +516,8 @@ class HiddenStatesMixin:
         `(W h)_k` with `mechanism`. The hidden states give the model memory:
         delays, unmodelled slow processes and history dependence, which a
         correction depending only on the current state can't provide.
+        Without hidden states (`n_hidden=0`) the network's outputs correct
+        the targets directly, `nn(x / s)_k`.
 
         The weights are not parameters: `get_weight_names()` lists them,
         `get_addressable_names()` lists parameters and weights for fits,
@@ -430,7 +535,8 @@ class HiddenStatesMixin:
         name
             Name of the block, prefix of all its names
         n_hidden
-            Number of hidden states
+            Number of hidden states, 0 for a correction without memory
+            (mxlweb's `nn_blocks`)
         targets
             Variables or (kinetic models) reactions the block corrects
         mechanism
@@ -447,9 +553,13 @@ class HiddenStatesMixin:
         input_scales
             Constants to divide inputs by, 1 by default. Inputs of very
             different magnitudes make the network hard to train.
+        scale
+            Parameter multiplying every target's term, e.g. to fit the
+            size of the correction first, None for none
         init_scale
-            Scale of the initial readout `W` (relative to Glorot). Small,
-            but not zero, see `mxlpy._hidden_states.init_hidden_states`.
+            Scale of the initial readout `W` (relative to Glorot), of the
+            output layer without hidden states. Small, but not zero, see
+            `mxlpy._hidden_states.init_hidden_states`.
         seed
             Seed of the initial weights
 
@@ -459,8 +569,8 @@ class HiddenStatesMixin:
             The instance of the model with the added block.
 
         """
-        if n_hidden < 1:
-            msg = f"Hidden states {name!r}: n_hidden must be at least 1"
+        if n_hidden < 0:
+            msg = f"Hidden states {name!r}: n_hidden can't be negative"
             raise ValueError(msg)
         widths = [int(i) for i in layers]
         if any(i < 1 for i in widths):
@@ -486,9 +596,13 @@ class HiddenStatesMixin:
             msg = f"Hidden states {name!r}: scales for unknown inputs {unknown}"
             raise KeyError(msg)
         _check_scales(name, scales)
+        if scale is not None and scale not in self.get_parameter_names():
+            msg = f"Hidden states {name!r}: scale {scale!r} isn't a parameter"
+            raise KeyError(msg)
         block = init_hidden_states(
             n_hidden=n_hidden,
-            layers=[NNLayer(w, activation) for w in widths] + [NNLayer(n_hidden)],
+            layers=[NNLayer(w, activation) for w in widths]
+            + [NNLayer(n_hidden or len(targets))],
             inputs=inputs,
             input_scales=np.array([float(scales.get(i, 1.0)) for i in inputs]),
             targets=list(targets),
@@ -496,6 +610,10 @@ class HiddenStatesMixin:
             init_scale=init_scale,
             seed=seed,
         )
+        block.scale = scale
+        if n_hidden == 0:
+            block.weights[-1] *= init_scale
+            block.biases[-1] *= init_scale
         if block.n_weights > WEIGHT_WARNING_THRESHOLD:
             _LOGGER.warning(
                 "Hidden states %r have %d weights. Their equations are compiled "
@@ -587,10 +705,13 @@ class HiddenStatesMixin:
         input_scales: Mapping[str, float] | None = None,
         output_scales: Mapping[str, float] | None = None,
         h0: Iterable[float] | None = None,
+        weights: Sequence[ArrayLike] | None = None,
+        biases: Sequence[ArrayLike] | None = None,
+        readout: ArrayLike | None = None,
     ) -> Self:
-        """Update the input or output scales or the initial values of a block.
+        """Update the scales, initial values or weights of a block.
 
-        Weights are updated by name through `update_addressable`.
+        Single weights are updated by name through `update_addressable`.
 
         Parameters
         ----------
@@ -602,6 +723,12 @@ class HiddenStatesMixin:
             New scales by target name, the others are kept
         h0
             New initial values of the hidden states
+        weights
+            New weight matrices of all layers, `(out, in)` each
+        biases
+            New biases of all layers
+        readout
+            New readout `W`, `(n_targets, n_hidden)`
 
         Returns
         -------
@@ -639,6 +766,18 @@ class HiddenStatesMixin:
             if block.h0_assignments:
                 block.h0_assignments.clear()
                 self._invalidate()
+            self._cache = None
+        # check everything first, so a failed update changes nothing
+        updates: list[tuple[Array, Array]] = []
+        if weights is not None:
+            updates.extend(_checked_arrays(name, "weights", block.weights, weights))
+        if biases is not None:
+            updates.extend(_checked_arrays(name, "biases", block.biases, biases))
+        if readout is not None:
+            updates.extend(_checked_arrays(name, "readout", [block.readout], [readout]))
+        for array, values in updates:
+            array[...] = values
+        if updates:
             self._cache = None
         return self
 

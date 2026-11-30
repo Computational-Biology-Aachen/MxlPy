@@ -4,26 +4,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, cast
 
 import sympy
 from wadler_lindig import pformat
 
 from mxlpy.meta.sympy_tools import fn_to_sympy_expr, list_of_symbols
-from mxlpy.types import Derived, RateFn
+from mxlpy.types import Derived, InitialAssignment, Mechanism, RateFn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from mxlpy import KineticModelBuilder
+    from mxlpy._hidden_states import HiddenStatesSummary
 
 __all__ = [
     "TexExport",
     "TexReaction",
+    "TexTerm",
+    "apply_corrections",
     "default_init",
     "generate_latex_code",
     "get_model_tex_diff",
+    "hidden_states_lhs_tex",
+    "hidden_states_rhs_tex",
+    "hidden_states_table_tex",
+    "hidden_states_term_tex",
     "to_tex_export",
 ]
 
@@ -85,23 +92,26 @@ def _name_to_latex(s: str) -> str:
     return _escape_non_math(_rename_latex(s))
 
 
-def _sympy_to_latex(expr: sympy.Expr) -> str:
+def _sympy_to_latex(
+    expr: sympy.Expr, symbol_names: Mapping[sympy.Symbol, str] | None = None
+) -> str:
     return sympy.latex(
         expr,
         fold_frac_powers=True,
         fold_func_brackets=True,
         fold_short_frac=True,
         mul_symbol="dot",
+        symbol_names={} if symbol_names is None else dict(symbol_names),
     )
 
 
-def _fn_to_latex(
+def _fn_to_expr(
     fn: Callable,
     *,
     origin: str,
     arg_names: list[str],
     long_name_cutoff: int,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[sympy.Expr | None, dict[str, str]]:
     tex_names = [_mathrm(_name_to_latex(i)) for i in arg_names]
     long_names = (
         k
@@ -115,9 +125,161 @@ def _fn_to_latex(
         origin=origin,
         model_args=list_of_symbols([replacements.get(k, k) for k in tex_names]),
     )
+    return expr, replacements
+
+
+def _fn_to_latex(
+    fn: Callable,
+    *,
+    origin: str,
+    arg_names: list[str],
+    long_name_cutoff: int,
+) -> tuple[str, dict[str, str]]:
+    expr, replacements = _fn_to_expr(
+        fn, origin=origin, arg_names=arg_names, long_name_cutoff=long_name_cutoff
+    )
     if expr is None:
         return rf"\textcolor{{red}}{{{origin}}}", replacements
     return _sympy_to_latex(expr), replacements
+
+
+###############################################################################
+# Terms and hidden-state blocks
+###############################################################################
+
+
+def apply_corrections(
+    base: sympy.Expr,
+    corrections: Sequence[tuple[sympy.Expr, Mechanism]],
+    *,
+    origin: str,
+) -> sympy.Expr:
+    """`base` with the terms acting on it, in order.
+
+    `"additive"` adds the term, `"relative"` multiplies by `1 + term`, a
+    callable mechanism is written out symbolically (a red placeholder if it
+    can't be parsed).
+
+    Parameters
+    ----------
+    base
+        The mechanistic value, e.g. a rate or a sum of stoichiometric fluxes
+    corrections
+        `(term, mechanism)` pairs, each acting on the value so far
+    origin
+        Name of the target, for error messages
+
+    Returns
+    -------
+    sympy.Expr
+        The corrected value
+
+    """
+    for term, mechanism in corrections:
+        if mechanism.name == "additive":
+            base = cast(sympy.Expr, base + term)
+        elif mechanism.name == "relative":
+            base = cast(sympy.Expr, base * (1 + term))
+        else:
+            combined = fn_to_sympy_expr(
+                mechanism.fn, origin=f"{origin} mechanism", model_args=[base, term]
+            )
+            base = (
+                sympy.Symbol(rf"\textcolor{{red}}{{{_name_to_latex(origin)}}}")
+                if combined is None
+                else combined
+            )
+    return base
+
+
+def _block_tex(name: str) -> str:
+    return _mathrm(_name_to_latex(name))
+
+
+def hidden_states_term_tex(summary: HiddenStatesSummary, target: str) -> str:
+    """Term of a hidden-state block on one target.
+
+    `s^b_x (W_b h_b)_x`, `s^b_x NN_b(u_b / s^b_u)_x` without hidden states,
+    times the block's scale parameter if it has one.
+    """
+    b, t = _block_tex(summary.name), _block_tex(target)
+    if summary.n_hidden > 0:
+        readout = rf"\left(W_{{{b}}}\, h_{{{b}}}\right)_{{{t}}}"
+    else:
+        readout = (
+            rf"\mathrm{{NN}}_{{{b}}}\left(u_{{{b}}} / s^{{{b}}}_{{u}}\right)_{{{t}}}"
+        )
+    scale = "" if summary.scale is None else rf"{_block_tex(summary.scale)} \cdot "
+    return rf"{scale}s^{{{b}}}_{{{t}}}\, {readout}"
+
+
+def hidden_states_lhs_tex(summary: HiddenStatesSummary) -> str:
+    """`dh_b/dt`."""
+    return rf"\frac{{d h_{{{_block_tex(summary.name)}}}}}{{dt}}"
+
+
+def hidden_states_rhs_tex(summary: HiddenStatesSummary) -> str:
+    """`NN_b(u_b / s^b_u, h_b)`: the block's network as one function."""
+    b = _block_tex(summary.name)
+    return (
+        rf"\mathrm{{NN}}_{{{b}}}\left(u_{{{b}}} / s^{{{b}}}_{{u}},\, h_{{{b}}}\right)"
+    )
+
+
+def _numbers(values: Sequence[float]) -> str:
+    return ", ".join(f"{v:.4g}" for v in values)
+
+
+def _names(names: Sequence[str]) -> str:
+    return ", ".join(_block_tex(i) for i in names)
+
+
+def hidden_states_table_tex(summary: HiddenStatesSummary) -> str:
+    """Structure of a hidden-state block as a `tabular`, without its weights."""
+    b = _block_tex(summary.name)
+    mechanism = summary.mechanism.name or "custom"
+    activations = ", ".join(a or "linear" for a in summary.activations)
+    h0 = [
+        r"\text{assigned}" if isinstance(v, InitialAssignment) else f"{v:.4g}"
+        for v in summary.h0.values()
+    ]
+    rows = [
+        (rf"Inputs $u_{{{b}}}$", f"${_names(summary.inputs)}$"),
+        (
+            rf"Input scales $s^{{{b}}}_{{u}}$",
+            f"${_numbers(list(summary.input_scales.values()))}$",
+        ),
+        ("Targets", f"${_names(summary.targets)}$"),
+        (
+            rf"Output scales $s^{{{b}}}$",
+            f"${_numbers(list(summary.output_scales.values()))}$",
+        ),
+        ("Mechanism", mechanism),
+    ]
+    if summary.scale is not None:
+        rows.append(("Scale", f"${_block_tex(summary.scale)}$"))
+    if summary.n_hidden > 0:
+        rows[:0] = [(rf"Hidden states $h_{{{b}}}$", f"${_names(summary.states)}$")]
+        rows.append((rf"$h_{{{b}}}(0)$", f"${', '.join(h0)}$"))
+    rows.extend(
+        [
+            (
+                "Layer sizes",
+                "$" + r" \to ".join(str(i) for i in summary.layer_sizes) + "$",
+            ),
+            ("Activations", activations),
+            ("Weights", str(summary.n_weights)),
+        ]
+    )
+    body = "\n".join(rf"    {k} & {v} \\" for k, v in rows)
+    return (
+        "\\begin{tabular}{ll}\n"
+        rf"    \multicolumn{{2}}{{l}}{{Hidden-state block ${b}$}} \\"
+        "\n"
+        "    \\hline\n"
+        f"{body}\n"
+        "\\end{tabular}"
+    )
 
 
 def _table(
@@ -202,10 +364,10 @@ def _diff_eq(name: str) -> str:
     return rf"\frac{{d{name}}}{{dt}}"
 
 
-def _stoichs_to_latex(
+def _stoichs_to_expr(
     stoichs: Mapping[str, float | Derived],
     long_name_cutoff: int,
-) -> tuple[str, dict[str, str]]:
+) -> tuple[sympy.Expr, dict[str, str]]:
     replacements = {}
     expr = sympy.Integer(0)
 
@@ -234,7 +396,22 @@ def _stoichs_to_latex(
         else:
             expr = expr + rxn_stoich * sympy.Symbol(rxn_name)  # type: ignore
 
-    return _sympy_to_latex(expr.subs(1.0, 1).simplify()), replacements
+    return cast(sympy.Expr, expr.subs(1.0, 1).simplify()), replacements
+
+
+def _fns_align(fns: Mapping[str, Derived | TexTerm], *, long_name_cutoff: int) -> str:
+    rows = []
+    for k, v in sorted(fns.items()):
+        fn_str, repls = _fn_to_latex(
+            v.fn,
+            origin=k,
+            arg_names=v.args,
+            long_name_cutoff=long_name_cutoff,
+        )
+        rows.append(f"    {_mathrm(_name_to_latex(k))} &= {fn_str} \\\\")
+        if repls:
+            rows.append(_replacements_in_align(repls))
+    return _latex_align(rows)
 
 
 @dataclass
@@ -266,6 +443,33 @@ class TexReaction:
 
 
 @dataclass
+class TexTerm:
+    """Collection for a term.
+
+    Parameters
+    ----------
+    fn
+        Function of the term value
+    args
+        Argument names of `fn`
+    target
+        Variable or reaction the term acts on
+    mechanism
+        How the term combines with its target
+
+    """
+
+    fn: RateFn
+    args: list[str]
+    target: str
+    mechanism: Mechanism
+
+    def __repr__(self) -> str:
+        """Return default representation."""
+        return pformat(self)
+
+
+@dataclass
 class TexExport:
     """Container for LaTeX export.
 
@@ -282,8 +486,12 @@ class TexExport:
         Dictionary of derived variables and their definitions
     reactions
         Dictionary of reaction names and their rate functions
-    stoichiometries
-        Dictionary mapping reaction names to stoichiometry dictionaries
+    diff_eqs
+        Stoichiometry of every reaction on each variable, by variable
+    terms
+        Terms by name, shown with their mechanism on their target
+    hidden_states
+        Hidden-state blocks, shown as one network each
 
     Examples
     --------
@@ -302,6 +510,8 @@ class TexExport:
     derived: dict[str, Derived]
     reactions: dict[str, TexReaction]
     diff_eqs: dict[str, Mapping[str, float | Derived]]
+    terms: dict[str, TexTerm] = field(default_factory=dict)
+    hidden_states: list[HiddenStatesSummary] = field(default_factory=list)
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -365,6 +575,14 @@ class TexExport:
             diff_eqs={
                 k: v for k, v in other.diff_eqs.items() if self.diff_eqs.get(k, {}) != v
             },
+            terms={
+                k: v
+                for k, v in other.terms.items()
+                if k not in self.terms or self.terms[k] != v
+            },
+            hidden_states=[
+                b for b in other.hidden_states if b not in self.hidden_states
+            ],
         )
 
     def rename_with_glossary(self, gls: dict[str, str]) -> TexExport:
@@ -414,7 +632,34 @@ class TexExport:
                 _add_gls_if_found(k): {gls.get(k2, k2): v2 for k2, v2 in v.items()}
                 for k, v in self.diff_eqs.items()
             },
+            terms={
+                gls.get(k, k): TexTerm(
+                    fn=v.fn,
+                    args=[gls.get(i, i) for i in v.args],
+                    target=_add_gls_if_found(v.target),
+                    mechanism=v.mechanism,
+                )
+                for k, v in self.terms.items()
+            },
+            hidden_states=self.hidden_states,
         )
+
+    def _corrections(
+        self, target: str
+    ) -> tuple[list[tuple[sympy.Expr, Mechanism]], dict[sympy.Symbol, str]]:
+        """Terms acting on `target` in order: user terms, then blocks."""
+        corrections: list[tuple[sympy.Expr, Mechanism]] = [
+            (sympy.Symbol(_mathrm(_name_to_latex(k))), v.mechanism)
+            for k, v in self.terms.items()
+            if v.target == target
+        ]
+        names: dict[sympy.Symbol, str] = {}
+        for block in self.hidden_states:
+            if target in block.targets:
+                sym = sympy.Symbol(f"__hidden_states_{block.name}_{target}")
+                names[sym] = hidden_states_term_tex(block, target)
+                corrections.append((sym, block.mechanism))
+        return corrections, names
 
     def export_variables(self) -> str:
         """Export variables as LaTeX table.
@@ -501,19 +746,7 @@ class TexExport:
         True
 
         """
-        rows = []
-        for k, v in sorted(self.derived.items()):
-            fn_str, repls = _fn_to_latex(
-                v.fn,
-                origin=k,
-                arg_names=v.args,
-                long_name_cutoff=long_name_cutoff,
-            )
-            rows.append(f"    {_mathrm(_name_to_latex(k))} &= {fn_str} \\\\")
-            if repls:
-                rows.append(_replacements_in_align(repls))
-
-        return _latex_align(rows)
+        return _fns_align(self.derived, long_name_cutoff=long_name_cutoff)
 
     def export_reactions(
         self,
@@ -543,11 +776,19 @@ class TexExport:
         """
         rows = []
         for k, v in sorted(self.reactions.items()):
-            fn_str, repls = _fn_to_latex(
+            expr, repls = _fn_to_expr(
                 v.fn,
                 origin=k,
                 arg_names=v.args,
                 long_name_cutoff=long_name_cutoff,
+            )
+            corrections, names = self._corrections(k)
+            fn_str = (
+                rf"\textcolor{{red}}{{{k}}}"
+                if expr is None
+                else _sympy_to_latex(
+                    apply_corrections(expr, corrections, origin=k), names
+                )
             )
             rows.append(f"    {_mathrm(_name_to_latex(k))} &= {fn_str} \\\\")
             if repls:
@@ -582,15 +823,59 @@ class TexExport:
         rows = []
         for var_name, stoich in sorted(self.diff_eqs.items()):
             dxdt = _diff_eq(_mathrm(_name_to_latex(var_name)))
-            stoich_str, repls = _stoichs_to_latex(
+            expr, repls = _stoichs_to_expr(
                 stoich,
                 long_name_cutoff=long_name_cutoff,
+            )
+            corrections, names = self._corrections(var_name)
+            stoich_str = _sympy_to_latex(
+                apply_corrections(expr, corrections, origin=var_name), names
             )
 
             rows.append(f"    {dxdt} &= {stoich_str} \\\\")
             if repls:
                 rows.append(_replacements_in_align(repls))
         return _latex_align(rows)
+
+    def export_terms(
+        self,
+        long_name_cutoff: int = 10,
+    ) -> str:
+        """Export the values of the terms as LaTeX equations.
+
+        How each term acts on its target is shown in the reactions and
+        differential equations.
+
+        Parameters
+        ----------
+        long_name_cutoff
+            Maximum length of argument names before they are shortened
+
+        Returns
+        -------
+        str
+            LaTeX code with term equations
+
+        """
+        return _fns_align(self.terms, long_name_cutoff=long_name_cutoff)
+
+    def export_hidden_states(self) -> str:
+        """Export hidden-state blocks: one network equation and a table each.
+
+        Returns
+        -------
+        str
+            LaTeX code with the network equations and block tables
+
+        """
+        rows = [
+            f"    {hidden_states_lhs_tex(b)} &= {hidden_states_rhs_tex(b)} \\\\"
+            for b in self.hidden_states
+            if b.n_hidden > 0
+        ]
+        parts = [_latex_align(rows)] if rows else []
+        parts.extend(hidden_states_table_tex(b) for b in self.hidden_states)
+        return "\n\n".join(parts)
 
     def export_all(
         self,
@@ -635,6 +920,12 @@ class TexExport:
                     ),
                 )
             )
+        if len(self.terms) > 0:
+            sections.append(
+                ("Terms", self.export_terms(long_name_cutoff=long_name_cutoff))
+            )
+        if len(self.hidden_states) > 0:
+            sections.append(("Hidden-state blocks", self.export_hidden_states()))
         if len(self.reactions) > 0:
             sections.append(
                 (
@@ -644,6 +935,7 @@ class TexExport:
                     ),
                 )
             )
+        if len(self.diff_eqs) > 0:
             sections.append(
                 (
                     "Differential equations",
@@ -719,26 +1011,36 @@ def to_tex_export(model: KineticModelBuilder) -> TexExport:
         LaTeX export object containing all model components
 
     """
-    if terms := model.get_term_names():
-        msg = (
-            f"to_tex_export doesn't support terms ({terms}), "
-            "use mxlpy.meta.generate_model_code_latex instead"
-        )
-        raise NotImplementedError(msg)
-    diff_eqs = {}
-    for rxn_name, rxn in model.get_raw_reactions().items():
+    reactions = model.get_raw_reactions()
+    hidden_states = [
+        v.summary(k) for k, v in model.get_raw_hidden_states(as_copy=False).items()
+    ]
+    terms = {
+        k: TexTerm(fn=v.fn, args=v.args, target=v.target, mechanism=v.mechanism)
+        for k, v in model.get_raw_terms().items()
+    }
+    diff_eqs: dict[str, dict[str, float | Derived]] = {}
+    for rxn_name, rxn in reactions.items():
         for var_name, factor in rxn.stoichiometry.items():
             diff_eqs.setdefault(var_name, {})[rxn_name] = factor
+    targets = [t.target for t in terms.values()]
+    targets.extend(t for b in hidden_states for t in b.targets)
+    for target in targets:
+        if target not in reactions:
+            diff_eqs.setdefault(target, {})
     # FIXME: think about surrogates here
 
+    hidden = {h for b in hidden_states for h in b.states}
     return TexExport(
         parameters=model.get_parameter_values(),
-        variables=model.get_initial_conditions(),  # FIXME: think about this later
-        derived=model.get_raw_derived(),
-        reactions={
-            k: TexReaction(v.fn, v.args) for k, v in model.get_raw_reactions().items()
+        variables={  # FIXME: think about this later
+            k: v for k, v in model.get_initial_conditions().items() if k not in hidden
         },
-        diff_eqs=diff_eqs,
+        derived=model.get_raw_derived(),
+        reactions={k: TexReaction(v.fn, v.args) for k, v in reactions.items()},
+        diff_eqs=dict(diff_eqs.items()),
+        terms=terms,
+        hidden_states=hidden_states,
     )
 
 
