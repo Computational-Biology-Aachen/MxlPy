@@ -13,7 +13,6 @@ import numpy as np
 import pandas as pd
 
 from mxlpy import fit, select
-from mxlpy.fit.abstract import _split_p0
 from mxlpy.fit.callbacks import tagged
 from mxlpy.fit.diagnostics import ResidualCheck, check_residuals, chi2_test
 from mxlpy.lab._core import (
@@ -167,6 +166,23 @@ def _local_conditions(
     return conditions, estimates
 
 
+def _candidates(current: Current, estimates: dict[str, float]) -> list[str]:
+    """Estimates that can be condition-specific.
+
+    Fold-changes need positive, log-scaled values, so only positive
+    parameters that aren't fitted linearly qualify. Initial values, weights,
+    condition-specific names and names a data set sets or already estimates
+    separately can't differ.
+    """
+    overridden = {k for c in current.conditions.values() for k in c.overridden}
+    parameters = set(current.model.get_parameter_names())
+    return [
+        k
+        for k, v in estimates.items()
+        if k in parameters and k not in overridden and k not in current.linear and v > 0
+    ]
+
+
 def run(state: LabState) -> StepResult:
     """Fit from several starts and check the fit."""
     config = state.config
@@ -234,18 +250,23 @@ def run(state: LabState) -> StepResult:
         summary["separate"] = {
             k: (None if v is None else v.summary()) for k, v in separate.items()
         }
-        if all(v is not None and v.passed for v in separate.values()):
+        candidates = _candidates(current, estimates)
+        fit_alone = all(v is not None and v.passed for v in separate.values())
+        if fit_alone and not candidates:
+            messages.append(
+                "Every data set fits on its own, but no estimate can be "
+                "condition-specific (only positive, non-linear parameters "
+                "that no data set sets can)"
+            )
+        elif fit_alone:
             messages.append(
                 "Every data set fits on its own: looking for condition-specific parameters"
             )
-            # Names a data set sets or already estimates separately can't differ
-            overridden = {k for c in current.conditions.values() for k in c.overridden}
-            p_names, v_names = _split_p0(current.model, estimates)
             specific = select.condition_specific(
                 current.model,
                 current.conditions,
                 estimates,
-                [k for k in [*p_names, *v_names] if k not in overridden],
+                candidates,
                 loss_fn=fit.GaussianNll(1.0),
                 runner=current.runner,
                 transform=current.transform(),
@@ -253,6 +274,7 @@ def run(state: LabState) -> StepResult:
                 seed=config.seed,
                 parallel=config.parallel,
                 max_workers=config.max_workers,
+                callback=callback,
             )
             artifacts["condition_specific"] = specific
             conditions, local_values = _local_conditions(current, specific)

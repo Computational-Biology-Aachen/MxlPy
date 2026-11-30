@@ -313,6 +313,33 @@ def test_condition_specific_parameters(tmp_path: Path) -> None:
     assert "k1__mut" not in current.estimates
 
 
+def test_condition_specific_skips_linear_and_negative_estimates(
+    tmp_path: Path,
+) -> None:
+    # The negative offset is fitted linearly, x0 is an initial value: neither
+    # can get a fold-change
+    data = {}
+    for name, k1, seed in (("wt", 0.5, 1), ("mut", 1.5, 2)):
+        d = _data(_decay(k1), seed).rename(columns={"y": "y_bg"})
+        d["y_bg"] -= 0.5
+        data[name] = d
+    run = lab.FittingLab(
+        _decay(),
+        data,
+        tmp_path / "run",
+        parameters=["k1", "k2", "x"],
+        observables={"y_bg": lab.Observable("y", offset=True)},
+        **FAST,
+    )
+    run.step0_setup()
+    run.decide("parameters", parameters=["k1", "k2", "x", "offset_y_bg"])
+    res = run.step2_fit()
+    assert res.summary["estimates"]["offset_y_bg"] < 0
+    specific = res.artifacts["condition_specific"]
+    assert set(specific.path.columns.get_level_values("parameter")) == {"k1", "k2"}
+    assert res.proposal["local"] == {"mut": {"k1": "k1__mut"}}
+
+
 def test_diagnose_missing_delay(tmp_path: Path) -> None:
     truth = (
         KineticModelBuilder()
