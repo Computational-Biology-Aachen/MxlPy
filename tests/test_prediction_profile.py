@@ -288,6 +288,10 @@ def test_two_parameter_region() -> None:
     width_narrow = narrower["upper"].to_numpy() - narrower["lower"].to_numpy()
     width_wide = region["upper"].to_numpy() - region["lower"].to_numpy()
     assert np.mean(width_narrow) < np.mean(width_wide)
+    with pytest.raises(ValueError, match="alpha has to be between 0 and 1"):
+        pl2d.region(alpha=1.5)
+    with pytest.raises(ValueError, match="threshold has to be positive"):
+        pl2d.region(threshold=-1.0)
 
 
 def test_slices_cant_widen_region() -> None:

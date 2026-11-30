@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 from mxlpy.fit._problem import Constraint, Prediction, _Problem, start_values
 from mxlpy.identify._prediction import (
@@ -28,6 +27,7 @@ from mxlpy.identify._profile import (
     _Coordinate,
     coordinates_of,
     crossing,
+    resolve_threshold,
     walk,
 )
 from mxlpy.parallel import parallelise
@@ -136,13 +136,9 @@ class ProfileLikelihood2D:
             Increase of the objective bounding the region instead
 
         """
-        if threshold is None:
-            threshold = self.threshold
-            if alpha is not None:
-                if self.alpha is None:
-                    msg = "alpha needs a profile of a likelihood loss, pass threshold="
-                    raise ValueError(msg)
-                threshold = float(stats.chi2.ppf(alpha, df=2) / 2)
+        threshold = resolve_threshold(
+            self.threshold, self.alpha, alpha, threshold, df=2
+        )
         if self.method == "slices" and threshold > self.threshold * (1 + 1e-12):
             msg = (
                 "Slices stop at the profile's threshold, so the region can't be "
