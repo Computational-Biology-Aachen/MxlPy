@@ -275,7 +275,11 @@ from mxlpy import Parameter, Variable, units
 Model().add_parameters({"k": Parameter(1.0, unit=units.per_second)}).add_variables({"S": Variable(0.0, unit=units.mmol)})
 ```
 
-`model.infer_units()` returns a `UnitInference` that propagates declared units through the model and reports any `Conflict` (inconsistent units in a rate expression).
+`model.check_units(time_unit)` returns a `UnitCheck`: per variable, every flux and term contribution is compared to `[x]/[t]` (`True`, a `Failure` with expected/obtained unit, or `None` if a unit is missing).
+`model.infer_units(time_unit)` returns a `UnitInference` that propagates declared units through the model and reports any `Conflict` (inconsistent units in a rate expression).
+
+Terms (`add_term`) take part in both: an additive term must have its target's unit (`[x]/[t]` for a variable, the rate unit for a reaction; a reaction term is checked on every variable it fans out to), a relative term must be dimensionless, and a callable mechanism `(base, term) -> value` must return the target's unit. A term's contribution (readable under the term's name) has its target's unit, so inference fills e.g. a term parameter's unit from the target (`UnitInference.terms` holds the term value units, `apply_to` writes them back).
+Hidden-state blocks use implicit units: `input_scales`/`output_scales` are plain floats assumed to carry the units of the inputs and targets, and `h`, weights and biases are dimensionless. Block contributions are thus marked correct and listed in `UnitCheck.assumed_consistent`.
 
 ## Parallel execution & caching (`mxlpy.parallel`)
 

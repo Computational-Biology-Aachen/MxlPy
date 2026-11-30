@@ -528,3 +528,78 @@ def test_unit_of_expr_numeric_guard_in_max() -> None:
     assert unit_of_expr(sympy.Max(1e-30, a), {a: mmol}) == mmol
     assert unit_of_expr(sympy.Min(1.0, a), {a: mmol}) == mmol
     assert unit_of_expr(a + 1, {a: mmol}) not in (mmol, sympy.S.One)
+
+
+def _term_model(mechanism: str) -> KineticModelBuilder:
+    return (
+        _mass_action_model()
+        .add_parameter("c", 0.1)
+        .add_term("t", fns.constant, args=["c"], target="S", mechanism=mechanism)  # type: ignore[arg-type]
+    )
+
+
+def test_term_parameter_unit_from_variable_target() -> None:
+    result = _term_model("additive").infer_units(time_unit=second)
+    assert result.parameters["c"] == mmol_per_second
+    assert result.terms["t"] == mmol_per_second
+    assert not result.has_conflicts()
+
+
+def test_relative_term_parameter_is_dimensionless() -> None:
+    result = _term_model("relative").infer_units(time_unit=second)
+    assert result.parameters["c"] == sympy.S.One
+    assert result.terms["t"] == sympy.S.One
+
+
+def test_term_parameter_unit_from_reaction_target() -> None:
+    model = _mass_action_model().add_parameter("c", 0.1)
+    model.add_term("t", fns.constant, args=["c"], target="v1", mechanism="additive")
+    result = model.infer_units(time_unit=second)
+    assert result.parameters["c"] == mmol_per_second
+
+
+def test_callable_mechanism_term_unit() -> None:
+    def saturating(base: float, term: float) -> float:
+        return base / (1 + term)
+
+    model = _mass_action_model().add_parameter("c", 0.1)
+    model.add_term("t", fns.constant, args=["c"], target="S", mechanism=saturating)
+    assert model.infer_units(time_unit=second).parameters["c"] == sympy.S.One
+
+
+def test_variable_unit_from_additive_term() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_variable("X", 1.0)
+        .add_parameter("c", 0.1, unit=mmol_per_second)
+        .add_term("t", fns.constant, args=["c"], target="X", mechanism="additive")
+    )
+    assert model.infer_units(time_unit=second).variables["X"] == mmol
+
+
+def test_term_unit_conflict() -> None:
+    model = _term_model("additive").update_parameter("c", unit=mmol)
+    result = model.infer_units(time_unit=second)
+    assert isinstance(result.terms["t"], Conflict)
+
+
+def test_term_contribution_has_target_unit() -> None:
+    model = _term_model("additive")
+    model.add_readout("r", fns.constant, args=["t"])
+    assert model.infer_units(time_unit=second).readouts["r"] == mmol_per_second
+
+
+def test_apply_to_fills_term_unit() -> None:
+    model = _term_model("additive")
+    model.infer_units(time_unit=second).apply_to(model)
+    assert model.get_raw_terms()["t"].unit == mmol_per_second
+
+
+def test_hidden_state_block_does_not_block_inference() -> None:
+    model = _mass_action_model().add_hidden_states(
+        "aug", n_hidden=1, layers=(2,), targets=["S"], mechanism="additive"
+    )
+    result = model.infer_units(time_unit=second)
+    assert result.variables["P"] == mmol
+    assert result.terms == {}
+    assert not result.has_conflicts()

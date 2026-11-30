@@ -17,13 +17,13 @@ from mxlpy.meta.sympy_tools import list_of_symbols
 from mxlpy.types import Derived, InitialAssignment
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from sympy.physics.units.quantities import Quantity
 
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.surrogates.abstract import SurrogateProtocol
-    from mxlpy.types import Parameter, Reaction, Readout, Variable
+    from mxlpy.types import Parameter, Reaction, Readout, Term, Variable
 
 __all__ = [
     "Conflict",
@@ -307,6 +307,10 @@ class UnitInference:
     initial_assignments
         Inferred units for :class:`InitialAssignment` expressions,
         keyed by the owning parameter or variable name.
+    terms
+        Inferred units of the term values (not their contributions, which
+        have the unit of their target). Terms of hidden-state blocks are
+        not included, their units are implicit.
 
     """
 
@@ -316,6 +320,7 @@ class UnitInference:
     derived: dict[str, sympy.Expr | Conflict | None]
     readouts: dict[str, sympy.Expr | Conflict | None]
     initial_assignments: dict[str, sympy.Expr | Conflict | None]
+    terms: dict[str, sympy.Expr | Conflict | None]
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -330,6 +335,7 @@ class UnitInference:
             *self.derived.values(),
             *self.readouts.values(),
             *self.initial_assignments.values(),
+            *self.terms.values(),
         ]
         return all(isinstance(r, sympy.Expr) for r in all_results)
 
@@ -342,6 +348,7 @@ class UnitInference:
             *self.derived.values(),
             *self.readouts.values(),
             *self.initial_assignments.values(),
+            *self.terms.values(),
         ]
         return any(isinstance(r, Conflict) for r in all_results)
 
@@ -355,6 +362,7 @@ class UnitInference:
             ("Derived", self.derived),
             ("Readouts", self.readouts),
             ("Initial Assignments", self.initial_assignments),
+            ("Terms", self.terms),
         ]
         for section_name, entries in sections:
             if not entries:
@@ -445,6 +453,18 @@ class UnitInference:
             ):
                 model._readouts[name].unit = result  # noqa: SLF001
 
+        for name, result in self.terms.items():
+            if isinstance(result, Conflict):
+                LOGGER.warning(
+                    "infer_units: skipping term %r due to conflicting units: %s",
+                    name,
+                    result.constraints,
+                )
+            elif (
+                isinstance(result, sympy.Expr) and model._terms[name].unit is None  # noqa: SLF001
+            ):
+                model.update_term(name, unit=result)
+
 
 def infer_units(
     parameters: dict[str, Parameter],
@@ -455,6 +475,9 @@ def infer_units(
     time_unit: Quantity,
     *,
     surrogates: Mapping[str, SurrogateProtocol] | None = None,
+    terms: Mapping[str, Term] | None = None,
+    block_terms: Mapping[str, str] | None = None,
+    dimensionless: Iterable[str] = (),
 ) -> UnitInference:
     """Infer physical units via bidirectional constraint propagation.
 
@@ -484,6 +507,17 @@ def infer_units(
     surrogates
         Model surrogates.  Their explicit output units act as anchors and
         their stoichiometries link outputs to variables.
+    terms
+        User terms.  A term's contribution has the unit of its target (the
+        variable's derivative or the reaction's rate), its value the target's
+        unit (additive), is dimensionless (relative) or is solved from the
+        mechanism (callable).
+    block_terms
+        Targets of the terms of hidden-state blocks by term name.  Their
+        contributions have the unit of their target by construction.
+    dimensionless
+        Names that are dimensionless by construction (hidden states, weights
+        and internal nodes of hidden-state blocks).
 
     Returns
     -------
@@ -492,6 +526,9 @@ def infer_units(
 
     """
     surrogates = {} if surrogates is None else surrogates
+    terms = {} if terms is None else terms
+    block_terms = {} if block_terms is None else block_terms
+    dimensionless = set(dimensionless)
     # all_inferences[name] = {source_label: unit}
     # The first entry is used for further propagation (get_unit).
     # All entries are used at the end for conflict detection.
@@ -530,6 +567,11 @@ def infer_units(
     for surrogate in surrogates.values():
         for name, unit in surrogate.units.items():
             record(name, unit, "explicit")
+    for name, t in terms.items():
+        if t.unit is not None:
+            record(f"term:{name}", t.unit, "explicit")
+    for name in dimensionless:
+        record(name, sympy.S.One, "block")
 
     # ── Precompute helpers ───────────────────────────────────────────────
     fn_sym_cache: dict[str, sympy.Expr | None] = {}
@@ -573,6 +615,31 @@ def infer_units(
             return None
         return unit_of_expr(sym, arg_units)  # type: ignore[arg-type]
 
+    base_sym, term_sym = sympy.Symbol("base"), sympy.Symbol("term")
+
+    def target_unit(target: str) -> sympy.Expr | None:
+        """Unit of the value a term on `target` acts on."""
+        if target in variables:
+            var_unit = get_unit(target)
+            return None if var_unit is None else unit_of(var_unit / time_unit)  # type: ignore[operator]
+        if target in dimensionless:
+            return unit_of(1 / time_unit)  # type: ignore[operator]
+        return get_unit(target)
+
+    def term_value_unit(name: str, t: Term, base: sympy.Expr) -> sympy.Expr | None:
+        """Unit the value of term `name` needs on a target with unit `base`."""
+        if t.mechanism.name == "additive":
+            return base
+        if t.mechanism.name == "relative":
+            return sympy.S.One
+        sym = get_sym(f"mechanism:{name}", t.mechanism.fn, ["base", "term"])
+        if sym is None:
+            return None
+        try:
+            return _solve_unit(sym, base, term_sym, {base_sym: base})
+        except Exception:  # noqa: BLE001
+            return None
+
     # ── Fixpoint ─────────────────────────────────────────────────────────
     changed = True
     while changed:
@@ -583,6 +650,7 @@ def infer_units(
             *((n, d.fn, d.args) for n, d in derived.items()),
             *((n, r.fn, r.args) for n, r in reactions.items()),
             *((n, ro.fn, ro.args) for n, ro in readouts.items()),
+            *((f"term:{n}", t.fn, t.args) for n, t in terms.items()),
         ]
         for comp_name, fn, args in fn_items:
             if get_unit(comp_name) is not None:
@@ -673,6 +741,35 @@ def infer_units(
                 if record(rxn_name, rxn_unit, f"from_var:{var_name}"):
                     changed = True
 
+        # Terms: contribution unit ← target unit, value unit ← target unit
+        # through the mechanism (also recorded for already-known values, for
+        # conflict detection), target unit ← value unit for additive terms
+        for name, target in [
+            *((n, t.target) for n, t in terms.items()),
+            *block_terms.items(),
+        ]:
+            if (base := target_unit(target)) is not None:
+                was_unknown = get_unit(name) is None
+                record(name, base, f"target:{target}")
+                changed = changed or was_unknown
+        for name, t in terms.items():
+            key = f"term:{name}"
+            if (base := target_unit(t.target)) is not None:
+                if (value := term_value_unit(name, t, base)) is None:
+                    continue
+                if not _is_consistent(value):
+                    continue
+                was_unknown = get_unit(key) is None
+                record(key, value, f"from_target:{t.target}")
+                changed = changed or was_unknown
+            elif (
+                t.mechanism.name == "additive" and (value := get_unit(key)) is not None
+            ):
+                if t.target in variables:
+                    value = unit_of(value * time_unit)  # type: ignore[operator]
+                if record(t.target, value, f"from_term:{name}"):
+                    changed = True
+
         # Backward: arg unit ← fn output unit (see _solve_unit).
         # For each arg candidate (unknown or already known), if all other
         # args are known we solve for the candidate.  For unknown args this
@@ -685,6 +782,7 @@ def infer_units(
             *((n, r.fn, r.args) for n, r in reactions.items()),
             *((n, d.fn, d.args) for n, d in derived.items() if d.unit is None),
             *((n, ro.fn, ro.args) for n, ro in readouts.items() if ro.unit is None),
+            *((f"term:{n}", t.fn, t.args) for n, t in terms.items()),
         ]
         for comp_name, fn, args in backward_items:
             out_unit = get_unit(comp_name)
@@ -757,4 +855,5 @@ def infer_units(
         derived={n: make_entry(n) for n in derived},
         readouts={n: make_entry(n) for n in readouts},
         initial_assignments=ia_result,
+        terms={n: make_entry(f"term:{n}") for n in terms},
     )

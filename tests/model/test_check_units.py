@@ -205,3 +205,90 @@ def test_check_units_zero_rate_is_compatible() -> None:
         .add_reaction("v1", _zero, stoichiometry={"A": 1}, args=[])
     )
     assert model.check_units(time_unit=second).per_variable == {"A": {"v1": True}}
+
+
+def _term_model(term_unit: object, mechanism: object) -> KineticModelBuilder:
+    """S -> P via v1 = k * S, plus a term `t = c` on S."""
+    return (
+        KineticModelBuilder()
+        .add_variable("S", 1.0, unit=mmol)
+        .add_variable("P", 0.0, unit=mmol)
+        .add_parameter("k", 1.0, unit=1 / second)  # type: ignore[arg-type]
+        .add_parameter("c", 0.1, unit=term_unit)  # type: ignore[arg-type]
+        .add_reaction(
+            "v1", fns.mass_action_1s, stoichiometry={"S": -1, "P": 1}, args=["S", "k"]
+        )
+        .add_term("t", fns.constant, args=["c"], target="S", mechanism=mechanism)  # type: ignore[arg-type]
+    )
+
+
+def test_check_units_additive_term() -> None:
+    check = _term_model(mmol / second, "additive").check_units(time_unit=second)  # type: ignore[operator]
+    assert check.per_variable["S"] == {"v1": True, "t": True}
+
+
+def test_check_units_additive_term_wrong_unit() -> None:
+    check = _term_model(mmol, "additive").check_units(time_unit=second)
+    failure = check.per_variable["S"]["t"]
+    assert isinstance(failure, Failure)
+    assert failure.expected == mmol / second  # type: ignore[operator]
+    assert failure.obtained == mmol
+
+
+def test_check_units_relative_term() -> None:
+    check = _term_model(dimensionless, "relative").check_units(time_unit=second)
+    assert check.per_variable["S"]["t"] is True
+
+
+def test_check_units_relative_term_not_dimensionless() -> None:
+    check = _term_model(mmol, "relative").check_units(time_unit=second)
+    assert isinstance(check.per_variable["S"]["t"], Failure)
+
+
+def _saturating(base: float, term: float) -> float:
+    return base / (1 + term)
+
+
+def _shifted(base: float, term: float) -> float:
+    return base * term
+
+
+def test_check_units_callable_mechanism() -> None:
+    model = _term_model(dimensionless, _saturating)
+    assert model.check_units(time_unit=second).per_variable["S"]["t"] is True
+    model = _term_model(mmol, _shifted)
+    assert isinstance(
+        model.check_units(time_unit=second).per_variable["S"]["t"], Failure
+    )
+
+
+def test_check_units_reaction_term_fans_out() -> None:
+    model = _term_model(mmol / second, "additive")  # type: ignore[operator]
+    model.add_term("tr", fns.constant, args=["c"], target="v1", mechanism="additive")
+    check = model.check_units(time_unit=second)
+    assert check.per_variable["S"]["tr"] is True
+    assert check.per_variable["P"]["tr"] is True
+    model.update_parameter("c", unit=mmol)
+    check = model.check_units(time_unit=second)
+    assert isinstance(check.per_variable["P"]["tr"], Failure)
+
+
+def test_check_units_term_contribution_as_argument() -> None:
+    model = _term_model(mmol / second, "additive")  # type: ignore[operator]
+    model.add_reaction("v2", fns.mul, stoichiometry={"P": 1}, args=["t", "k"])
+    check = model.check_units(time_unit=second)
+    failure = check.per_variable["P"]["v2"]
+    assert isinstance(failure, Failure)
+    assert failure.obtained == mmol / second**2  # type: ignore[operator]
+
+
+def test_check_units_hidden_state_block_is_assumed_consistent() -> None:
+    model = _term_model(mmol / second, "additive").add_hidden_states(  # type: ignore[operator]
+        "aug", n_hidden=2, layers=(3,), targets=["S", "v1"], mechanism="relative"
+    )
+    check = model.check_units(time_unit=second)
+    assert check.correct_diff_eqs() == {"S": True, "P": True}
+    assert check.per_variable["S"]["aug_S"] is True
+    assert check.per_variable["P"]["aug_v1"] is True
+    assert check.assumed_consistent == ["aug_S", "aug_v1"]
+    assert "assumed consistent" in "\n".join(check.report().content)

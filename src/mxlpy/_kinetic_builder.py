@@ -95,9 +95,21 @@ class Failure:
 
 @dataclass
 class UnitCheck:
-    """Container for unit check."""
+    """Container for unit check.
+
+    Attributes
+    ----------
+    per_variable
+        Check of every flux and term contribution by the variable it enters
+    assumed_consistent
+        Contributions of hidden-state blocks. Their scales are plain floats
+        assumed to carry the units of the inputs and targets, so these are
+        consistent by construction and marked as correct.
+
+    """
 
     per_variable: dict[str, dict[str, bool | Failure | None]]
+    assumed_consistent: list[str] = field(default_factory=list)
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -132,6 +144,12 @@ class UnitCheck:
                         report.append(f"  - obtained: {_latex_view(obtained)}")
                         report.append(f"  - difference: {_latex_view(v.difference)}")
 
+        if self.assumed_consistent:
+            report.append(
+                "\nHidden-state block contributions assumed consistent "
+                "(implicit units of their scales): "
+                + ", ".join(self.assumed_consistent)
+            )
         return MdText(report)
 
 
@@ -3837,6 +3855,15 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
     def check_units(self, time_unit: Quantity) -> UnitCheck:
         """Check unit consistency per differential equation and reaction.
 
+        Every flux and term contribution entering a variable's derivative is
+        compared to `[x]/[t]`. An additive term needs its target's unit
+        (`[x]/[t]` for a variable, the rate unit for a reaction), a relative
+        term has to be dimensionless and a callable mechanism has to return
+        the target's unit. Reaction terms are checked on every variable the
+        reaction touches. Contributions of hidden-state blocks are assumed to
+        be consistent (their scales carry the units implicitly) and listed in
+        `UnitCheck.assumed_consistent`.
+
         Parameters
         ----------
         time_unit
@@ -3877,11 +3904,32 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             for output in surrogate.outputs
         }
 
+        all_terms = self._all_terms()
+        # h, weights, biases and internal nodes of blocks are dimensionless
+        block_names = {
+            *self.get_hidden_state_names(),
+            *self.get_weight_names(),
+            *self._hidden_state_nodes(),
+        }
+
+        def target_unit(target: str, stack: tuple[str, ...]) -> sympy.Expr | None:
+            """Unit of the value a term on `target` acts on."""
+            if (var := self._variables.get(target)) is not None:
+                return None if var.unit is None else var.unit / time_unit  # type: ignore[operator]
+            if target in block_names:
+                return unit_of(1 / time_unit)  # type: ignore[operator]
+            return arg_unit(target, target, stack)
+
         def arg_unit(arg: str, owner: str, stack: tuple[str, ...]) -> sympy.Expr | None:
             if arg == "time":
                 return time_unit
             if arg in surrogate_units:
                 return surrogate_units[arg]
+            if arg in block_names:
+                return sympy.S.One
+            if (term := all_terms.get(arg)) is not None:
+                # a contribution has the unit of its target
+                return target_unit(term.target, stack)
             if arg in self._data:
                 # data (e.g. spectra) carries no unit information
                 return None
@@ -3940,6 +3988,61 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                         else unit_of(flux_unit * factor)  # type: ignore[operator]
                     )
 
+        def contribution_unit(name: str, term: Term) -> sympy.Expr | None:
+            base = target_unit(term.target, ())
+            value = (
+                term.unit
+                if term.unit is not None
+                else fn_unit(term.fn, term.args, name, (name,))
+            )
+            if base is None or value is None:
+                return None
+            mechanism = term.mechanism
+            if mechanism.name == "additive":
+                return value
+            if mechanism.name == "relative":
+                return unit_of(base * value)  # type: ignore[operator]
+            symbolic = fn_to_sympy_expr(
+                mechanism.fn,
+                origin=f"mechanism of {name}",
+                model_args=list_of_symbols(["base", "term"]),
+            )
+            if symbolic is None:
+                return None
+            return unit_of_expr(
+                symbolic, {sympy.Symbol("base"): base, sympy.Symbol("term"): value}
+            )
+
+        block_terms = {
+            k
+            for block in self._lowered_hidden_states()
+            for k, v in block.terms.items()
+            if v.target not in block_names
+        }
+        for name, term in all_terms.items():
+            if term.target in block_names:
+                continue  # dh/dt of a hidden state
+            fan_out: Mapping[str, float | Derived] = (
+                {term.target: 1.0}
+                if term.target in self._variables
+                else self._reactions[term.target].stoichiometry
+            )
+            if name in block_terms:
+                for var in fan_out:
+                    flux_units.setdefault(var, {})[name] = None
+                continue
+            symbolic_term = fn_to_sympy_expr(
+                term.fn, origin="unit-checking", model_args=list_of_symbols(term.args)
+            )
+            if symbolic_term is not None and symbolic_term.is_zero:
+                zero_rates.add(name)
+            unit = contribution_unit(name, term)
+            for var, stoich in fan_out.items():
+                factor = stoich_unit(stoich, name)
+                flux_units.setdefault(var, {})[name] = (
+                    None if unit is None or factor is None else unit_of(unit * factor)  # type: ignore[operator]
+                )
+
         check_per_variable = {}
         for name, var in self._variables.items():
             if (var_unit := var.unit) is None:
@@ -3947,7 +4050,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             expected = var_unit / time_unit  # type: ignore[operator]
             check_per_rxn: dict[str, bool | Failure | None] = {}
             for rxn, flux_unit in flux_units.get(name, {}).items():
-                if rxn in zero_rates:
+                if rxn in zero_rates or rxn in block_terms:
                     check_per_rxn[rxn] = True
                 elif flux_unit is None:
                     check_per_rxn[rxn] = None
@@ -3956,7 +4059,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 else:
                     check_per_rxn[rxn] = Failure(expected=expected, obtained=flux_unit)
             check_per_variable[name] = check_per_rxn
-        return UnitCheck(check_per_variable)
+        return UnitCheck(check_per_variable, assumed_consistent=sorted(block_terms))
 
     def infer_units(self, time_unit: Quantity) -> UnitInference:
         """Infer physical units for all model components via constraint propagation.
@@ -3997,4 +4100,15 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             readouts=self._readouts,
             time_unit=time_unit,
             surrogates=self._surrogates,
+            terms=self._terms,
+            block_terms={
+                k: v.target
+                for block in self._lowered_hidden_states()
+                for k, v in block.terms.items()
+            },
+            dimensionless=[
+                *self.get_hidden_state_names(),
+                *self.get_weight_names(),
+                *self._hidden_state_nodes(),
+            ],
         )
