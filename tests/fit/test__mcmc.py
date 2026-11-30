@@ -456,6 +456,7 @@ def test_several_conditions_in_parallel_and_y0_start() -> None:
         n_chains=1,
         sampler=AdaptiveMetropolis(n_warmup=0, initial_scale=1e-12),
         parallel=False,
+        seed=0,
     ).unwrap_or_err()
     assert res.chains[0, 0, 0] == pytest.approx(3.0, rel=0.2)
     with pytest.raises(ValueError, match="unknown variables"):
