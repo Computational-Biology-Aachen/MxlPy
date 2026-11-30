@@ -417,6 +417,61 @@ def _ranges(
     return out
 
 
+def _prediction_side(
+    direction: int,
+    *,
+    axis: _Axis,
+    optimum: dict[str, float],
+    scale: float,
+    threshold: float,
+    max_steps: int,
+) -> tuple[list[Step], SideStatus]:
+    """One side of the 1D profile of a prediction axis, all parameters refitted."""
+    if not isinstance(axis.y, Prediction):
+        msg = "Only a prediction axis has a prediction profile"
+        raise TypeError(msg)
+    walker = _Walker(
+        problem=axis.problem,
+        prediction=axis.y,
+        objective=axis.objective,
+        sigma=axis.sigma,
+        validation=False,
+        fixed={},
+    )
+    g = float(predicted_values(axis.problem, axis.y, optimum)[0])
+    return walker.walk(
+        direction,
+        start=Step(g, 0.0, optimum, info=g),
+        scale=scale,
+        threshold=threshold,
+        max_steps=max_steps,
+    )
+
+
+def _z_range(
+    start: float,
+    sides: Mapping[Literal[-1, 1], tuple[list[Step], SideStatus]],
+    threshold: float,
+) -> tuple[float, float]:
+    """Pseudo data points of a prediction's 1D profile at the threshold, padded.
+
+    As `_ranges`: a side not crossing the threshold ends at its last point.
+    """
+    ends = []
+    for d in (-1, 1):
+        points, status = sides[d]
+        zs = [start, *(p.u for p in points)]
+        delta = pd.Series(
+            [0.0, *(p.delta for p in points)], index=np.asarray(zs, dtype=float)
+        ).sort_index()
+        bound = (
+            crossing(delta, start, threshold, d) if status == "threshold" else math.inf
+        )
+        ends.append(bound if math.isfinite(bound) else (max(zs) if d > 0 else min(zs)))
+    width = (ends[1] - ends[0]) or abs(start) or 1.0
+    return ends[0] - _PAD * width, ends[1] + _PAD * width
+
+
 def _axis_values(value_range: tuple[float, float], n: int, *, log: bool) -> list[float]:
     lower, upper = value_range
     if log:
@@ -470,7 +525,8 @@ def profile_likelihood_2d(
       `y_range` (log-spaced for log-transformed parameters), warm-started
       along each row, rows in parallel. Without ranges, 1D profiles of `x`
       and `y` at the threshold give the region's extent, padded by 25%.
-      Parameter pairs only
+      For a `Prediction` the grid is over its pseudo data point `z` (as
+      `y_range`), each point's `y` the prediction its refit reaches
 
     Afterwards, points much worse than a neighbour (kinks from failed fits)
     are refitted from the neighbour's parameters.
@@ -502,7 +558,8 @@ def profile_likelihood_2d(
     n_steps
         Grid points per axis of the `grid` method
     x_range, y_range
-        Ranges of the grid, from 1D profiles by default
+        Ranges of the grid, from 1D profiles by default. For a `Prediction`
+        `y_range` is the range of its pseudo data point
     minimizer
         Minimizer of the fits, `fit.LeastSquaresMinimizer()` by default
     y0
@@ -546,9 +603,6 @@ def profile_likelihood_2d(
     """
     if method not in ("slices", "grid"):
         msg = f"method has to be 'slices' or 'grid', got {method!r}"
-        raise ValueError(msg)
-    if method == "grid" and isinstance(y, Prediction):
-        msg = "The grid method needs two parameters, profile predictions with slices"
         raise ValueError(msg)
     if n_steps < 2:  # noqa: PLR2004, a grid needs two points per axis
         msg = f"n_steps has to be at least 2, got {n_steps}"
@@ -670,21 +724,46 @@ def profile_likelihood_2d(
                 }
             )
     else:
-        y_name = str(y)
         ranges = _ranges(to_profile, profiles, coordinates, thr)
+        if isinstance(y, Prediction):
+            if y_range is None:
+                sides = dict(
+                    run(
+                        partial(
+                            _prediction_side,
+                            axis=axis,
+                            optimum=optimum,
+                            scale=scale,
+                            threshold=thr,
+                            max_steps=max_steps,
+                        ),
+                        inputs=[(d, d) for d in (-1, 1)],
+                        tqdm_desc="prediction profile",
+                    )
+                )
+                y_range = _z_range(
+                    float(predicted_values(problem, y, optimum)[0]), sides, thr
+                )
+            ys = _axis_values(y_range, n_steps, log=False)
+        else:
+            ys = _axis_values(
+                y_range if y_range is not None else ranges[y],
+                n_steps,
+                log=y in setup.log,
+            )
         xs = _axis_values(
             x_range if x_range is not None else ranges[x], n_steps, log=x in setup.log
-        )
-        ys = _axis_values(
-            y_range if y_range is not None else ranges[y_name],
-            n_steps,
-            log=y_name in setup.log,
         )
         profile_x = np.array([p[0] for p in x_points])
         tasks = []
         for i, xv in enumerate(xs):
             nearest = x_points[int(np.argmin(np.abs(profile_x - xv)))][2]
-            tasks.append((i, (xv, nearest, nearest[y_name])))
+            y_start = (
+                float(predicted_values(problem, y, nearest)[0])
+                if isinstance(y, Prediction)
+                else nearest[y]
+            )
+            tasks.append((i, (xv, nearest, y_start)))
         for i, fits in run(
             partial(_grid_row, axis=axis, ys=ys), inputs=tasks, tqdm_desc="grid"
         ):
@@ -693,10 +772,11 @@ def profile_likelihood_2d(
                     rows.append(
                         {
                             "x": xs[i],
-                            "y": ys[j],
+                            "y": res[1],
                             "delta": res[0],
                             "slice": i,
                             "pars": res[2],
+                            "z": ys[j] if isinstance(y, Prediction) else math.nan,
                         }
                     )
             slice_rows.append(

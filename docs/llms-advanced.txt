@@ -138,8 +138,8 @@ val.delta (indexed by z), val.predicted, val.data_delta (exact prediction-profil
 Joint confidence region of two parameters (or a parameter and a `Prediction` as `y`), all others refitted, threshold `chi2.ppf(alpha, 2) / 2`. Shows compensation (e.g. a valley along `k1/k2 = const`) that 1D profiles and `scan` (others fixed) can't.
 
 ```python
-pl2d = identify.profile_likelihood_2d(model, data, res, x="k1", y="k2",   # y may be identify.Prediction(...) (slices only)
-                                      loss_fn=nll, method="slices",       # or "grid": n_steps x n_steps, x_range/y_range (default: 1D profiles at the 2D threshold, padded 25%)
+pl2d = identify.profile_likelihood_2d(model, data, res, x="k1", y="k2",   # y may be identify.Prediction(...)
+                                      loss_fn=nll, method="slices",       # or "grid": n_steps x n_steps, x_range/y_range (default: 1D profiles at the 2D threshold, padded 25%; for a Prediction the grid/y_range is over its pseudo data point z, y = reached prediction)
                                       n_steps=20, transform="log")
 pl2d.points              # DataFrame x, y, delta, slice (+ z for a prediction y)
 pl2d.parameters          # refitted parameters per point

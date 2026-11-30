@@ -339,6 +339,34 @@ def test_parameter_and_prediction_region() -> None:
     assert np.min(region["lower"].to_numpy()) == pytest.approx(pp.ci[0], rel=2e-3)
     assert np.max(region["upper"].to_numpy()) == pytest.approx(pp.ci[1], rel=2e-3)
 
+    # A grid over (k1, z) gives roughly the same region
+    grid = identify.profile_likelihood_2d(
+        _decay(),
+        data,
+        res,
+        x="k1",
+        y=prediction,
+        loss_fn=fit.GaussianNll(SIGMA),
+        method="grid",
+        n_steps=10,
+        parallel=False,
+    )
+    assert grid.method == "grid"
+    assert set(grid.points.columns) == {"x", "y", "delta", "slice", "z"}
+    assert len(grid.parameters) == len(grid.points)
+    grid_region = grid.region()
+    assert len(grid_region) >= 3
+    assert np.min(grid_region["lower"].to_numpy()) == pytest.approx(pp.ci[0], rel=5e-3)
+    assert np.max(grid_region["upper"].to_numpy()) == pytest.approx(pp.ci[1], rel=5e-3)
+    inside = grid_region.loc[
+        (grid_region.index > region.index.min())
+        & (grid_region.index < region.index.max())
+    ]
+    for side in ("lower", "upper"):
+        expected = np.interp(inside.index, region.index, region[side])
+        # relative error of each bound against the interpolated slices bound
+        np.testing.assert_allclose(inside[side], expected, rtol=1e-2)
+
 
 def test_repair_refits_kinks() -> None:
     data = pd.Series({"x": 2.0})
@@ -411,10 +439,6 @@ def test_input_errors() -> None:
             prediction=identify.Prediction("y", time=1.0),
             times=[1.0],
             loss_fn=NLL,
-        )
-    with pytest.raises(ValueError, match="grid method needs two parameters"):
-        identify.profile_likelihood_2d(
-            _source(), data, {"p": 2.0}, x="p", y=STEADY, loss_fn=NLL, method="grid"
         )
     with pytest.raises(ValueError, match="fitted ones"):
         identify.profile_likelihood_2d(
