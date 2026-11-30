@@ -432,3 +432,48 @@ def test_power_of_zero_state_has_finite_sensitivities() -> None:
     np.testing.assert_allclose(
         got, expected, rtol=0, atol=1e-6 * np.abs(expected).max()
     )
+
+
+def test_parallel_finite_differences_are_identical() -> None:
+    model = _chain()
+    before = model.get_parameter_values()
+    serial = forward_sensitivities.time_course(
+        model, T, ["k1", "x", "k2"], method="finite_difference"
+    ).unwrap_or_err()
+    parallel = forward_sensitivities.time_course(
+        model,
+        T,
+        ["k1", "x", "k2"],
+        parallel=True,
+        max_workers=2,
+        method="finite_difference",
+    ).unwrap_or_err()
+    assert model.get_parameter_values() == before
+    assert list(parallel.derivatives) == ["k1", "x", "k2"]
+    for name, df in serial.derivatives.items():
+        pd.testing.assert_frame_equal(parallel.derivatives[name], df, check_exact=True)
+
+    serial = forward_sensitivities.steady_state(
+        _reversible(), ["kf", "A"], method="finite_difference"
+    ).unwrap_or_err()
+    parallel = forward_sensitivities.steady_state(
+        _reversible(),
+        ["kf", "A"],
+        parallel=True,
+        max_workers=2,
+        method="finite_difference",
+    ).unwrap_or_err()
+    for name, df in serial.derivatives.items():
+        pd.testing.assert_frame_equal(parallel.derivatives[name], df, check_exact=True)
+
+
+def test_runner_passes_parallel_to_finite_differences() -> None:
+    runner = KineticRunner(
+        derivatives="finite_difference", parallel=True, max_workers=2
+    )
+    sens = runner.time_course_sensitivities(_chain(), T, ["k1"]).unwrap_or_err()
+    serial = KineticRunner(derivatives="finite_difference")
+    expected = serial.time_course_sensitivities(_chain(), T, ["k1"]).unwrap_or_err()
+    pd.testing.assert_frame_equal(
+        sens.derivatives["k1"], expected.derivatives["k1"], check_exact=True
+    )

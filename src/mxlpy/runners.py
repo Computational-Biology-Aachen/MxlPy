@@ -187,6 +187,11 @@ class _IntegratingRunner[
         problems and `Native` (see `adjoint_sensitivities.uses_adjoint`)
     displacement
         Relative step of the finite differences
+    parallel
+        Whether to run the perturbed simulations of finite-difference
+        sensitivities in parallel (~1 s start-up, so only for slow models)
+    max_workers
+        Maximum number of worker processes with `parallel`
 
     """
 
@@ -196,6 +201,8 @@ class _IntegratingRunner[
     oscillation_detector: OscillationDetector | None = no_oscillation_detection
     derivatives: DerivativeMethod = "auto"
     displacement: float = 1e-3
+    parallel: bool = False
+    max_workers: int | None = None
 
     def _run(
         self, model: Mi, simulate: Callable[[Simulator[Mi]], Simulator[Mi]]
@@ -262,6 +269,8 @@ class _IntegratingRunner[
             displacement=self.displacement,
             tolerance=self.tolerance,
             rel_norm=self.rel_norm,
+            parallel=self.parallel,
+            max_workers=self.max_workers,
         )
 
     def time_course_sensitivities(
@@ -275,6 +284,8 @@ class _IntegratingRunner[
             integrator=self.integrator,
             method=self._forward_method,
             displacement=self.displacement,
+            parallel=self.parallel,
+            max_workers=self.max_workers,
         )
 
     def steady_state_pullback(

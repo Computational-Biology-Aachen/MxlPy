@@ -20,6 +20,7 @@ from mxlpy._computed_names import (
 )
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.parallel import parallelise
 from mxlpy.simulator import Simulator
 from mxlpy.symbolic.jacobian import (
     CompiledDerivatives,
@@ -494,16 +495,44 @@ def _forward_steady_state(
 ###############################################################################
 
 
+def _perturbed(
+    task: tuple[dict[str, float], dict[str, float] | None],
+    model: DynamicModel,
+    y0: dict[str, float] | None,
+    simulate: Callable[[dict[str, float]], Result[pd.DataFrame]],
+) -> Array | Exception:
+    """One perturbed simulation: parameters to set and initial values (None for the defaults)."""
+    parameters, start = task
+    restore = {k: all_parameter_values(model)[k] for k in parameters}
+    try:
+        model.update_addressable(parameters)
+        if start is None:
+            start = model.get_initial_conditions() if y0 is None else dict(y0)
+        res = simulate(start)
+    except Exception as e:  # noqa: BLE001
+        return e
+    finally:
+        model.update_addressable(restore)
+    if isinstance(v := res.value, Exception):
+        return v
+    return v.to_numpy(dtype=float)
+
+
 def _fd(
     model: DynamicModel,
     wrt: list[str],
     y0: dict[str, float] | None,
     simulate: Callable[[dict[str, float]], Result[pd.DataFrame]],
     displacement: float,
+    *,
+    parallel: bool = False,
+    max_workers: int | None = None,
 ) -> Result[ForwardSensitivities]:
     """Central differences of whole simulations.
 
-    `simulate(y0)` returns the values for the current model parameters.
+    `simulate(y0)` returns the values for the current model parameters. The
+    two perturbed simulations of every name are independent, so they can run
+    in parallel, each worker on its own copy of the model.
     """
     pars, _ = _check_names(model, wrt)
 
@@ -514,30 +543,40 @@ def _fd(
     if isinstance(values := base.value, Exception):
         return Result(values)
 
-    result: dict[str, pd.DataFrame] = {}
+    steps: dict[str, float] = {}
+    tasks: list[
+        tuple[tuple[str, int], tuple[dict[str, float], dict[str, float] | None]]
+    ] = []
     for name in wrt:
         if name in pars:
-
-            def read() -> Array:
-                res = simulate(initial())
-                if isinstance(v := res.value, Exception):
-                    raise v
-                return v.to_numpy(dtype=float)
-
-            try:
-                diff = _parameter_fd(model, name, displacement, read)
-            except Exception as e:  # noqa: BLE001
-                return Result(e)
+            value = all_parameter_values(model)[name]
+            steps[name] = h = _step(value, displacement)
+            tasks.append(((name, 1), ({name: value + h}, None)))
+            tasks.append(((name, -1), ({name: value - h}, None)))
         else:
             x0 = initial()
-            h = _step(x0[name], displacement)
-            up = simulate(x0 | {name: x0[name] + h})
-            down = simulate(x0 | {name: x0[name] - h})
-            if isinstance(u := up.value, Exception):
-                return Result(u)
-            if isinstance(d := down.value, Exception):
-                return Result(d)
-            diff = (u.to_numpy(dtype=float) - d.to_numpy(dtype=float)) / (2 * h)
+            steps[name] = h = _step(x0[name], displacement)
+            tasks.append(((name, 1), ({}, x0 | {name: x0[name] + h})))
+            tasks.append(((name, -1), ({}, x0 | {name: x0[name] - h})))
+
+    runs = dict(
+        parallelise(
+            functools.partial(_perturbed, model=model, y0=y0, simulate=simulate),
+            tasks,
+            parallel=parallel and len(tasks) > 1,
+            max_workers=max_workers,
+            disable_tqdm=True,
+        )
+    )
+
+    result: dict[str, pd.DataFrame] = {}
+    for name in wrt:
+        up, down = runs[(name, 1)], runs[(name, -1)]
+        if isinstance(up, Exception):
+            return Result(up)
+        if isinstance(down, Exception):
+            return Result(down)
+        diff = (up - down) / (2 * steps[name])
         result[name] = pd.DataFrame(diff, index=values.index, columns=values.columns)
 
     return Result(
@@ -655,6 +694,8 @@ def time_course(
     outputs: list[str] | None = None,
     method: ForwardMethod = "auto",
     displacement: float = 1e-3,
+    parallel: bool = False,
+    max_workers: int | None = None,
 ) -> Result[ForwardSensitivities]:
     """Sensitivities of a time course.
 
@@ -685,6 +726,12 @@ def time_course(
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well
+    parallel
+        Whether to run the perturbed simulations of finite differences in
+        parallel. Starting the worker processes takes ~1 s, so this only pays
+        off for slow simulations or many parameters
+    max_workers
+        Maximum number of worker processes with `parallel`
 
     Returns
     -------
@@ -733,7 +780,15 @@ def time_course(
         mask = _select_times(variables.index.to_numpy(dtype=float), time_points)
         return Result(_values(model, variables.loc[mask]).loc[:, columns])
 
-    return _fd(model, wrt, y0, simulate, displacement)
+    return _fd(
+        model,
+        wrt,
+        y0,
+        simulate,
+        displacement,
+        parallel=parallel,
+        max_workers=max_workers,
+    )
 
 
 def steady_state(
@@ -745,6 +800,8 @@ def steady_state(
     outputs: list[str] | None = None,
     method: ForwardMethod = "auto",
     displacement: float = 1e-3,
+    parallel: bool = False,
+    max_workers: int | None = None,
     tolerance: float = 1e-6,
     rel_norm: bool = False,
 ) -> Result[ForwardSensitivities]:
@@ -776,6 +833,12 @@ def steady_state(
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well
+    parallel
+        Whether to run the perturbed simulations of finite differences in
+        parallel. Starting the worker processes takes ~1 s, so this only pays
+        off for slow simulations or many parameters
+    max_workers
+        Maximum number of worker processes with `parallel`
     tolerance
         Steady-state tolerance
     rel_norm
@@ -827,4 +890,12 @@ def steady_state(
         variables = _raw_variables(model, sim).iloc[[-1]]
         return Result(_values(model, variables).loc[:, columns])
 
-    return _fd(model, wrt, y0, simulate, displacement)
+    return _fd(
+        model,
+        wrt,
+        y0,
+        simulate,
+        displacement,
+        parallel=parallel,
+        max_workers=max_workers,
+    )
