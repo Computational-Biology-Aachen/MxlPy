@@ -178,7 +178,7 @@ def test_generate_model_code_jl() -> None:
 
 def test_generate_model_code_matlab() -> None:
     assert meta.generate_model_code_matlab(model_1rdo()).full().split("\n") == [
-        "function dydt = model(t, variables)",
+        "function dydt = model(time, variables)",
         "    [v1, v2] = num2cell(variables){:};",
         "    p1 = 1.0;",
         "    r1 = p1.*v1;",
@@ -188,7 +188,7 @@ def test_generate_model_code_matlab() -> None:
         "    dydt = [dv1dt, dv2dt]';",
         "end",
         "",
-        "function out = derived(t, variables)",
+        "function out = derived(time, variables)",
         "    [v1, v2] = num2cell(variables){:};",
         "    p1 = 1.0;",
         "    r1 = p1.*v1;",
@@ -197,7 +197,7 @@ def test_generate_model_code_matlab() -> None:
         "    out = [r1, r2, ro1];",
         "end",
         "",
-        "function out = fluxes(t, variables)",
+        "function out = fluxes(time, variables)",
         "    [v1, v2] = num2cell(variables){:};",
         "    p1 = 1.0;",
         "    r1 = p1.*v1;",

@@ -178,7 +178,7 @@ def test_generate_model_code_jl() -> None:
 
 def test_generate_model_code_matlab() -> None:
     assert meta.generate_model_code_matlab(model_topo_order()).full().split("\n") == [
-        "function dydt = model(t, variables)",
+        "function dydt = model(time, variables)",
         "    [x1] = num2cell(variables){:};",
         "    d1 = x1;",
         "    r1 = d1.*x1;",
@@ -188,7 +188,7 @@ def test_generate_model_code_matlab() -> None:
         "    dydt = [dx1dt]';",
         "end",
         "",
-        "function out = derived(t, variables)",
+        "function out = derived(time, variables)",
         "    [x1] = num2cell(variables){:};",
         "    d1 = x1;",
         "    r1 = d1.*x1;",
@@ -197,7 +197,7 @@ def test_generate_model_code_matlab() -> None:
         "    out = [d1, d2, r1, r2];",
         "end",
         "",
-        "function out = fluxes(t, variables)",
+        "function out = fluxes(time, variables)",
         "    [x1] = num2cell(variables){:};",
         "    d1 = x1;",
         "    r1 = d1.*x1;",

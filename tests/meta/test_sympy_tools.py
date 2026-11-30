@@ -3,7 +3,11 @@
 import pytest
 import sympy
 
-from mxlpy.meta.sympy_tools import sympy_to_inline_jax, sympy_to_inline_py
+from mxlpy.meta.sympy_tools import (
+    sympy_to_inline_jax,
+    sympy_to_inline_py,
+    sympy_to_inline_rust,
+)
 
 
 def test_list_of_symbols() -> None:
@@ -189,9 +193,18 @@ def test_abs_is_unchanged_builtin_for_both_backends() -> None:
     assert sympy_to_inline_py(expr) == "abs(x)"
 
 
-def test_sympy_to_inline_rust() -> None:
-    # FIXME: implement this
-    assert True
+def test_sympy_to_inline_rust_keeps_precedence() -> None:
+    a, b, t = sympy.symbols("a b time")
+    pw = sympy.Piecewise((a - b * t, t < 3), (b * (t + 1), True))
+    fifth = sympy.Mul(sympy.Rational(1, 5), -a + b * t - 5, evaluate=False) + a
+    assert sympy_to_inline_rust(fifth) == "a + (1.0/5.0)*(-a + b*time - 5.0)"
+    mul = sympy_to_inline_rust(2 * pw + 1)
+    assert mul.startswith("2.0*(if (time < 3.0) {")
+    assert mul.endswith("}) + 1.0")
+    assert sympy_to_inline_rust(-pw).startswith("-(if")
+    assert sympy_to_inline_rust(sympy.exp(-sympy.Integer(5))) == "(-5.0).exp()"
+    assert sympy_to_inline_rust(a**3) == "a.powi(3)"
+    assert sympy_to_inline_rust(a ** (-2)) == "a.powi(-2)"
 
 
 def test_sympy_to_python_fn() -> None:

@@ -2439,7 +2439,9 @@ def generate_model_code_matlab(
     """Transform the model into MATLAB/Octave functions, inlining all function calls.
 
     The model function uses ``dydt`` as its output variable for compatibility
-    with MATLAB ODE solvers (``ode45``, ``ode15s``, etc.).
+    with MATLAB ODE solvers (``ode45``, ``ode15s``, etc.). Its first argument
+    is ``time``, the name the expressions use (Octave's builtin ``time()``,
+    the wall clock, is shadowed).
 
     Parameters
     ----------
@@ -2462,7 +2464,7 @@ def generate_model_code_matlab(
 
     def fn_template(name: str, args: list[tuple[str, str]], return_type: str) -> str:  # noqa: ARG001
         _fn_context[0] = name
-        mat_args = ", ".join("t" if k == "time" else k for k, _ in args)
+        mat_args = ", ".join(k for k, _ in args)
         if name == "model":
             ret_decl = "dydt"
         elif name == "inits":

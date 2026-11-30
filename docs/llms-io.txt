@@ -83,6 +83,7 @@ print(cg.model); print(cg.derived); print(cg.inits)
 - `free_parameters=[...]` — leave these as function arguments instead of inlined constants (to drive scans/fits in the target environment).
 - `derived_to_calculate=[...]` — emit only these derived quantities; intermediates needed solely for omitted ones are pruned.
 - Code targets raise `ValueError` on untranslatable constructs (a loud failure beats nonsense output).
+- Every function takes the model time as its first argument, `time`, which is the name the expressions use (also in MATLAB/Octave, `model(time, variables)`). Rust prints every number as `f64` and parenthesises `if`/`else` expressions (e.g. piecewise `fns_input` splines and steps), so the output compiles as is.
 
 ### LaTeX
 

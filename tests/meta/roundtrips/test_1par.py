@@ -94,16 +94,16 @@ def test_generate_model_code_jl() -> None:
 
 def test_generate_model_code_matlab() -> None:
     assert meta.generate_model_code_matlab(model_1par()).full().split("\n") == [
-        "function dydt = model(t, variables)",
+        "function dydt = model(time, variables)",
         "    dydt = []';",
         "end",
         "",
-        "function out = derived(t, variables)",
+        "function out = derived(time, variables)",
         "    p1 = 1.0;",
         "    out = [];",
         "end",
         "",
-        "function out = fluxes(t, variables)",
+        "function out = fluxes(time, variables)",
         "    out = [];",
         "end",
         "",

@@ -15,12 +15,14 @@ import numpy as np
 import scipy.integrate  # bound as `scipy`, used by generated fns
 import scipy.special
 import sympy
+from sympy.printing.codeprinter import CodePrinter
 from sympy.printing.numpy import JaxPrinter as _SympyJaxPrinter
 from sympy.printing.numpy import (
     NumPyPrinter,
     _known_constants_numpy,  # pyright: ignore[reportPrivateUsage]
     _known_functions_numpy,  # pyright: ignore[reportPrivateUsage]
 )
+from sympy.printing.rust import RustCodePrinter
 
 from mxlpy import fns
 from mxlpy.meta import _mathml as mml
@@ -505,6 +507,52 @@ def sympy_to_inline_js(expr: sympy.Expr) -> str:
     return cast(str, sympy.jscode(expr, full_prec=False))
 
 
+class _RustF64Printer(RustCodePrinter):
+    """Rust printer for expressions over `f64` only.
+
+    sympy's printer infers integer vs float types from assumptions. Model
+    symbols carry none, so it prints integer literals that don't type-check
+    against `f64` and wraps operands in casts that hide their precedence
+    (`(1_f64/5.0)*-a + b - 5` for `(-a + b - 5) / 5`). Its `if`/`else`
+    expressions aren't parenthesised either, so `2*if c {a} else {b} + 1`
+    adds the `1` to the else branch. Every value of a model is an `f64`,
+    so print every number as one and leave precedence to `CodePrinter`.
+    """
+
+    def _print_Mul(self, expr: sympy.Mul) -> str:  # noqa: N802
+        return cast(str, CodePrinter._print_Mul(self, expr))  # noqa: SLF001
+
+    def _print_Add(self, expr: sympy.Add, order: str | None = None) -> str:  # noqa: N802
+        return cast(str, CodePrinter._print_Add(self, expr, order))  # noqa: SLF001
+
+    def _print_Integer(self, expr: sympy.Integer, _type: bool = False) -> str:  # noqa: FBT001, FBT002, N802
+        return f"{int(expr)}.0"
+
+    def _print_Rational(self, expr: sympy.Rational, _type: bool = False) -> str:  # noqa: FBT001, FBT002, N802
+        return f"{int(expr.p)}.0/{int(expr.q)}.0"
+
+    def _print_Relational(self, expr: Any) -> str:  # noqa: N802
+        return f"{self._print(expr.lhs)} {expr.rel_op} {self._print(expr.rhs)}"
+
+    def _print_caller_var(self, expr: sympy.Expr) -> str:
+        if (
+            len(expr.args) > 1
+            or expr.is_Rational
+            or (expr.is_number and expr.is_negative)
+        ):
+            return f"({self._print(expr)})"
+        return cast(str, self._print(expr))
+
+    def _print_Pow(self, expr: sympy.Pow) -> str:  # noqa: N802
+        base, exp = expr.args
+        if exp.is_Integer and exp != -1:
+            return f"{self._print_caller_var(base)}.powi({int(exp)})"
+        return cast(str, super()._print_Pow(expr))
+
+    def _print_Piecewise(self, expr: sympy.Piecewise) -> str:  # noqa: N802  # pyright: ignore[reportIncompatibleMethodOverride]
+        return f"({super()._print_Piecewise(expr)})"
+
+
 def sympy_to_inline_rust(expr: sympy.Expr) -> str:
     """Create Rust code from sympy expression.
 
@@ -519,7 +567,7 @@ def sympy_to_inline_rust(expr: sympy.Expr) -> str:
         Rust code string
 
     """
-    return cast(str, sympy.rust_code(expr, full_prec=False))
+    return cast(str, _RustF64Printer({"full_prec": False}).doprint(expr))
 
 
 def sympy_to_inline_julia(expr: sympy.Expr) -> str:
