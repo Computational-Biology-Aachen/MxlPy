@@ -37,7 +37,6 @@ import hashlib
 import json
 import os
 import pickle
-import sys
 import threading
 import time
 import weakref
@@ -47,8 +46,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
 
+import cloudpickle
 from loky import ProcessPoolExecutor, cpu_count
 from tqdm import tqdm
+
+from mxlpy import _worker
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Hashable, Iterator
@@ -64,6 +66,10 @@ __all__ = [
     "parallelise",
     "parallelise_keyless",
 ]
+
+
+# Workers get their start-up code by value, so they don't import mxlpy
+cloudpickle.register_pickle_by_value(_worker)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,47 +105,6 @@ def _state_versions() -> tuple[Any, ...]:
     return tuple(
         s.export() if s.version is None else s.version() for s in _WORKER_STATE
     )
-
-
-# Seconds between checks of a worker whether its parent is still alive
-_WATCHDOG_INTERVAL = 0.5
-
-
-def _watch_parent(parent: int) -> None:
-    """Exit as soon as the parent process is gone.
-
-    POSIX re-parents orphans (to init or a subreaper); Windows keeps the
-    parent id, so there the worker waits on a handle of the parent process.
-    """
-    if sys.platform == "win32":
-        import ctypes  # noqa: PLC0415
-
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        synchronize, infinite = 0x00100000, 0xFFFFFFFF
-        handle = kernel32.OpenProcess(synchronize, False, parent)  # noqa: FBT003
-        if handle:
-            kernel32.WaitForSingleObject(handle, infinite)
-        os._exit(1)
-    while True:
-        if os.getppid() != parent:
-            os._exit(1)
-        threading.Event().wait(_WATCHDOG_INTERVAL)
-
-
-def _init_worker(parent: int, states: list[tuple[Callable[[Any], None], Any]]) -> None:
-    """Start the parent watchdog and install the parent's state.
-
-    A thread instead of Linux' PR_SET_PDEATHSIG, which fires when the
-    *thread* that started the worker ends: pools are used from short-lived
-    threads, e.g. the lab's driver.
-    """
-    if sys.platform != "win32" and os.getppid() != parent:
-        os._exit(1)
-    threading.Thread(
-        target=_watch_parent, args=(parent,), daemon=True, name="mxlpy-watchdog"
-    ).start()
-    for install, state in states:
-        install(state)
 
 
 # Rough memory of a worker: importing mxlpy alone takes ~120 MiB, plus the
@@ -225,7 +190,7 @@ def _executor(_pool_size: int) -> ProcessPoolExecutor:
     ]
     executor = ProcessPoolExecutor(
         max_workers=_pool_size,
-        initializer=_init_worker,
+        initializer=_worker._init_worker,  # noqa: SLF001
         initargs=(os.getpid(), states),
     )
     _EXECUTORS.add(executor)
