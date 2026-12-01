@@ -147,6 +147,8 @@ def test_protocol_variant_and_plot() -> None:
         p0={"k": 1.0},
         noise=SIGMA,
         joint_refinement=False,
+        # a fixed budget: converging takes ~170 evaluations, not needed for the plot
+        minimizer=fit.FixedNMinimizer(n_steps=15),
     ).unwrap_or_err()
     fig, axs = plot.correction(res)
     assert len(cast(list, list(axs))) >= 1
