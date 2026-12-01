@@ -230,10 +230,20 @@ def _solver() -> ct.CDLL:
     return lib
 
 
-def _target_machine() -> llvm.TargetMachine:
+# Functions with more IR instructions are emitted without codegen optimisation.
+# Instruction selection and register allocation at opt=2 grow superlinearly: the
+# augmented system of a 10-state model with 120 parameters (108k instructions)
+# took 19.5 s at opt=2 and 5.3 s at opt=0, solving 6% slower. Every mxl-models
+# model has < 2k instructions; 29k took 1.3 s (measured 2026-12-01, #279). This
+# applies to every compiled function: augmented systems, adjoints, Jacobians and
+# very large models alike.
+_OPT_MAX_INSTRUCTIONS = 20_000
+
+
+def _target_machine(opt: int = 2) -> llvm.TargetMachine:
     _initialise()
     return llvm.Target.from_triple(llvm.get_default_triple()).create_target_machine(
-        opt=2
+        opt=opt
     )
 
 
@@ -330,8 +340,10 @@ def compile_model(low: Lowered, *, adjoint: int | None = None) -> _Compiled:
 
     Adjoint functions have another signature: use `adjoint`, not `rhs`.
     """
-    tm = _target_machine()
-    mod = llvm.parse_assembly(to_llvm_ir(low, adjoint=adjoint))
+    ir = to_llvm_ir(low, adjoint=adjoint)
+    instructions = sum(1 for line in ir.splitlines() if line.startswith("  "))
+    tm = _target_machine(opt=2 if instructions <= _OPT_MAX_INSTRUCTIONS else 0)
+    mod = llvm.parse_assembly(ir)
     mod.verify()
     pto = llvm.create_pipeline_tuning_options(speed_level=2)
     pb = llvm.create_pass_builder(tm, pto)
