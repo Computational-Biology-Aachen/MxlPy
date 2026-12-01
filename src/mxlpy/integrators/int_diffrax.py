@@ -1,12 +1,21 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Diffrax integrator for solving ODEs."""
+"""Diffrax integrator for solving ODEs.
+
+Models that `generate_model_code_jax` can lower are compiled once per model
+structure, with all parameters as runtime arguments, so parameter changes and
+protocol steps reuse the compiled solve. Everything runs in float64.
+"""
 
 from __future__ import annotations
 
+import logging
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from diffrax import (
     AbstractSolver,
@@ -18,24 +27,119 @@ from diffrax import (
     diffeqsolve,
 )
 
+from mxlpy._kinetic_builder import ArityMismatchError
+from mxlpy.integrators._native.lower import NativeLoweringError, fingerprint
 from mxlpy.integrators.abstract import (
     AbstractIntegrator,
     TimeCourse,
 )
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.meta._via_sym_repr import generate_model_code_jax
 from mxlpy.types import ArrayLike, NoSteadyState, Result
 
 __all__ = ["Diffrax"]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Hashable
 
     from mxlpy.types import Rhs
+
+_LOGGER = logging.getLogger(__name__)
+_CACHE_SIZE = 32
+# What generate_model_code_jax raises for models it can't lower
+_CODEGEN_ERRORS = (ArityMismatchError, NotImplementedError, ValueError)
+
+
+@dataclass(frozen=True)
+class _Compiled:
+    """A jitted `solve(y0, args, ts) -> ys` and the parameter order of `args`."""
+
+    solve: Callable[[jax.Array, jax.Array, jax.Array], jax.Array]
+    par_names: list[str]
+
+
+# None for models that need the Python right-hand side
+_CACHE: OrderedDict[Hashable, _Compiled | None] = OrderedDict()
+
+
+def _solve(
+    term: ODETerm,
+    y0: Any,
+    args: Any,
+    ts: jax.Array,
+    *,
+    solver: AbstractSolver,
+    stepsize_controller: AbstractStepSizeController,
+) -> Any:
+    return diffeqsolve(
+        term,
+        solver=solver,
+        t0=ts[0],
+        t1=ts[-1],
+        dt0=None,
+        y0=y0,
+        args=args,
+        max_steps=None,
+        saveat=SaveAt(ts=ts),
+        stepsize_controller=stepsize_controller,
+    ).ys
+
+
+def _compile(
+    model: Any,
+    solver: AbstractSolver,
+    stepsize_controller: AbstractStepSizeController,
+) -> _Compiled | None:
+    """Jitted solve for the model's structure, None if it needs the Python path."""
+    try:
+        key = (fingerprint(model), solver, stepsize_controller)
+        hash(key)
+    except (NativeLoweringError, TypeError) as e:
+        # Not a model, or a solver / controller holding arrays
+        _LOGGER.debug("Diffrax uses the Python rhs: %s", e)
+        return None
+    if key in _CACHE:
+        _CACHE.move_to_end(key)
+        return _CACHE[key]
+
+    par_names = model.get_parameter_names()
+    entry = None
+    try:
+        codegen = generate_model_code_jax(model, free_parameters=par_names)
+    except _CODEGEN_ERRORS as e:
+        _LOGGER.debug("Diffrax uses the Python rhs, codegen failed: %s", e)
+    else:
+        namespace: dict[str, Any] = {}
+        exec(codegen.imports, namespace)  # noqa: S102
+        exec(codegen.model, namespace)  # noqa: S102
+        term = ODETerm(namespace["model"])
+        entry = _Compiled(
+            solve=jax.jit(
+                lambda y0, args, ts: _solve(
+                    term,
+                    y0,
+                    args,
+                    ts,
+                    solver=solver,
+                    stepsize_controller=stepsize_controller,
+                )
+            ),
+            par_names=par_names,
+        )
+    _CACHE[key] = entry
+    while len(_CACHE) > _CACHE_SIZE:
+        _CACHE.popitem(last=False)
+    return entry
 
 
 @dataclass
 class Diffrax(AbstractIntegrator):
-    """Diffrax integrator for solving ODEs."""
+    """Diffrax integrator for solving ODEs.
+
+    Solves in float64. Models `generate_model_code_jax` can lower are traced
+    once per structure and number of time points; others (and a plain callable
+    `rhs`) use the model's Python right-hand side.
+    """
 
     compiles_model: ClassVar[bool] = True
 
@@ -110,24 +214,30 @@ class Diffrax(AbstractIntegrator):
         if time_points[0] != self.t0:
             time_points = np.insert(time_points, 0, self.t0)
 
-        res = diffeqsolve(
-            ODETerm(lambda t, y, _: self.rhs(t, y)),  # type: ignore
-            solver=self.solver,
-            t0=time_points[0],
-            t1=time_points[-1],
-            dt0=None,
-            y0=self.y0,
-            max_steps=None,
-            saveat=SaveAt(ts=time_points),  # type: ignore
-            stepsize_controller=self.stepsize_controller,
-        )
-
-        # res.ts holds the requested time points, but in JAX's float32
         t = np.atleast_1d(np.asarray(time_points, dtype=float))
-        y = np.atleast_2d(np.array(res.ys, dtype=float).T)
+        compiled = _compile(self.rhs, self.solver, self.stepsize_controller)
+        with jax.enable_x64(new_val=True):
+            ts = jnp.asarray(t)
+            if compiled is None:
+                ys = _solve(
+                    ODETerm(lambda t, y, _: self.rhs(t, y)),  # type: ignore
+                    self.y0,
+                    None,
+                    ts,
+                    solver=self.solver,
+                    stepsize_controller=self.stepsize_controller,
+                )
+                y = np.array(ys, dtype=float).T
+            else:
+                pars = self.rhs.get_parameter_values()  # type: ignore[attr-defined]
+                ys = compiled.solve(
+                    jnp.asarray(self.y0),
+                    jnp.asarray([pars[k] for k in compiled.par_names]),
+                    ts,
+                )
+                y = np.array(ys, dtype=float)
+        y = np.atleast_2d(y)
 
-        # Keep the pytree structure of the rhs output (a tuple) so the next
-        # protocol segment can continue from here
         self.t0 = float(t[-1])
         self.y0 = tuple(float(i) for i in y[-1])
         return Result(TimeCourse(time=t, values=y))
