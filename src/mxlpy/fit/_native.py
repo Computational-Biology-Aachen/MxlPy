@@ -29,15 +29,21 @@ from mxlpy.fit.callbacks import untracked
 from mxlpy.fit.losses import GaussianNll, as_noise
 from mxlpy.fit.penalties import _Penalised
 from mxlpy.fit.residuals import _apply_updates
-from mxlpy.integrators._native import differentiate
+from mxlpy.integrators._native.compiled import (
+    NativeUnsupported,
+    backend_module,
+    compile_augmented,
+    compile_derived,
+    initial_values,
+    lower_checked,
+    parameters,
+)
 from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
 from mxlpy.parallel import _check_cancelled
-from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import FitFailure, Result
 
 if TYPE_CHECKING:
-    from mxlpy.integrators._native.lower import Lowered
     from mxlpy.minimizers.abstract import Bounds, Residual
     from mxlpy.types import Array
 
@@ -55,11 +61,6 @@ _MAXFEV_CHUNK = 100
 # MINPACK info codes: 1-4 converged, 5 out of evaluations
 _CONVERGED = range(1, 5)
 _OUT_OF_EVALUATIONS = 5
-_CHECK_RTOL = 1e-5
-
-
-class _Unsupported(Exception):
-    """The compiled loop can't run this fit, so it falls back to scipy."""
 
 
 def _warn_once(msg: str) -> None:
@@ -106,199 +107,34 @@ def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
     raise TypeError(msg)
 
 
-def _check_tangents(
-    compiled: Any,
-    plain: Any,
-    low: Lowered,
-    *,
-    theta: list[int],
-    pars: Array,
-    y0: Array,
-    n_free: int = 0,
-) -> None:
-    """Compare the compiled sensitivities with central differences of the model.
-
-    Like the adjoint check: at the model's parameters, at y0 every entry the
-    differences can evaluate must agree, at random states around y0 the
-    finite ones. The expected tangent `J s_j + df/dp_k` (`J s_j` for the
-    `n_free` directions after `theta`, see `differentiate.augmented`) uses
-    value-relative steps per state and parameter.
-    """
-    from mxlpy.integrators.int_native import (  # noqa: PLC0415
-        central_differences,
-        derivatives_agree,
-    )
-    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
-
-    rng = np.random.default_rng(0)
-    n, m = low.n, len(theta) + n_free
-    columns = [*range(n), *(n + k for k in theta)]
-    for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
-        s = rng.uniform(-1, 1, n * m)
-        out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
-        d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
-        # j-th tangent: J s_j + df/dp_k, parameter-major like the outputs
-        expected = np.concatenate(
-            [
-                d[:, :n] @ s[j * n : (j + 1) * n]
-                + (d[:, n + j] if j < len(theta) else 0.0)
-                for j in range(m)
-            ]
-        )
-        got = out[n : n + n * m]
-        agree = derivatives_agree(got, expected, strict=i == 0, rtol=_CHECK_RTOL)
-        if agree is None:
-            if i == 0:
-                msg = "compiled sensitivities can't be checked, the model isn't finite at y0"
-                raise _Unsupported(msg)
-            continue
-        if not agree:
-            msg = "compiled sensitivities disagree with the model"
-            raise _Unsupported(msg)
-
-
-def _check_gradients(
-    gradient_fn: Any,
-    derived_fn: Any,
-    *,
-    n: int,
-    n_derived: int,
-    theta: list[int],
-    pars: Array,
-    y0: Array,
-) -> None:
-    """Compare the compiled derived-target gradients with central differences.
-
-    At y0 every entry the differences can evaluate must agree, at a random
-    state around it the finite ones (see `checked_entries`). Uses `eval_rows`
-    with explicit output sizes: `rhs` sizes its output like the state, but
-    these functions have other numbers of outputs.
-    """
-    from mxlpy.integrators.int_native import (  # noqa: PLC0415
-        central_differences,
-        derivatives_agree,
-    )
-    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
-
-    m = len(theta)
-    t = np.zeros(1)
-
-    def derived(state: Array, parameters: Array) -> Array:
-        return derived_fn.eval_rows(t, state[None, :], parameters, n_derived)[0]
-
-    columns = [*range(n), *(n + k for k in theta)]
-    for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 1, seed=1)):
-        grads = gradient_fn.eval_rows(t, y[None, :], pars, n_derived * (n + m))[0]
-        fd = central_differences(derived, y, pars, columns)
-        for col in range(n + m):
-            # Per derived target: its derivatives along all n + m directions
-            got = grads[col :: n + m]
-            if (
-                derivatives_agree(got, fd[:, col], strict=i == 0, rtol=_CHECK_RTOL)
-                is False
-            ):
-                msg = "compiled derived-target gradients disagree with the model"
-                raise _Unsupported(msg)
-
-
-def _compile_derived(
-    model: Any,
-    derived: list[str],
-    theta: list[int],
-    *,
-    n: int,
-    pars: Array,
-    y0: Array,
-    backend: Any = None,
-) -> tuple[Any, Any]:
-    """Compile derived targets and their gradients [d/dy, d/dtheta], checked numerically.
-
-    Shared by the compiled least-squares loop and the compiled adjoint.
-    `backend` is the backend module, the LLVM one by default.
-    """
-    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
-
-    backend = llvm_backend if backend is None else backend
-    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
-        NativeLoweringError,
-        lower_outputs,
-    )
-
-    try:
-        outputs = lower_outputs(model, derived)
-    except NativeLoweringError as e:
-        raise _Unsupported(str(e)) from e
-    if outputs.arrays or outputs.data:
-        msg = "derived targets use arrays or data"
-        raise _Unsupported(msg)
-    try:
-        derived_fn = backend.compile_model(outputs)
-        gradient_fn = backend.compile_model(differentiate.gradients(outputs, theta))
-    except Exception as e:
-        msg = f"the derived targets can't be compiled ({e})"
-        raise _Unsupported(msg) from e
-    _check_gradients(
-        gradient_fn,
-        derived_fn,
-        n=n,
-        n_derived=len(derived),
-        theta=theta,
-        pars=pars,
-        y0=y0,
-    )
-    return derived_fn, gradient_fn
-
-
 def _build(
     residual: GradientResidual, values: dict[str, float], log: set[str]
 ) -> _Problem:
     from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
 
     if (reason := problem("llvm")) is not None:
-        raise _Unsupported(reason)
-    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
-    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
-        NativeLoweringError,
-        lower,
-    )
+        raise NativeUnsupported(reason)
 
     s = residual.settings
     model = s.model
     if not isinstance(model, (KineticModelBuilder, OdeModelBuilder)):
         msg = "the model has no dynamics"
-        raise _Unsupported(msg)
+        raise NativeUnsupported(msg)
     if s.v_names:
         msg = "initial values are fitted"
-        raise _Unsupported(msg)
+        raise NativeUnsupported(msg)
     if s.postprocess_fn is not None:
         msg = "a postprocess_fn can't be compiled"
-        raise _Unsupported(msg)
+        raise NativeUnsupported(msg)
     if getattr(model, "_events", None):
         msg = "the model has events"
-        raise _Unsupported(msg)
+        raise NativeUnsupported(msg)
 
     _apply_updates(values, s)
-    try:
-        low = lower(model)
-    except NativeLoweringError as e:
-        raise _Unsupported(str(e)) from e
-    if low.arrays or low.data:
-        msg = "the model uses arrays or data"
-        raise _Unsupported(msg)
-
+    low, theta = lower_checked(model, list(values), label="fitted parameters ")
     var_names = list(model.get_variable_names())
-    y0 = np.array([model.get_initial_conditions()[v] for v in var_names], dtype=float)
-
-    def parameter_vector() -> Array:
-        # Includes parameters set by initial assignments
-        all_values = all_parameter_values(model)
-        return np.array([all_values[p] for p in low.par_names] or [0.0], dtype=float)
-
-    pars = parameter_vector()
-    if unknown := [k for k in values if k not in low.par_names]:
-        msg = f"fitted parameters {unknown} aren't model parameters"
-        raise _Unsupported(msg)
-    theta = [low.par_names.index(k) for k in values]
+    y0 = initial_values(model)
+    pars = parameters(model, low.par_names)
 
     # Sensitivities start at zero, so initial values mustn't depend on fitted
     # parameters. The compiled loop only changes the fitted entries of the
@@ -308,15 +144,12 @@ def _build(
     try:
         for k, v in values.items():
             _apply_updates(values | {k: v * 1.01 + 1e-3}, s)
-            moved = np.array(
-                [model.get_initial_conditions()[x] for x in var_names], dtype=float
-            )
-            if not np.allclose(moved, y0):
+            if not np.allclose(initial_values(model), y0):
                 msg = f"initial values depend on the fitted parameter {k}"
-                raise _Unsupported(msg)
-            if not np.allclose(parameter_vector()[others], pars[others]):
+                raise NativeUnsupported(msg)
+            if not np.allclose(parameters(model, low.par_names)[others], pars[others]):
                 msg = f"initial assignments of parameters depend on the fitted parameter {k}"
-                raise _Unsupported(msg)
+                raise NativeUnsupported(msg)
     finally:
         _apply_updates(values, s)
 
@@ -346,10 +179,10 @@ def _build(
         sigma = noise.absolute
         if not residual.noise.is_constant:
             msg = "relative noise and detection limits can't be compiled"
-            raise _Unsupported(msg)
+            raise NativeUnsupported(msg)
         if isinstance(sigma, pd.DataFrame):
             msg = "sigma per data point can't be compiled"
-            raise _Unsupported(msg)
+            raise NativeUnsupported(msg)
         scale = (
             np.asarray(sigma.reindex(names), dtype=float)
             if isinstance(sigma, pd.Series)
@@ -367,7 +200,7 @@ def _build(
         data_t = np.asarray(raw.index, dtype=float)
         if (data_t < 0).any():
             msg = "data time points must be non-negative"
-            raise _Unsupported(msg)
+            raise NativeUnsupported(msg)
         if (np.diff(data_t) < 0).any():
             # The compiled loop walks the data in time order, and the order of
             # the residuals doesn't change the least-squares fit
@@ -383,28 +216,23 @@ def _build(
             seg_t_end = [float(t) for t in ends]
             if unknown := [c for c in protocol.columns if c not in low.par_names]:
                 msg = f"protocol columns {unknown} aren't model parameters"
-                raise _Unsupported(msg)
+                raise NativeUnsupported(msg)
             if set(protocol.columns) & set(values):
                 msg = "a fitted parameter is part of the protocol"
-                raise _Unsupported(msg)
+                raise NativeUnsupported(msg)
             ovr_idx = [low.par_names.index(c) for c in protocol.columns]
             seg_ovr = protocol.to_numpy(dtype=float).ravel()
             # The simulation ignores time points after the protocol
             keep = data_t <= seg_t_end[-1] + 1e-9 * max(1.0, seg_t_end[-1])
             data_t, values_y = data_t[keep], values_y[keep]
 
-    try:
-        plain = llvm_backend.compile_model(low)
-        augmented = llvm_backend.compile_model(differentiate.augmented(low, theta))
-    except Exception as e:
-        msg = f"the sensitivities can't be compiled ({e})"
-        raise _Unsupported(msg) from e
-    _check_tangents(augmented, plain, low, theta=theta, pars=pars, y0=y0)
+    llvm = backend_module("llvm")
+    plain, augmented = compile_augmented(low, theta, backend=llvm, pars=pars, y0=y0)
     compiled = [plain, augmented]
     pointers = [plain.address, augmented.address, 0, 0]
     if derived:
-        derived_fn, gradient_fn = _compile_derived(
-            model, derived, theta, n=low.n, pars=pars, y0=y0
+        derived_fn, gradient_fn = compile_derived(
+            model, derived, theta, n=low.n, pars=pars, y0=y0, backend=llvm
         )
         compiled += [derived_fn, gradient_fn]
         pointers[2:] = [derived_fn.address, gradient_fn.address]
@@ -484,7 +312,7 @@ def _run(
         if rc != 0:
             lib.mxn_fit_free()
             msg = f"the compiled fit couldn't start (code {rc})"
-            raise _Unsupported(msg)
+            raise NativeUnsupported(msg)
         try:
             info, used = _OUT_OF_EVALUATIONS, 0
             while info == _OUT_OF_EVALUATIONS and used < max_nfev:
@@ -515,7 +343,7 @@ def _solver_settings(runner: object) -> tuple[int, float, float]:
     method = kwargs.get("method", Native.method)
     if method not in _SOLVERS:
         msg = f"the compiled loop supports the methods {list(_SOLVERS)}, not {method!r}"
-        raise _Unsupported(msg)
+        raise NativeUnsupported(msg)
     return (
         _SOLVERS[method],
         float(kwargs.get("rtol", Native.rtol)),
@@ -577,7 +405,7 @@ def least_squares(
             ss_tol=float(getattr(runner, "tolerance", 1e-6)),
             max_nfev=max_nfev,
         )
-    except _Unsupported as e:
+    except NativeUnsupported as e:
         _apply_updates(values, residual.settings)
         _warn_once(f"Fitting with scipy instead of the compiled loop, as {e}")
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
