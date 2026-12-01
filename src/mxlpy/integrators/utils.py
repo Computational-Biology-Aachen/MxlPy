@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
 from mxlpy.types import OscillationDetected
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from mxlpy.types import Array
 
 __all__ = [
@@ -20,6 +22,7 @@ __all__ = [
     "NoOscillationDetection",
     "OscillationDetector",
     "check_states",
+    "rhs_disagreement",
 ]
 
 # Minimum number of elements in the autocorrelation search window required to
@@ -345,3 +348,36 @@ def check_states(y0: Array, n_random: int, seed: int) -> list[Array]:
     rng = np.random.default_rng(seed)
     scale = np.where(y0 > 0, y0, 1.0)
     return [y0, *(scale * rng.uniform(0.5, 1.5, len(y0)) for _ in range(n_random))]
+
+
+def rhs_disagreement(
+    rhs: Callable[[Array], Array],
+    model: Any,
+    t: float,
+    y0: Array,
+    *,
+    n_states: int,
+    rtol: float,
+) -> list[int]:
+    """Variables where a compiled `rhs(y)` disagrees with `model(t, y)`.
+
+    Compares at random states around y0 (scaled U(0.5, 1.5), seed 0), not at
+    y0 itself: at a steady state the right-hand side is only rounding noise,
+    which can't be compared. States the model can't evaluate are skipped.
+    Returns the disagreeing variables of the first state that has any.
+    """
+    rng = np.random.default_rng(0)
+    scale = np.where(y0 > 0, y0, 1.0)
+    for _ in range(n_states):
+        y = scale * rng.uniform(0.5, 1.5, len(y0))
+        try:
+            expected = np.asarray(model(t, y), dtype=float)
+        except (ArithmeticError, ValueError):
+            continue
+        got = rhs(y)
+        finite = expected[np.isfinite(expected)]
+        atol = rtol * (np.abs(finite).max() if finite.size else 1.0) + 1e-12
+        close = np.isclose(got, expected, rtol=rtol, atol=atol, equal_nan=True)
+        if not close.all():
+            return np.flatnonzero(~close).tolist()
+    return []

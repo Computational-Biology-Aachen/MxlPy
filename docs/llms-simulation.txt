@@ -114,7 +114,7 @@ from mxlpy import OscillationDetected
 
 ## Integrator configuration
 
-Pass an integrator class (or a `partial` with settings) via `integrator=`. Default is the first available of **Assimulo** (conda-forge / pixi), **Sundials** (`mxlpy[sundials]`, CVODE via sundials4py, same defaults as Assimulo; both allow 1 convergence failure per step to fail fast in fits, use `partial(Sundials, maxncf=10)` for models with kinks) and **Scipy**. Because settings differ per integrator, check the type before tuning. `Diffrax` requires jax + diffrax.
+Pass an integrator class (or a `partial` with settings) via `integrator=`. Default is the first available of **Assimulo** (conda-forge / pixi), **Sundials** (`mxlpy[sundials]`, CVODE via sundials4py, same defaults as Assimulo; both allow 1 convergence failure per step to fail fast in fits, use `partial(Sundials, maxncf=10)` for models with kinks) and **Scipy**. Because settings differ per integrator, check the type before tuning. `Diffrax` requires jax + diffrax. It solves in float64 (enabled only for the solve, jax's global `jax_enable_x64` flag is untouched) and compiles once per model structure: parameters and hidden-state weights are runtime arguments, read from the model at every integration, so parameter updates and protocol steps don't re-trace. The generated rhs is checked against the model once; models the code generator can't lower or gets wrong use the model's Python rhs instead (slower, same results).
 
 ```python
 from functools import partial

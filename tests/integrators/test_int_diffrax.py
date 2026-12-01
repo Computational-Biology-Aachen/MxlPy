@@ -1,16 +1,27 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import math
+from collections import OrderedDict
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import KineticModelBuilder, Scipy, Simulator, fns, make_protocol
+from mxlpy import (
+    InitialAssignment,
+    KineticModelBuilder,
+    Scipy,
+    Simulator,
+    fns,
+    make_protocol,
+)
 
 pytest.importorskip("diffrax")
 
 import jax
 from diffrax import PIDController
 
+from mxlpy.integrators import int_diffrax
 from mxlpy.integrators.int_diffrax import Diffrax, _compile
 
 # Kvaerno5's dense output between steps limits the accuracy at saved time
@@ -227,4 +238,102 @@ def test_diffrax_plain_callable_rhs() -> None:
     )
     np.testing.assert_allclose(
         np.asarray(res.values)[:, 0], np.exp(-res.time), rtol=RTOL
+    )
+
+
+def _final_state(model: KineticModelBuilder, integrator: type) -> np.ndarray:
+    return (
+        Simulator(model, integrator=integrator)
+        .simulate(t_end=2.0, steps=2)
+        .get_result()
+        .unwrap_or_err()
+        .variables.to_numpy()[-1]
+    )
+
+
+def _exp_mechanism(base: float, term: float) -> float:
+    return base * math.exp(term)
+
+
+def _hidden_state_model(seed: int) -> KineticModelBuilder:
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k1": 1.0, "k2": 0.5})
+        .add_variables({"S": 1.0, "P": 0.5})
+        .add_reaction(
+            "v1", fns.mass_action_1s, args=["S", "k1"], stoichiometry={"S": -1, "P": 1}
+        )
+        .add_reaction(
+            "v2", fns.mass_action_1s, args=["P", "k2"], stoichiometry={"P": -1}
+        )
+        .add_hidden_states(
+            "aug",
+            n_hidden=2,
+            layers=(4,),
+            targets=["v1"],
+            mechanism=_exp_mechanism,
+            activation="softplus",
+            init_scale=0.5,
+            seed=seed,
+        )
+    )
+
+
+def test_diffrax_weights_are_runtime_arguments() -> None:
+    # Same structure, so all three share one compiled solve
+    updated = _hidden_state_model(3)
+    name, value = next(iter(updated.get_weight_values().items()))
+    updated.update_addressable({name: value + 2.0})
+    for model in (_hidden_state_model(3), _hidden_state_model(4), updated):
+        np.testing.assert_allclose(
+            _final_state(model, Diffrax), _final_state(model, Scipy), rtol=RTOL
+        )
+
+
+def _assigned_model(k: float) -> KineticModelBuilder:
+    return (
+        KineticModelBuilder()
+        .add_variables({"x": 1.0})
+        .add_parameters({"k": k, "k2": InitialAssignment(fn=fns.twice, args=["k"])})
+        .add_reaction(
+            "v", fns.mass_action_1s, args=["x", "k2"], stoichiometry={"x": -1}
+        )
+    )
+
+
+def test_diffrax_initial_assignment_parameters() -> None:
+    for model in (
+        _assigned_model(1.0),
+        _assigned_model(1.0).update_parameter("k", 1.5),
+    ):
+        np.testing.assert_allclose(
+            _final_state(model, Diffrax), _final_state(model, Scipy), rtol=RTOL
+        )
+
+
+def _saturating(s: float, vmax: float, km: float) -> float:
+    # The codegen rewrites this, so it only agrees with the model up to rounding
+    return vmax * (s / km) / (1 + s / km)
+
+
+def test_diffrax_accepts_steady_state_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(int_diffrax, "_CACHE", OrderedDict())
+    k0, k1, km, k2 = 0.5, 3.0, 0.7, 1.3
+    y0 = (k0 * km / (k1 - k0), k0 / k2)
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"k0": k0, "k1": k1, "km": km, "k2": k2})
+        .add_variables({"x": y0[0], "y": y0[1]})
+        .add_reaction("v0", fns.constant, args=["k0"], stoichiometry={"x": 1})
+        .add_reaction(
+            "v1", _saturating, args=["x", "k1", "km"], stoichiometry={"x": -1, "y": 1}
+        )
+        .add_reaction(
+            "v2", fns.mass_action_1s, args=["y", "k2"], stoichiometry={"y": -1}
+        )
+    )
+    integrator = Diffrax(model, y0)
+    assert (
+        _compile(model, integrator.solver, integrator.stepsize_controller, 0.0, y0)
+        is not None
     )

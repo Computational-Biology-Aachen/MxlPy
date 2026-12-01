@@ -3,8 +3,8 @@
 """Diffrax integrator for solving ODEs.
 
 Models that `generate_model_code_jax` can lower are compiled once per model
-structure, with all parameters as runtime arguments, so parameter changes and
-protocol steps reuse the compiled solve. Everything runs in float64.
+structure, with all parameters and weights as runtime arguments, so parameter
+changes and protocol steps reuse the compiled solve. Everything runs in float64.
 """
 
 from __future__ import annotations
@@ -35,10 +35,11 @@ from mxlpy.integrators.abstract import (
 )
 from mxlpy.integrators.utils import (
     OscillationDetector,
-    check_states,
     no_oscillation_detection,
+    rhs_disagreement,
 )
 from mxlpy.meta._via_sym_repr import generate_model_code_jax
+from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import ArrayLike, NoSteadyState, Result
 
 __all__ = ["Diffrax"]
@@ -50,8 +51,8 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _CACHE_SIZE = 32
-_CHECK_RTOL = 1e-9
-_CHECK_STATES = 2
+_CHECK_RTOL = 1e-8
+_CHECK_STATES = 3
 # What generate_model_code_jax raises for models it can't lower
 _CODEGEN_ERRORS = (ArityMismatchError, NotImplementedError, ValueError)
 
@@ -91,34 +92,10 @@ def _solve(
     ).ys
 
 
-def _disagreement(
-    rhs: Callable[[float, jax.Array, jax.Array], jax.Array],
-    model: Any,
-    par_names: list[str],
-    t: float,
-    y0: tuple[float, ...],
-) -> list[int]:
-    """Variables where the generated rhs disagrees with the model itself.
-
-    Compares at y0 and at random states around it, as the codegen can silently
-    miscompile functions it doesn't understand. States the model can't
-    evaluate are skipped, as are its non-finite entries.
-    """
-    pars = model.get_parameter_values()
-    for y in check_states(np.asarray(y0, dtype=float), _CHECK_STATES, seed=0):
-        try:
-            expected = np.asarray(model(t, y), dtype=float)
-        except (ArithmeticError, ValueError):
-            continue
-        with jax.enable_x64(new_val=True):
-            args = jnp.asarray([pars[k] for k in par_names])
-            got = np.asarray(rhs(t, jnp.asarray(y), args), dtype=float)
-        finite = np.isfinite(expected)
-        scale = np.abs(expected[finite]).max() if finite.any() else 1.0
-        close = np.isclose(got, expected, rtol=_CHECK_RTOL, atol=_CHECK_RTOL * scale)
-        if not close[finite].all():
-            return np.flatnonzero(finite & ~close).tolist()
-    return []
+def _parameters(model: Any, names: list[str]) -> jax.Array:
+    """Runtime arguments, including weights and parameters set by initial assignments."""
+    values = all_parameter_values(model)
+    return jnp.asarray([values[k] for k in names], dtype=float)
 
 
 def _compile(
@@ -131,7 +108,7 @@ def _compile(
     """Jitted solve for the model's structure, None if it needs the Python path.
 
     Whether the generated rhs agrees with the model is checked once per
-    structure, at the first `t` and `y0` it is compiled for.
+    structure, at the first `t` and around the first `y0` it is compiled for.
     """
     try:
         key = (fingerprint(model), solver, stepsize_controller)
@@ -144,7 +121,7 @@ def _compile(
         _CACHE.move_to_end(key)
         return _CACHE[key]
 
-    par_names = model.get_parameter_names()
+    par_names = model.get_addressable_names()
     try:
         codegen = generate_model_code_jax(model, free_parameters=par_names)
     except _CODEGEN_ERRORS as e:
@@ -154,7 +131,17 @@ def _compile(
     exec(codegen.imports, namespace)  # noqa: S102
     exec(codegen.model, namespace)  # noqa: S102
     rhs = namespace["model"]
-    if bad := _disagreement(rhs, model, par_names, t, y0):
+    with jax.enable_x64(new_val=True):
+        args = _parameters(model, par_names)
+        bad = rhs_disagreement(
+            lambda y: np.asarray(rhs(t, jnp.asarray(y), args), dtype=float),
+            model,
+            t,
+            np.asarray(y0, dtype=float),
+            n_states=_CHECK_STATES,
+            rtol=_CHECK_RTOL,
+        )
+    if bad:
         _LOGGER.debug(
             "Diffrax uses the Python rhs, codegen disagrees with the model at variables %s",
             bad,
@@ -285,10 +272,9 @@ class Diffrax(AbstractIntegrator):
                 )
                 y = np.array(ys, dtype=float).T
             else:
-                pars = self.rhs.get_parameter_values()  # type: ignore[attr-defined]
                 ys = compiled.solve(
                     jnp.asarray(self.y0),
-                    jnp.asarray([pars[k] for k in compiled.par_names]),
+                    _parameters(self.rhs, compiled.par_names),
                     ts,
                 )
                 y = np.array(ys, dtype=float)

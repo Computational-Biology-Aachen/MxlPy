@@ -157,7 +157,7 @@ model.add_data("light", pd.Series({"400nm": 200.0, "500nm": 300.0}))  # attach d
 
 ### Time-dependent inputs (`mxlpy.fns_input`)
 
-Parameterised input signals as derived values of `"time"`, whose shape parameters can be fitted like kinetic ones ("input estimation"). Unlike protocols (piecewise-constant parameter changes between integrations) they are model functions: fittable, differentiable (forward sensitivities), symbolic, serialisable and exported by all code generators (the Diffrax integrator can't trace them, use `mxlpy.jax` or Native).
+Parameterised input signals as derived values of `"time"`, whose shape parameters can be fitted like kinetic ones ("input estimation"). Unlike protocols (piecewise-constant parameter changes between integrations) they are model functions: fittable, differentiable (forward sensitivities), symbolic, serialisable and exported by all code generators (the Diffrax integrator compiles them too).
 
 ```python
 from mxlpy import fns_input as inp

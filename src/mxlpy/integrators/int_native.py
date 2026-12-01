@@ -37,6 +37,7 @@ from mxlpy.integrators.utils import (
     OscillationDetector,
     check_states,
     no_oscillation_detection,
+    rhs_disagreement,
 )
 from mxlpy.parallel import register_worker_state
 from mxlpy.types import ArrayLike, IntegrationFailure, NoSteadyState, Result
@@ -196,21 +197,16 @@ def _check_rhs(
     rounding noise, which can't be compared. Models that can't evaluate a state skip it.
     """
     pars = _parameters(model, names)
-    rng = np.random.default_rng(0)
-    scale = np.where(y0 > 0, y0, 1.0)
-    for _ in range(_CHECK_STATES):
-        y = scale * rng.uniform(0.5, 1.5, len(y0))
-        try:
-            expected = np.asarray(model(t, y), dtype=float)
-        except (ArithmeticError, ValueError):
-            continue
-        got = compiled.rhs(t, y, pars)
-        finite = expected[np.isfinite(expected)]
-        atol = _CHECK_RTOL * (np.abs(finite).max() if finite.size else 1.0) + 1e-12
-        close = np.isclose(got, expected, rtol=_CHECK_RTOL, atol=atol, equal_nan=True)
-        if not close.all():
-            msg = f"Compiled model disagrees with the model at variables {np.flatnonzero(~close).tolist()}"
-            raise NativeLoweringError(msg)
+    if bad := rhs_disagreement(
+        lambda y: compiled.rhs(t, y, pars),
+        model,
+        t,
+        y0,
+        n_states=_CHECK_STATES,
+        rtol=_CHECK_RTOL,
+    ):
+        msg = f"Compiled model disagrees with the model at variables {bad}"
+        raise NativeLoweringError(msg)
 
 
 def _pick_backend() -> str:
