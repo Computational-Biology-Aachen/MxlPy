@@ -13,7 +13,6 @@ FIXME:
 from __future__ import annotations
 
 import textwrap
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from math import ceil, inf
@@ -28,6 +27,8 @@ import sympy as sym
 import tqdm
 from sympy import Matrix
 from sympy.matrices import zeros
+
+from mxlpy.parallel import _pool_scope, parallelise_keyless
 
 if TYPE_CHECKING:
     from .symbolic_model import SymbolicModel
@@ -119,8 +120,7 @@ def _calculate_num_ranks(
     fn = partial(_calculate_num_rank, onx=onx)
     if not parallel:
         return list(map(fn, all_indices))
-    with ProcessPoolExecutor() as ppe:
-        return list(ppe.map(fn, all_indices))
+    return parallelise_keyless(fn, all_indices, disable_tqdm=True)
 
 
 def _elim_and_recalc(
@@ -397,191 +397,101 @@ def strike_goldd(model: StrikepyModel, options: Options | None = None) -> Result
 
     """
     options = Options() if options is None else options
-
-    # Check if the size of nnzDerU and nnzDerW are appropriate
-    if len(model.known_inputs) > len(options.non_zero_known_input_derivatives):
-        msg = (
-            "The number of known inputs is higher than the size of nnzDerU "
-            "and must have the same size."
-        )
-        raise ValueError(msg)
-    if len(model.unknown_inputs) > len(options.non_zero_unknown_input_derivatives):
-        msg = (
-            "The number of unknown inputs is higher than the size of nnzDerW "
-            "and must have the same size."
-        )
-        raise ValueError(msg)
-
-    _remove_identified_parameters(model, options)
-
-    res = Result(
-        rank=0,
-        is_fispo=False,
-        model=model,
-        par_ident=[],
-        par_unident=[],
-        state_obs=[],
-        state_unobs=[],
-        input_obs=[],
-        input_unobs=[],
-    )
-
-    lastrank = None
-    unidflag = False
-    skip_elim: bool = False
-
-    n_min_lie_derivatives = _compute_n_min_lie_derivatives(model)
-    measured_state_names, unmeasured_state_idxs = _get_measured_states(model)
-
-    input_der = _create_derivatives(
-        model.known_inputs,
-        n_min_lie_derivatives=n_min_lie_derivatives,
-        n_derivatives=options.non_zero_known_input_derivatives,
-    )
-    zero_input_der_dummy_name = sym.Symbol("zero_input_der_dummy_name")
-
-    w_der: list[list[sym.Symbol]] = _create_derivatives(
-        model.unknown_inputs,
-        n_min_lie_derivatives=n_min_lie_derivatives,
-        n_derivatives=options.non_zero_unknown_input_derivatives,
-    )
-
-    w1vector, w1vector_dot = _create_w1_vector(
-        model,
-        w_der=w_der,
-    )
-
-    xaug, faug = _create_xaug_faug(
-        model,
-        w1vector=w1vector,
-        w1vector_dot=w1vector_dot,
-    )
-
-    onx, past_Lie = _create_onx(
-        model,
-        n_min_lie_derivatives=n_min_lie_derivatives,
-        options=options,
-        w1vector=w1vector,
-        xaug=xaug,
-        faug=faug,
-        input_der=input_der,
-        zero_input_der_dummy_name=zero_input_der_dummy_name,
-    )
-
-    t_start = time()
-
-    pbar = tqdm.tqdm(desc="Main loop")
-    while True:
-        pbar.update(1)
-        if time() - t_start > options.max_lie_time:
-            msg = "More Lie derivatives would be needed to see if the model is structurally unidentifiable as a whole."
-            raise TimeoutError(msg)
-
-        # FIXME: For some problems this starts to be really slow
-        # can't directly be fixed by using numpy.linalg.matrix_rank because
-        # that can't handle the symbolic stuff
-        res.rank = st.generic_rank(_rationalize_all_numbers(Matrix(onx)))
-
-        # If the onx matrix already has full rank... all is observable and identifiable
-        if res.rank == len(xaug):
-            res.state_obs = model.states
-            res.input_obs = model.unknown_inputs
-            res.par_ident = model.pars
-            break
-
-        # If there are unknown inputs, we may want to check id/obs of (x,p,w) and not of dw/dt:
-        if len(model.unknown_inputs) > 0:
-            _elim_and_recalc(
-                model=model,
-                res=res,
-                options=options,
-                unmeas_xred_indices=unmeasured_state_idxs,
-                onx=Matrix(onx),
-                unidflag=unidflag,
-                w1=w1vector,
+    # Ranks are computed in parallel several times per iteration
+    with _pool_scope(parallel=options.parallel, max_workers=None):
+        # Check if the size of nnzDerU and nnzDerW are appropriate
+        if len(model.known_inputs) > len(options.non_zero_known_input_derivatives):
+            msg = (
+                "The number of known inputs is higher than the size of nnzDerU "
+                "and must have the same size."
             )
+            raise ValueError(msg)
+        if len(model.unknown_inputs) > len(options.non_zero_unknown_input_derivatives):
+            msg = (
+                "The number of unknown inputs is higher than the size of nnzDerW "
+                "and must have the same size."
+            )
+            raise ValueError(msg)
 
-            if _test_fispo(
-                model=model, res=res, measured_state_names=measured_state_names
-            ):
+        _remove_identified_parameters(model, options)
+
+        res = Result(
+            rank=0,
+            is_fispo=False,
+            model=model,
+            par_ident=[],
+            par_unident=[],
+            state_obs=[],
+            state_unobs=[],
+            input_obs=[],
+            input_unobs=[],
+        )
+
+        lastrank = None
+        unidflag = False
+        skip_elim: bool = False
+
+        n_min_lie_derivatives = _compute_n_min_lie_derivatives(model)
+        measured_state_names, unmeasured_state_idxs = _get_measured_states(model)
+
+        input_der = _create_derivatives(
+            model.known_inputs,
+            n_min_lie_derivatives=n_min_lie_derivatives,
+            n_derivatives=options.non_zero_known_input_derivatives,
+        )
+        zero_input_der_dummy_name = sym.Symbol("zero_input_der_dummy_name")
+
+        w_der: list[list[sym.Symbol]] = _create_derivatives(
+            model.unknown_inputs,
+            n_min_lie_derivatives=n_min_lie_derivatives,
+            n_derivatives=options.non_zero_unknown_input_derivatives,
+        )
+
+        w1vector, w1vector_dot = _create_w1_vector(
+            model,
+            w_der=w_der,
+        )
+
+        xaug, faug = _create_xaug_faug(
+            model,
+            w1vector=w1vector,
+            w1vector_dot=w1vector_dot,
+        )
+
+        onx, past_Lie = _create_onx(
+            model,
+            n_min_lie_derivatives=n_min_lie_derivatives,
+            options=options,
+            w1vector=w1vector,
+            xaug=xaug,
+            faug=faug,
+            input_der=input_der,
+            zero_input_der_dummy_name=zero_input_der_dummy_name,
+        )
+
+        t_start = time()
+
+        pbar = tqdm.tqdm(desc="Main loop")
+        while True:
+            pbar.update(1)
+            if time() - t_start > options.max_lie_time:
+                msg = "More Lie derivatives would be needed to see if the model is structurally unidentifiable as a whole."
+                raise TimeoutError(msg)
+
+            # FIXME: For some problems this starts to be really slow
+            # can't directly be fixed by using numpy.linalg.matrix_rank because
+            # that can't handle the symbolic stuff
+            res.rank = st.generic_rank(_rationalize_all_numbers(Matrix(onx)))
+
+            # If the onx matrix already has full rank... all is observable and identifiable
+            if res.rank == len(xaug):
+                res.state_obs = model.states
+                res.input_obs = model.unknown_inputs
+                res.par_ident = model.pars
                 break
 
-        # If possible (& necessary), calculate one more Lie derivative and retry:
-        if n_min_lie_derivatives < len(xaug) and res.rank != lastrank:
-            ind = n_min_lie_derivatives
-            n_min_lie_derivatives = (
-                n_min_lie_derivatives + 1
-            )  # One is added to the number of derivatives already made
-            extra_term = np.array(0)  # reset for each new Lie derivative
-            # - Known input derivatives: ----------------------------------
-            # Extra terms of extended Lie derivatives
-            # may have to add extra input derivatives (note that 'nd' has grown):
-            if len(model.known_inputs) > 0:
-                input_der = _create_derivatives(
-                    model.known_inputs,
-                    n_min_lie_derivatives=n_min_lie_derivatives,
-                    n_derivatives=options.non_zero_known_input_derivatives,
-                )
-                extra_term = _compute_extra_term(
-                    extra_term,
-                    ind=ind,
-                    past_lie=past_Lie,
-                    input_der=input_der,
-                    zero_input_der_dummy_name=zero_input_der_dummy_name,
-                )
-
-            # add new derivatives, if they are not zero
+            # If there are unknown inputs, we may want to check id/obs of (x,p,w) and not of dw/dt:
             if len(model.unknown_inputs) > 0:
-                prev_size = len(w1vector)
-                w_der = _create_derivatives(
-                    model.unknown_inputs,
-                    n_min_lie_derivatives=n_min_lie_derivatives + 1,
-                    n_derivatives=options.non_zero_unknown_input_derivatives,
-                )
-                w1vector, w1vector_dot = _create_w1_vector(
-                    model,
-                    w_der=w_der,
-                )
-                xaug, faug = _create_xaug_faug(
-                    model, w1vector=w1vector, w1vector_dot=w1vector_dot
-                )
-
-                # Augment size of the Obs-Id matrix if needed
-                new_size = len(w1vector)
-                onx = np.append(
-                    onx,
-                    zeros((ind + 1) * len(model.outputs), new_size - prev_size),
-                    axis=1,
-                )
-
-            newLie = Matrix(
-                (
-                    onx[(ind * len(model.outputs)) : (ind + 1) * len(model.outputs)][:]  # type: ignore
-                ).dot(faug)  # type: ignore
-            )
-            past_Lie = newLie + extra_term if extra_term else newLie
-            newOnx = sym.Matrix(past_Lie).jacobian(xaug)
-            onx = np.append(onx, newOnx, axis=0)
-            lastrank = res.rank
-
-        # If that is not possible, there are several possible causes:
-        # This is the case when you have onx with all possible derivatives done
-        # and it is not full rank, the maximum time for the next derivative has passed
-        # or the matrix no longer increases in rank as derivatives are increased.
-        else:
-            # The maximum number of Lie derivatives has been reached
-            if n_min_lie_derivatives >= len(xaug):
-                unidflag = True
-            elif res.rank == lastrank:
-                onx = onx[0 : (-1 - (len(model.outputs) - 1))]  # type: ignore
-                # It is indicated that the number of derivatives needed was
-                # one less than the number of derivatives made
-                n_min_lie_derivatives = n_min_lie_derivatives - 1
-                unidflag = True
-
-            if not skip_elim and not res.is_fispo:
-                # Eliminate columns one by one to check identifiability
-                # of the associated parameters
                 _elim_and_recalc(
                     model=model,
                     res=res,
@@ -597,9 +507,102 @@ def strike_goldd(model: StrikepyModel, options: Options | None = None) -> Result
                 ):
                     break
 
-                break
-    pbar.close()
-    return res
+            # If possible (& necessary), calculate one more Lie derivative and retry:
+            if n_min_lie_derivatives < len(xaug) and res.rank != lastrank:
+                ind = n_min_lie_derivatives
+                n_min_lie_derivatives = (
+                    n_min_lie_derivatives + 1
+                )  # One is added to the number of derivatives already made
+                extra_term = np.array(0)  # reset for each new Lie derivative
+                # - Known input derivatives: ----------------------------------
+                # Extra terms of extended Lie derivatives
+                # may have to add extra input derivatives (note that 'nd' has grown):
+                if len(model.known_inputs) > 0:
+                    input_der = _create_derivatives(
+                        model.known_inputs,
+                        n_min_lie_derivatives=n_min_lie_derivatives,
+                        n_derivatives=options.non_zero_known_input_derivatives,
+                    )
+                    extra_term = _compute_extra_term(
+                        extra_term,
+                        ind=ind,
+                        past_lie=past_Lie,
+                        input_der=input_der,
+                        zero_input_der_dummy_name=zero_input_der_dummy_name,
+                    )
+
+                # add new derivatives, if they are not zero
+                if len(model.unknown_inputs) > 0:
+                    prev_size = len(w1vector)
+                    w_der = _create_derivatives(
+                        model.unknown_inputs,
+                        n_min_lie_derivatives=n_min_lie_derivatives + 1,
+                        n_derivatives=options.non_zero_unknown_input_derivatives,
+                    )
+                    w1vector, w1vector_dot = _create_w1_vector(
+                        model,
+                        w_der=w_der,
+                    )
+                    xaug, faug = _create_xaug_faug(
+                        model, w1vector=w1vector, w1vector_dot=w1vector_dot
+                    )
+
+                    # Augment size of the Obs-Id matrix if needed
+                    new_size = len(w1vector)
+                    onx = np.append(
+                        onx,
+                        zeros((ind + 1) * len(model.outputs), new_size - prev_size),
+                        axis=1,
+                    )
+
+                newLie = Matrix(
+                    (
+                        onx[
+                            (ind * len(model.outputs)) : (ind + 1) * len(model.outputs)
+                        ][:]  # type: ignore
+                    ).dot(faug)  # type: ignore
+                )
+                past_Lie = newLie + extra_term if extra_term else newLie
+                newOnx = sym.Matrix(past_Lie).jacobian(xaug)
+                onx = np.append(onx, newOnx, axis=0)
+                lastrank = res.rank
+
+            # If that is not possible, there are several possible causes:
+            # This is the case when you have onx with all possible derivatives done
+            # and it is not full rank, the maximum time for the next derivative has passed
+            # or the matrix no longer increases in rank as derivatives are increased.
+            else:
+                # The maximum number of Lie derivatives has been reached
+                if n_min_lie_derivatives >= len(xaug):
+                    unidflag = True
+                elif res.rank == lastrank:
+                    onx = onx[0 : (-1 - (len(model.outputs) - 1))]  # type: ignore
+                    # It is indicated that the number of derivatives needed was
+                    # one less than the number of derivatives made
+                    n_min_lie_derivatives = n_min_lie_derivatives - 1
+                    unidflag = True
+
+                if not skip_elim and not res.is_fispo:
+                    # Eliminate columns one by one to check identifiability
+                    # of the associated parameters
+                    _elim_and_recalc(
+                        model=model,
+                        res=res,
+                        options=options,
+                        unmeas_xred_indices=unmeasured_state_idxs,
+                        onx=Matrix(onx),
+                        unidflag=unidflag,
+                        w1=w1vector,
+                    )
+
+                    if _test_fispo(
+                        model=model, res=res, measured_state_names=measured_state_names
+                    ):
+                        break
+
+                    break
+        pbar.close()
+        return res
 
 
 def check_identifiability(model: SymbolicModel, outputs: list[sympy.Symbol]) -> Result:

@@ -43,7 +43,7 @@ from mxlpy.identify._profile import (
     resolve_threshold,
     side_crossing,
 )
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -1190,119 +1190,120 @@ def prediction_band(
         >>> plot.prediction_band(band)
 
     """
-    if isinstance(prediction, str):
-        prediction = Prediction(target=prediction)
-    if prediction.time is not None:
-        msg = "The prediction of a band takes its times from times=, not time="
-        raise ValueError(msg)
-    times = sorted({float(t) for t in np.asarray(times, dtype=float)})
-    if not times:
-        msg = "A prediction band needs times"
-        raise ValueError(msg)
-    if method not in ("integrated", "pointwise"):
-        msg = f"method has to be 'integrated' or 'pointwise', got {method!r}"
-        raise ValueError(msg)
-    setup = _setup(
-        model,
-        data,
-        parameters,
-        loss_fn=loss_fn,
-        alpha=alpha,
-        threshold=threshold,
-        max_steps=max_steps,
-        what="Prediction bands",
-        minimizer=minimizer,
-        y0=y0,
-        protocol=protocol,
-        runner=runner,
-        bounds=bounds,
-        prior=prior,
-        penalty=penalty,
-        transform=transform,
-        postprocess_fn=postprocess_fn,
-        standard_scale=standard_scale,
-        callback=callback,
-    )
-    problem, optimum = setup.problem, setup.optimum
-    template = prediction.at(times[0])
-    values = predicted_values(problem, template, optimum, times)
-    scales = prediction_scale(
-        problem,
-        template,
-        model=problem.condition(template),
-        optimum=optimum,
-        values=values,
-        log=setup.log,
-        times=times,
-    )
-    band = _Band(
-        problem=problem,
-        prediction=prediction,
-        times=times,
-        optimum=optimum,
-        objective=setup.objective,
-        values=values,
-        scales=scales,
-        threshold=setup.threshold,
-        max_steps=max_steps,
-    )
-    index = pd.Index(times, name="time")
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        if isinstance(prediction, str):
+            prediction = Prediction(target=prediction)
+        if prediction.time is not None:
+            msg = "The prediction of a band takes its times from times=, not time="
+            raise ValueError(msg)
+        times = sorted({float(t) for t in np.asarray(times, dtype=float)})
+        if not times:
+            msg = "A prediction band needs times"
+            raise ValueError(msg)
+        if method not in ("integrated", "pointwise"):
+            msg = f"method has to be 'integrated' or 'pointwise', got {method!r}"
+            raise ValueError(msg)
+        setup = _setup(
+            model,
+            data,
+            parameters,
+            loss_fn=loss_fn,
+            alpha=alpha,
+            threshold=threshold,
+            max_steps=max_steps,
+            what="Prediction bands",
+            minimizer=minimizer,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            transform=transform,
+            postprocess_fn=postprocess_fn,
+            standard_scale=standard_scale,
+            callback=callback,
+        )
+        problem, optimum = setup.problem, setup.optimum
+        template = prediction.at(times[0])
+        values = predicted_values(problem, template, optimum, times)
+        scales = prediction_scale(
+            problem,
+            template,
+            model=problem.condition(template),
+            optimum=optimum,
+            values=values,
+            log=setup.log,
+            times=times,
+        )
+        band = _Band(
+            problem=problem,
+            prediction=prediction,
+            times=times,
+            optimum=optimum,
+            objective=setup.objective,
+            values=values,
+            scales=scales,
+            threshold=setup.threshold,
+            max_steps=max_steps,
+        )
+        index = pd.Index(times, name="time")
 
-    profiles = None
-    if method == "pointwise":
-        walkers = {k: band.walker(k) for k in range(len(times))}
-        sides = dict(
-            parallelise(
-                partial(
-                    _walk_task,
-                    walkers=walkers,
-                    starts={k: band.start(k) for k in walkers},
-                    scales={k: float(scales[k]) for k in walkers},
+        profiles = None
+        if method == "pointwise":
+            walkers = {k: band.walker(k) for k in range(len(times))}
+            sides = dict(
+                parallelise(
+                    partial(
+                        _walk_task,
+                        walkers=walkers,
+                        starts={k: band.start(k) for k in walkers},
+                        scales={k: float(scales[k]) for k in walkers},
+                        threshold=setup.threshold,
+                        max_steps=max_steps,
+                    ),
+                    inputs=[((k, d), (k, d)) for k in walkers for d in (-1, 1)],
+                    parallel=parallel,
+                    max_workers=max_workers,
+                    tqdm_desc="prediction band",
+                )
+            )
+            profiles = {
+                times[k]: _prediction_profile(
+                    walkers[k],
+                    start=band.start(k),
+                    sides=(sides[(k, -1)], sides[(k, 1)]),
                     threshold=setup.threshold,
-                    max_steps=max_steps,
-                ),
-                inputs=[((k, d), (k, d)) for k in walkers for d in (-1, 1)],
-                parallel=parallel,
-                max_workers=max_workers,
-                tqdm_desc="prediction band",
+                    alpha=setup.alpha,
+                    columns=list(optimum),
+                )
+                for k in walkers
+            }
+            lower = [p.ci_lower for p in profiles.values()]
+            upper = [p.ci_upper for p in profiles.values()]
+            lower_status = [p.lower_status for p in profiles.values()]
+            upper_status = [p.upper_status for p in profiles.values()]
+        else:
+            tracked = dict(
+                parallelise(
+                    partial(_band_side, band=band),
+                    inputs=[(d, d) for d in (-1, 1)],
+                    parallel=parallel,
+                    max_workers=max_workers,
+                    tqdm_desc="prediction band",
+                )
             )
-        )
-        profiles = {
-            times[k]: _prediction_profile(
-                walkers[k],
-                start=band.start(k),
-                sides=(sides[(k, -1)], sides[(k, 1)]),
-                threshold=setup.threshold,
-                alpha=setup.alpha,
-                columns=list(optimum),
-            )
-            for k in walkers
-        }
-        lower = [p.ci_lower for p in profiles.values()]
-        upper = [p.ci_upper for p in profiles.values()]
-        lower_status = [p.lower_status for p in profiles.values()]
-        upper_status = [p.upper_status for p in profiles.values()]
-    else:
-        tracked = dict(
-            parallelise(
-                partial(_band_side, band=band),
-                inputs=[(d, d) for d in (-1, 1)],
-                parallel=parallel,
-                max_workers=max_workers,
-                tqdm_desc="prediction band",
-            )
-        )
-        (lower, lower_status), (upper, upper_status) = tracked[-1], tracked[1]
+            (lower, lower_status), (upper, upper_status) = tracked[-1], tracked[1]
 
-    return PredictionBand(
-        prediction=prediction,
-        threshold=setup.threshold,
-        alpha=setup.alpha,
-        method=method,
-        value=pd.Series(values, index=index, name=prediction.target),
-        lower=pd.Series(lower, index=index, name="lower"),
-        upper=pd.Series(upper, index=index, name="upper"),
-        lower_status=pd.Series(lower_status, index=index, name="lower_status"),
-        upper_status=pd.Series(upper_status, index=index, name="upper_status"),
-        profiles=profiles,
-    )
+        return PredictionBand(
+            prediction=prediction,
+            threshold=setup.threshold,
+            alpha=setup.alpha,
+            method=method,
+            value=pd.Series(values, index=index, name=prediction.target),
+            lower=pd.Series(lower, index=index, name="lower"),
+            upper=pd.Series(upper, index=index, name="upper"),
+            lower_status=pd.Series(lower_status, index=index, name="lower_status"),
+            upper_status=pd.Series(upper_status, index=index, name="upper_status"),
+            profiles=profiles,
+        )

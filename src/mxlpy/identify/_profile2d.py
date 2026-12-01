@@ -30,7 +30,7 @@ from mxlpy.identify._profile import (
     resolve_threshold,
     walk,
 )
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -597,230 +597,237 @@ def profile_likelihood_2d(
         >>> plot.profile_likelihood_2d(pl2d)
 
     """
-    if method not in ("slices", "grid"):
-        msg = f"method has to be 'slices' or 'grid', got {method!r}"
-        raise ValueError(msg)
-    if n_steps < 2:  # noqa: PLR2004, a grid needs two points per axis
-        msg = f"n_steps has to be at least 2, got {n_steps}"
-        raise ValueError(msg)
-    start = start_values(parameters)
-    names = [x] if isinstance(y, Prediction) else [x, y]
-    if unknown := sorted(set(names) - set(start)):
-        msg = f"Profiled parameters have to be fitted ones, not {unknown}"
-        raise ValueError(msg)
-    if len(set(names)) < len(names):
-        msg = "x and y have to differ"
-        raise ValueError(msg)
-    setup = _setup(
-        model,
-        data,
-        parameters,
-        loss_fn=loss_fn,
-        alpha=alpha,
-        threshold=threshold,
-        max_steps=max_steps,
-        what="2D profiles",
-        df=2,
-        minimizer=minimizer,
-        y0=y0,
-        protocol=protocol,
-        runner=runner,
-        bounds=bounds,
-        prior=prior,
-        penalty=penalty,
-        transform=transform,
-        postprocess_fn=postprocess_fn,
-        standard_scale=standard_scale,
-        callback=callback,
-    )
-    problem, optimum, thr = setup.problem, setup.optimum, setup.threshold
-    coordinates = coordinates_of(names, optimum, problem, setup.log)
-    run = partial(parallelise, parallel=parallel, max_workers=max_workers)
-
-    scale, sigma = 1.0, 1.0
-    if isinstance(y, Prediction):
-        value = predicted_values(problem, y, optimum)
-        scale = float(
-            prediction_scale(
-                problem,
-                y,
-                model=problem.condition(y),
-                optimum=optimum,
-                values=value,
-                log=setup.log,
-            )[0]
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        if method not in ("slices", "grid"):
+            msg = f"method has to be 'slices' or 'grid', got {method!r}"
+            raise ValueError(msg)
+        if n_steps < 2:  # noqa: PLR2004, a grid needs two points per axis
+            msg = f"n_steps has to be at least 2, got {n_steps}"
+            raise ValueError(msg)
+        start = start_values(parameters)
+        names = [x] if isinstance(y, Prediction) else [x, y]
+        if unknown := sorted(set(names) - set(start)):
+            msg = f"Profiled parameters have to be fitted ones, not {unknown}"
+            raise ValueError(msg)
+        if len(set(names)) < len(names):
+            msg = "x and y have to differ"
+            raise ValueError(msg)
+        setup = _setup(
+            model,
+            data,
+            parameters,
+            loss_fn=loss_fn,
+            alpha=alpha,
+            threshold=threshold,
+            max_steps=max_steps,
+            what="2D profiles",
+            df=2,
+            minimizer=minimizer,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            transform=transform,
+            postprocess_fn=postprocess_fn,
+            standard_scale=standard_scale,
+            callback=callback,
         )
-        sigma = _SIGMA * scale
-    axis = _Axis(problem=problem, x=x, y=y, objective=setup.objective, sigma=sigma)
+        problem, optimum, thr = setup.problem, setup.optimum, setup.threshold
+        coordinates = coordinates_of(names, optimum, problem, setup.log)
+        run = partial(parallelise, parallel=parallel, max_workers=max_workers)
 
-    walk_fn = partial(
-        walk,
-        problem=problem,
-        optimum=optimum,
-        objective=setup.objective,
-        threshold=thr,
-        coordinates=coordinates,
-        max_steps=max_steps,
-    )
-    if method == "grid" and x_range is not None and y_range is not None:
-        to_profile = [x]
-    else:
-        to_profile = names if method == "grid" else [x]
-    profiles = dict(
-        run(
-            walk_fn,
-            inputs=[((k, d), (k, d)) for k in to_profile for d in (-1, 1)],
-            tqdm_desc=f"profile of {x}",
-        )
-    )
-    x_points = sorted(
-        [*profiles[(x, -1)][0], (optimum[x], 0.0, optimum), *profiles[(x, 1)][0]],
-        key=lambda p: p[0],
-    )
-
-    rows: list[dict[str, Any]] = []
-    slice_rows: list[dict[str, Any]] = []
-    if method == "slices":
-        starts = [p for p in x_points if p[1] < thr]
-        sides = dict(
-            run(
-                partial(
-                    _y_slice,
-                    axis=axis,
-                    starts=starts,
-                    coordinate=None if isinstance(y, Prediction) else coordinates[y],
-                    scale=scale,
-                    threshold=thr,
-                    max_steps=max_steps,
-                ),
-                inputs=[((i, d), (i, d)) for i in range(len(starts)) for d in (-1, 1)],
-                tqdm_desc="slices",
-            )
-        )
-        for i, (xv, delta, pars) in enumerate(starts):
-            y_start = (
-                float(predicted_values(problem, y, pars)[0])
-                if isinstance(y, Prediction)
-                else pars[y]
-            )
-            lower, lower_status = sides[(i, -1)]
-            upper, upper_status = sides[(i, 1)]
-            # At the slice's start the pseudo data point equals the prediction
-            z_start = y_start if isinstance(y, Prediction) else math.nan
-            for yv, d, p, z in [*lower, (y_start, delta, pars, z_start), *upper]:
-                rows.append(
-                    {"x": xv, "y": yv, "delta": d, "slice": i, "pars": p, "z": z}
-                )
-            slice_rows.append(
-                {
-                    "x": xv,
-                    "delta": delta,
-                    "lower_status": lower_status,
-                    "upper_status": upper_status,
-                }
-            )
-    else:
-        ranges = _ranges(to_profile, profiles, coordinates, thr)
+        scale, sigma = 1.0, 1.0
         if isinstance(y, Prediction):
-            if y_range is None:
-                sides = dict(
-                    run(
-                        partial(
-                            _prediction_side,
-                            axis=axis,
-                            optimum=optimum,
-                            scale=scale,
-                            threshold=thr,
-                            max_steps=max_steps,
-                        ),
-                        inputs=[(d, d) for d in (-1, 1)],
-                        tqdm_desc="prediction profile",
-                    )
-                )
-                y_range = _z_range(
-                    float(predicted_values(problem, y, optimum)[0]), sides, thr
-                )
-            ys = _axis_values(y_range, n_steps, log=False)
-        else:
-            ys = _axis_values(
-                y_range if y_range is not None else ranges[y],
-                n_steps,
-                log=y in setup.log,
+            value = predicted_values(problem, y, optimum)
+            scale = float(
+                prediction_scale(
+                    problem,
+                    y,
+                    model=problem.condition(y),
+                    optimum=optimum,
+                    values=value,
+                    log=setup.log,
+                )[0]
             )
-        xs = _axis_values(
-            x_range if x_range is not None else ranges[x], n_steps, log=x in setup.log
-        )
-        profile_x = np.array([p[0] for p in x_points])
-        tasks = []
-        for i, xv in enumerate(xs):
-            nearest = x_points[int(np.argmin(np.abs(profile_x - xv)))][2]
-            y_start = (
-                float(predicted_values(problem, y, nearest)[0])
-                if isinstance(y, Prediction)
-                else nearest[y]
-            )
-            tasks.append((i, (xv, nearest, y_start)))
-        for i, fits in run(
-            partial(_grid_row, axis=axis, ys=ys), inputs=tasks, tqdm_desc="grid"
-        ):
-            for j, res in enumerate(fits):
-                if res is not None:
-                    rows.append(
-                        {
-                            "x": xs[i],
-                            "y": res[1],
-                            "delta": res[0],
-                            "slice": i,
-                            "pars": res[2],
-                            "z": ys[j] if isinstance(y, Prediction) else math.nan,
-                        }
-                    )
-            slice_rows.append(
-                {
-                    "x": xs[i],
-                    "delta": min(
-                        (r[0] for r in fits if r is not None), default=math.nan
-                    ),
-                    "lower_status": "grid",
-                    "upper_status": "grid",
-                }
-            )
+            sigma = _SIGMA * scale
+        axis = _Axis(problem=problem, x=x, y=y, objective=setup.objective, sigma=sigma)
 
-    log_x = x in setup.log
-    log_y = not isinstance(y, Prediction) and y in setup.log
-    for row in rows:
-        row.setdefault("z", math.nan)
-    n_repaired = _repair(
-        rows,
-        axis=axis,
-        threshold=thr,
-        log_x=log_x,
-        log_y=log_y,
-        parallel=parallel,
-        max_workers=max_workers,
-    )
-    points = pd.DataFrame(
-        {
-            "x": [r["x"] for r in rows],
-            "y": [r["y"] for r in rows],
-            "delta": [r["delta"] for r in rows],
-            "slice": [r["slice"] for r in rows],
-        }
-    )
-    if isinstance(y, Prediction):
-        points["z"] = [r["z"] for r in rows]
-    return ProfileLikelihood2D(
-        x=x,
-        y=y,
-        method=method,
-        optimum=optimum,
-        objective=setup.objective,
-        threshold=thr,
-        alpha=setup.alpha,
-        log_x=log_x,
-        log_y=log_y,
-        points=points,
-        parameters=pd.DataFrame([r["pars"] for r in rows], columns=list(optimum)),
-        slices=pd.DataFrame(slice_rows),
-        n_repaired=n_repaired,
-    )
+        walk_fn = partial(
+            walk,
+            problem=problem,
+            optimum=optimum,
+            objective=setup.objective,
+            threshold=thr,
+            coordinates=coordinates,
+            max_steps=max_steps,
+        )
+        if method == "grid" and x_range is not None and y_range is not None:
+            to_profile = [x]
+        else:
+            to_profile = names if method == "grid" else [x]
+        profiles = dict(
+            run(
+                walk_fn,
+                inputs=[((k, d), (k, d)) for k in to_profile for d in (-1, 1)],
+                tqdm_desc=f"profile of {x}",
+            )
+        )
+        x_points = sorted(
+            [*profiles[(x, -1)][0], (optimum[x], 0.0, optimum), *profiles[(x, 1)][0]],
+            key=lambda p: p[0],
+        )
+
+        rows: list[dict[str, Any]] = []
+        slice_rows: list[dict[str, Any]] = []
+        if method == "slices":
+            starts = [p for p in x_points if p[1] < thr]
+            sides = dict(
+                run(
+                    partial(
+                        _y_slice,
+                        axis=axis,
+                        starts=starts,
+                        coordinate=None
+                        if isinstance(y, Prediction)
+                        else coordinates[y],
+                        scale=scale,
+                        threshold=thr,
+                        max_steps=max_steps,
+                    ),
+                    inputs=[
+                        ((i, d), (i, d)) for i in range(len(starts)) for d in (-1, 1)
+                    ],
+                    tqdm_desc="slices",
+                )
+            )
+            for i, (xv, delta, pars) in enumerate(starts):
+                y_start = (
+                    float(predicted_values(problem, y, pars)[0])
+                    if isinstance(y, Prediction)
+                    else pars[y]
+                )
+                lower, lower_status = sides[(i, -1)]
+                upper, upper_status = sides[(i, 1)]
+                # At the slice's start the pseudo data point equals the prediction
+                z_start = y_start if isinstance(y, Prediction) else math.nan
+                for yv, d, p, z in [*lower, (y_start, delta, pars, z_start), *upper]:
+                    rows.append(
+                        {"x": xv, "y": yv, "delta": d, "slice": i, "pars": p, "z": z}
+                    )
+                slice_rows.append(
+                    {
+                        "x": xv,
+                        "delta": delta,
+                        "lower_status": lower_status,
+                        "upper_status": upper_status,
+                    }
+                )
+        else:
+            ranges = _ranges(to_profile, profiles, coordinates, thr)
+            if isinstance(y, Prediction):
+                if y_range is None:
+                    sides = dict(
+                        run(
+                            partial(
+                                _prediction_side,
+                                axis=axis,
+                                optimum=optimum,
+                                scale=scale,
+                                threshold=thr,
+                                max_steps=max_steps,
+                            ),
+                            inputs=[(d, d) for d in (-1, 1)],
+                            tqdm_desc="prediction profile",
+                        )
+                    )
+                    y_range = _z_range(
+                        float(predicted_values(problem, y, optimum)[0]), sides, thr
+                    )
+                ys = _axis_values(y_range, n_steps, log=False)
+            else:
+                ys = _axis_values(
+                    y_range if y_range is not None else ranges[y],
+                    n_steps,
+                    log=y in setup.log,
+                )
+            xs = _axis_values(
+                x_range if x_range is not None else ranges[x],
+                n_steps,
+                log=x in setup.log,
+            )
+            profile_x = np.array([p[0] for p in x_points])
+            tasks = []
+            for i, xv in enumerate(xs):
+                nearest = x_points[int(np.argmin(np.abs(profile_x - xv)))][2]
+                y_start = (
+                    float(predicted_values(problem, y, nearest)[0])
+                    if isinstance(y, Prediction)
+                    else nearest[y]
+                )
+                tasks.append((i, (xv, nearest, y_start)))
+            for i, fits in run(
+                partial(_grid_row, axis=axis, ys=ys), inputs=tasks, tqdm_desc="grid"
+            ):
+                for j, res in enumerate(fits):
+                    if res is not None:
+                        rows.append(
+                            {
+                                "x": xs[i],
+                                "y": res[1],
+                                "delta": res[0],
+                                "slice": i,
+                                "pars": res[2],
+                                "z": ys[j] if isinstance(y, Prediction) else math.nan,
+                            }
+                        )
+                slice_rows.append(
+                    {
+                        "x": xs[i],
+                        "delta": min(
+                            (r[0] for r in fits if r is not None), default=math.nan
+                        ),
+                        "lower_status": "grid",
+                        "upper_status": "grid",
+                    }
+                )
+
+        log_x = x in setup.log
+        log_y = not isinstance(y, Prediction) and y in setup.log
+        for row in rows:
+            row.setdefault("z", math.nan)
+        n_repaired = _repair(
+            rows,
+            axis=axis,
+            threshold=thr,
+            log_x=log_x,
+            log_y=log_y,
+            parallel=parallel,
+            max_workers=max_workers,
+        )
+        points = pd.DataFrame(
+            {
+                "x": [r["x"] for r in rows],
+                "y": [r["y"] for r in rows],
+                "delta": [r["delta"] for r in rows],
+                "slice": [r["slice"] for r in rows],
+            }
+        )
+        if isinstance(y, Prediction):
+            points["z"] = [r["z"] for r in rows]
+        return ProfileLikelihood2D(
+            x=x,
+            y=y,
+            method=method,
+            optimum=optimum,
+            objective=setup.objective,
+            threshold=thr,
+            alpha=setup.alpha,
+            log_x=log_x,
+            log_y=log_y,
+            points=points,
+            parameters=pd.DataFrame([r["pars"] for r in rows], columns=list(optimum)),
+            slices=pd.DataFrame(slice_rows),
+            n_repaired=n_repaired,
+        )

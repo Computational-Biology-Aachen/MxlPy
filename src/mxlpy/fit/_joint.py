@@ -7,7 +7,6 @@
 
 
 import contextlib
-import multiprocessing
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -50,6 +49,7 @@ from mxlpy.minimizers.abstract import (
     OptimisationState,
     Residual,
 )
+from mxlpy.parallel import _executor_scope
 from mxlpy.runners import DynamicRunner, SteadyStateRunner
 from mxlpy.types import Array, Result
 
@@ -255,13 +255,12 @@ def _minimize_joint(
 
 
 def _pool(
-    *, parallel: bool, max_workers: int | None
-) -> ProcessPoolExecutor | contextlib.nullcontext[None]:
+    *, parallel: bool, max_workers: int | None, n_fits: int
+) -> contextlib.AbstractContextManager[ProcessPoolExecutor | None]:
+    """Workers evaluating the `n_fits` parts of a joint objective in parallel."""
     if not parallel:
         return contextlib.nullcontext()
-    return ProcessPoolExecutor(
-        max_workers=multiprocessing.cpu_count() if max_workers is None else max_workers
-    )
+    return _executor_scope(max_workers, n_fits)
 
 
 def joint_steady_state(
@@ -360,7 +359,9 @@ def joint_steady_state(
         for i in to_fit
     ]
 
-    with _pool(parallel=parallel, max_workers=max_workers) as pool:
+    with _pool(
+        parallel=parallel, max_workers=max_workers, n_fits=len(full_settings)
+    ) as pool:
         return _minimize_joint(
             partial(
                 _sum_of_residuals,
@@ -468,7 +469,9 @@ def joint_time_course(
         for i in to_fit
     ]
 
-    with _pool(parallel=parallel, max_workers=max_workers) as pool:
+    with _pool(
+        parallel=parallel, max_workers=max_workers, n_fits=len(full_settings)
+    ) as pool:
         return _minimize_joint(
             partial(
                 _sum_of_residuals,
@@ -576,7 +579,9 @@ def joint_protocol_time_course(
         for i in to_fit
     ]
 
-    with _pool(parallel=parallel, max_workers=max_workers) as pool:
+    with _pool(
+        parallel=parallel, max_workers=max_workers, n_fits=len(full_settings)
+    ) as pool:
         return _minimize_joint(
             partial(
                 _sum_of_residuals,

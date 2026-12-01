@@ -34,10 +34,13 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
+from mxlpy.parallel import _active_token
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection
 
     from mxlpy.minimizers.abstract import Residual
+    from mxlpy.parallel import CancelToken
     from mxlpy.types import Array
 
 __all__ = ["Callback", "EventKind", "FitEvent", "JsonlCallback", "emit"]
@@ -199,6 +202,8 @@ def _squares_factor(residual: Any) -> float | None:
 class _Tracked:
     """Residual reporting every evaluation to a callback.
 
+    Checks the `CancelToken` active when it was made before every evaluation.
+
     Forwards everything else (derivatives, `to_inner`, ...) to the wrapped
     residual, so minimizers detect the same capabilities.
     """
@@ -207,11 +212,13 @@ class _Tracked:
         self,
         inner: Residual,
         *,
-        callback: Callback,
+        callback: Callback | None,
         back: Callable[[dict[str, float]], dict[str, float]],
+        token: CancelToken | None = None,
     ) -> None:
         self.inner = inner
         self.callback = callback
+        self.token = token
         self.back = back
         self.n_evaluations = 0
         self.best = math.inf
@@ -223,8 +230,14 @@ class _Tracked:
             raise AttributeError(name)
         return getattr(self.inner, name)
 
+    def _check(self) -> None:
+        if self.token is not None:
+            self.token.check()
+
     def _record(self, updates: dict[str, float], value: float, duration: float) -> None:
         self.n_evaluations += 1
+        if self.callback is None:
+            return
         improved = math.isfinite(value) and value < self.best
         parameters = None
         if improved:
@@ -243,6 +256,7 @@ class _Tracked:
         )
 
     def __call__(self, updates: dict[str, float]) -> float:
+        self._check()
         t0 = time.perf_counter()
         value = self.inner(updates)
         self._record(updates, float(value), time.perf_counter() - t0)
@@ -253,6 +267,7 @@ class _TrackedVector(_Tracked):
     """`_Tracked` for residuals providing residual vectors."""
 
     def residuals(self, updates: dict[str, float]) -> Array:
+        self._check()
         t0 = time.perf_counter()
         r = np.asarray(cast(Any, self.inner).residuals(updates), dtype=float)
         duration = time.perf_counter() - t0
@@ -271,16 +286,18 @@ def tracked(
     *,
     back: Callable[[dict[str, float]], dict[str, float]] | None = None,
 ) -> Residual:
-    """Wrap a residual to report its evaluations, unchanged without a callback.
+    """Wrap a residual to report its evaluations and check for cancellation.
 
+    Unchanged without a callback and an active `parallel.CancelToken`.
     `back` maps the minimizer's values to the fit's (log transforms).
     """
-    if callback is None:
+    token = _active_token()
+    if callback is None and token is None:
         return residual
     cls = _TrackedVector if callable(getattr(residual, "residuals", None)) else _Tracked
     return cast(
         "Residual",
-        cls(residual, callback=callback, back=back or (lambda x: x)),
+        cls(residual, callback=callback, back=back or (lambda x: x), token=token),
     )
 
 

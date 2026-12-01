@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import multiprocessing
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
@@ -14,9 +12,9 @@ from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import pandas as pd
-from loky import ProcessPoolExecutor
 from tqdm import tqdm, trange
 
+from mxlpy.parallel import _pool_size, _reusing, parallelise_keyless
 from mxlpy.runners import DynamicRunner, KineticRunner
 from mxlpy.simulation import Simulation, _align_time, _simulation_times
 
@@ -143,7 +141,8 @@ def thompson_sampling(
     n
         Number of sampling iterations.
     max_workers
-        Maximum number of worker processes. If None, uses all available CPUs.
+        Maximum number of worker processes, by default as many as there are
+        available CPUs and workers fitting into the available memory.
     disable_tqdm
         Whether to disable the progress bar.
     timeout
@@ -155,7 +154,6 @@ def thompson_sampling(
         Defaults to `KineticRunner()`.
 
     """
-    max_workers = multiprocessing.cpu_count() if max_workers is None else max_workers
     worker = partial(
         _thompson_worker,
         model=deepcopy(model),
@@ -171,21 +169,15 @@ def thompson_sampling(
         # FIXME: think about whether this is ok to do. Thompson sampling is state-
         # dependent. We are breaking up that state a bit by chunking the approach
         # Is that fine to do?
-        pool = ProcessPoolExecutor(max_workers=max_workers)
-        with tqdm(total=n, disable=disable_tqdm) as pbar:
-            try:
-                for _ in range(ceil(n / max_workers)):
-                    futures = [
-                        pool.submit(worker, state.sample()) for _ in range(max_workers)
-                    ]
-                    for future in futures:
-                        try:
-                            idxs, pred = future.result(timeout=timeout)
-                            state.update(idxs, pred, data=data, rtol=rtol)
-                            pbar.update(1)
-                        except FuturesTimeoutError:
-                            future.cancel()
-                            pbar.update(1)
-            finally:
-                pool.shutdown(wait=False, kill_workers=True)
+        with _reusing(max_workers), tqdm(total=n, disable=disable_tqdm) as pbar:
+            chunk = _pool_size(max_workers)
+            for _ in range(ceil(n / chunk)):
+                for idxs, pred in parallelise_keyless(
+                    worker,
+                    [state.sample() for _ in range(chunk)],
+                    timeout=timeout,
+                    disable_tqdm=True,
+                ):
+                    state.update(idxs, pred, data=data, rtol=rtol)
+                pbar.update(chunk)
     return state
