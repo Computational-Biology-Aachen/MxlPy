@@ -455,8 +455,8 @@ def _native_too_large(
     For callers forcing `forward` so failures raise, e.g. `mca`, which then
     computes finite differences in parallel.
     """
-    from mxlpy.adjoint_sensitivities._native import native_options  # noqa: PLC0415
     from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import native_options  # noqa: PLC0415
 
     if integrator is None:
         return None

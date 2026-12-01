@@ -20,12 +20,16 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mxlpy.adjoint_sensitivities._native import (
+from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
-    _backend,
+    backend_module,
+    cached,
+    compile_augmented,
+    initial_values,
+    lower_checked,
     native_options,
+    parameters,
 )
-from mxlpy.symbolic.jacobian import _generated, all_parameter_values
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
@@ -91,53 +95,16 @@ def too_large(method: str, n: int, n_directions: int) -> str | None:
 def _compile(
     model: DynamicModel, wrt: list[str], n_free: int, backend_name: str
 ) -> _Compiled:
-    from mxlpy.fit._native import _check_tangents, _Unsupported  # noqa: PLC0415
-    from mxlpy.integrators._native import differentiate  # noqa: PLC0415
-    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
-        NativeLoweringError,
-        lower,
+    low, theta = lower_checked(model, wrt)
+    _, augmented = compile_augmented(
+        low,
+        theta,
+        backend=backend_module(backend_name),
+        pars=parameters(model, low.par_names),
+        y0=initial_values(model),
+        n_free=n_free,
     )
-
-    try:
-        low = lower(model)
-    except NativeLoweringError as e:
-        raise NativeUnsupported(str(e)) from e
-    if low.arrays or low.data:
-        msg = "the model uses arrays or data"
-        raise NativeUnsupported(msg)
-    if unknown := [k for k in wrt if k not in low.par_names]:
-        msg = f"{unknown} aren't model parameters"
-        raise NativeUnsupported(msg)
-    theta = [low.par_names.index(k) for k in wrt]
-
-    backend = _backend(backend_name)
-    try:
-        plain = backend.compile_model(low)
-        augmented = backend.compile_model(
-            differentiate.augmented(low, theta, n_free=n_free)
-        )
-    except Exception as e:
-        msg = f"the sensitivities can't be compiled ({e})"
-        raise NativeUnsupported(msg) from e
-    values = all_parameter_values(model)
-    pars = np.array([values[k] for k in low.par_names] or [0.0], dtype=float)
-    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
-    try:
-        _check_tangents(
-            augmented, plain, low, theta=theta, pars=pars, y0=y0, n_free=n_free
-        )
-    except _Unsupported as e:
-        raise NativeUnsupported(str(e)) from e
     return _Compiled(low=low, function=augmented)
-
-
-def _try_compile(
-    model: DynamicModel, wrt: list[str], n_free: int, backend: str
-) -> _Compiled | NativeUnsupported:
-    try:
-        return _compile(model, wrt, n_free, backend)
-    except NativeUnsupported as e:
-        return e
 
 
 def time_course(
@@ -183,19 +150,12 @@ def time_course(
     free = free_directions(s0)
     if capped and (reason := too_large(method, n, m_c + len(free))) is not None:
         raise TooLarge(reason)
-    # Failures are cached too, so a fit doesn't retry them for every gradient.
-    # Compiling for wasm uses the process-wide store, like Native's own calls
-    with _LOCK:
-        c = _generated(
-            model,
-            ("native_forward", backend, tuple(compiled_wrt), len(free)),
-            lambda: _try_compile(model, compiled_wrt, len(free), backend),
-        )
-    if isinstance(c, NativeUnsupported):
-        raise c
-
-    values = all_parameter_values(model)
-    pars = np.array([values[k] for k in c.low.par_names] or [0.0], dtype=float)
+    c = cached(
+        model,
+        ("native_forward", backend, tuple(compiled_wrt), len(free)),
+        lambda: _compile(model, compiled_wrt, len(free), backend),
+    )
+    pars = parameters(model, c.low.par_names)
     z0 = np.concatenate([x0, np.zeros(n * m_c), *(s0[:, r] for r in free)]).astype(
         float
     )

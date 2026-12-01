@@ -24,16 +24,19 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mxlpy.adjoint_sensitivities._native import (
+from mxlpy.adjoint_sensitivities import _native
+from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
-    _Compiled,
-    _try_compile,
+    backend_module,
+    cached,
+    initial_values,
     native_options,
 )
-from mxlpy.symbolic.jacobian import _generated, all_parameter_values
+from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
+    from mxlpy.adjoint_sensitivities._native import _Compiled
     from mxlpy.integrators import IntegratorType
     from mxlpy.types import Array, DynamicModel
 __all__ = ["NEWTON_SCALE", "Tape", "TapeTooLarge", "forward", "supports"]
@@ -129,26 +132,27 @@ class _Functions:
 
 def _compile(
     model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
-) -> _Functions | NativeUnsupported:
+) -> _Functions:
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
-    from mxlpy.integrators.int_native import (  # noqa: PLC0415
-        _backend_module,
-        _check_jacobian,
-    )
+    from mxlpy.integrators.int_native import _check_jacobian  # noqa: PLC0415
 
-    compiled = _try_compile(model, wrt, outputs, backend)
-    if isinstance(compiled, NativeUnsupported):
-        return compiled
+    # Looked up on the module, so patching the adjoint's compile reaches it
+    compiled = _native._compile(model, wrt, outputs, backend)  # noqa: SLF001
     try:
-        jacobian = _backend_module(backend).compile_model(
+        jacobian = backend_module(backend).compile_model(
             differentiate.jacobian(compiled.low)
         )
-        y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
         _check_jacobian(
-            jacobian, compiled.functions[0], model, compiled.low.par_names, t=0.0, y0=y0
+            jacobian,
+            compiled.functions[0],
+            model,
+            compiled.low.par_names,
+            t=0.0,
+            y0=initial_values(model),
         )
-    except Exception as e:  # noqa: BLE001
-        return NativeUnsupported(f"the Jacobian can't be compiled ({e})")
+    except Exception as e:
+        msg = f"the Jacobian can't be compiled ({e})"
+        raise NativeUnsupported(msg) from e
     return _Functions(adjoint=compiled, jacobian=jacobian)
 
 
@@ -454,14 +458,11 @@ def forward(
     from ._core import _overridden  # noqa: PLC0415
 
     settings = _settings(integrator)
-    with _LOCK:
-        f = _generated(
-            model,
-            ("native_discrete_adjoint", settings.backend, tuple(wrt), tuple(columns)),
-            lambda: _compile(model, wrt, columns, settings.backend),
-        )
-    if isinstance(f, NativeUnsupported):
-        raise f
+    f = cached(
+        model,
+        ("native_discrete_adjoint", settings.backend, tuple(wrt), tuple(columns)),
+        lambda: _compile(model, wrt, columns, settings.backend),
+    )
     c = f.adjoint
     if segments is None:
         segments = [(float(times[-1]), {})]

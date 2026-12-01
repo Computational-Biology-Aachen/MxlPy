@@ -1,0 +1,315 @@
+# Copyright 2025 Marvin van Aalst, Anna Matuszyńska
+
+"""What compiled fits and sensitivities share before running Native's code.
+
+The compiled Levenberg-Marquardt fit (`fit._native`), the compiled forward
+sensitivities and the compiled adjoints lower the model, map the parameters
+they differentiate to the compiled parameter vector, compile with one of
+Native's backends and check the derivatives against central differences.
+Problems they can't run raise `NativeUnsupported`, and callers fall back to
+the Python paths.
+
+Imports no backend at module level, so the checks work without one.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from mxlpy.symbolic.jacobian import _generated, all_parameter_values
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from mxlpy.integrators import IntegratorType
+    from mxlpy.integrators._native.lower import Lowered
+    from mxlpy.types import Array, DynamicModel
+
+__all__ = [
+    "CHECK_RTOL",
+    "NativeUnsupported",
+    "backend_module",
+    "cached",
+    "check_gradients",
+    "check_tangents",
+    "compile_augmented",
+    "compile_derived",
+    "initial_values",
+    "lower_checked",
+    "native_options",
+    "parameters",
+]
+
+# Compiled derivatives vs central differences of the compiled model
+CHECK_RTOL = 1e-5
+
+
+class NativeUnsupported(Exception):
+    """Compiled code can't run this problem."""
+
+
+def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any]]:
+    """Backend of a Native integrator and a getter of its other options.
+
+    The getter returns the integrator's keyword argument, else Native's
+    default. Raises `NativeUnsupported` for other integrators and backends
+    that aren't installed.
+    """
+    from mxlpy.forward_sensitivities._core import _unwrap  # noqa: PLC0415
+    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
+
+    base, kwargs = _unwrap(integrator)
+    if not (isinstance(base, type) and issubclass(base, Native)):
+        msg = "the integrator isn't Native"
+        raise NativeUnsupported(msg)
+
+    def get(name: str) -> Any:
+        return kwargs.get(name, getattr(base, name))
+
+    backend = str(get("backend"))
+    try:
+        backend = _pick_backend() if backend == "auto" else backend
+    except ImportError as e:
+        raise NativeUnsupported(str(e)) from e
+    if (reason := problem(backend)) is not None:
+        raise NativeUnsupported(reason)
+    return backend, get
+
+
+def backend_module(name: str) -> Any:
+    """Native's `llvm` or `wasm` backend module."""
+    if name == "wasm":
+        from mxlpy.integrators._native import wasm_backend  # noqa: PLC0415
+
+        return wasm_backend
+    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
+
+    return llvm_backend
+
+
+def lower_checked(
+    model: DynamicModel, wrt: list[str], *, label: str = ""
+) -> tuple[Lowered, list[int]]:
+    """The lowered model and the compiled parameter indices of `wrt`.
+
+    Raises `NativeUnsupported` for models that don't lower or use arrays or
+    data, and for `wrt` that aren't parameters (`label` prefixes them in the
+    message).
+    """
+    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
+        NativeLoweringError,
+        lower,
+    )
+
+    try:
+        low = lower(model)
+    except NativeLoweringError as e:
+        raise NativeUnsupported(str(e)) from e
+    if low.arrays or low.data:
+        msg = "the model uses arrays or data"
+        raise NativeUnsupported(msg)
+    if unknown := [k for k in wrt if k not in low.par_names]:
+        msg = f"{label}{unknown} aren't model parameters"
+        raise NativeUnsupported(msg)
+    return low, [low.par_names.index(k) for k in wrt]
+
+
+def parameters(model: DynamicModel, names: list[str]) -> Array:
+    """Compiled parameter vector, including parameters set by initial assignments.
+
+    The solvers read it even when a model has none, so it's never empty.
+    """
+    values = all_parameter_values(model)
+    return np.array([values[k] for k in names] or [0.0], dtype=float)
+
+
+def initial_values(model: DynamicModel) -> Array:
+    """The model's initial values, in variable order."""
+    x0 = model.get_initial_conditions()
+    return np.array([x0[k] for k in model.get_variable_names()], dtype=float)
+
+
+def cached[T](model: DynamicModel, key: tuple, build: Callable[[], T]) -> T:
+    """`build()` once per model structure, raising its cached `NativeUnsupported`.
+
+    Failures are cached too, so a fit doesn't retry them for every gradient.
+    Compiling for wasm uses the process-wide store, like Native's own calls,
+    so this holds Native's lock.
+    """
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    def attempt() -> T | NativeUnsupported:
+        try:
+            return build()
+        except NativeUnsupported as e:
+            return e
+
+    with _LOCK:
+        result = _generated(model, key, attempt)
+    if isinstance(result, NativeUnsupported):
+        raise result
+    return result
+
+
+def check_tangents(
+    compiled: Any,
+    plain: Any,
+    low: Lowered,
+    *,
+    theta: list[int],
+    pars: Array,
+    y0: Array,
+    n_free: int = 0,
+) -> None:
+    """Compare the compiled sensitivities with central differences of the model.
+
+    Like the adjoint check: at the model's parameters, at y0 every entry the
+    differences can evaluate must agree, at random states around y0 the
+    finite ones. The expected tangent `J s_j + df/dp_k` (`J s_j` for the
+    `n_free` directions after `theta`, see `differentiate.augmented`) uses
+    value-relative steps per state and parameter.
+    """
+    from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        central_differences,
+        derivatives_agree,
+    )
+    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
+
+    rng = np.random.default_rng(0)
+    n, m = low.n, len(theta) + n_free
+    columns = [*range(n), *(n + k for k in theta)]
+    for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
+        s = rng.uniform(-1, 1, n * m)
+        out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
+        d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
+        # j-th tangent: J s_j + df/dp_k, parameter-major like the outputs
+        expected = np.concatenate(
+            [
+                d[:, :n] @ s[j * n : (j + 1) * n]
+                + (d[:, n + j] if j < len(theta) else 0.0)
+                for j in range(m)
+            ]
+        )
+        got = out[n : n + n * m]
+        agree = derivatives_agree(got, expected, strict=i == 0, rtol=CHECK_RTOL)
+        if agree is None:
+            if i == 0:
+                msg = "compiled sensitivities can't be checked, the model isn't finite at y0"
+                raise NativeUnsupported(msg)
+            continue
+        if not agree:
+            msg = "compiled sensitivities disagree with the model"
+            raise NativeUnsupported(msg)
+
+
+def compile_augmented(
+    low: Lowered,
+    theta: list[int],
+    *,
+    backend: Any,
+    pars: Array,
+    y0: Array,
+    n_free: int = 0,
+) -> tuple[Any, Any]:
+    """Compile the model and its augmented system (`differentiate.augmented`), checked."""
+    from mxlpy.integrators._native import differentiate  # noqa: PLC0415
+
+    try:
+        plain = backend.compile_model(low)
+        augmented = backend.compile_model(
+            differentiate.augmented(low, theta, n_free=n_free)
+        )
+    except Exception as e:
+        msg = f"the sensitivities can't be compiled ({e})"
+        raise NativeUnsupported(msg) from e
+    check_tangents(augmented, plain, low, theta=theta, pars=pars, y0=y0, n_free=n_free)
+    return plain, augmented
+
+
+def check_gradients(
+    gradient_fn: Any,
+    derived_fn: Any,
+    *,
+    n: int,
+    n_derived: int,
+    theta: list[int],
+    pars: Array,
+    y0: Array,
+) -> None:
+    """Compare the compiled derived-target gradients with central differences.
+
+    At y0 every entry the differences can evaluate must agree, at a random
+    state around it the finite ones (see `checked_entries`). Uses `eval_rows`
+    with explicit output sizes: `rhs` sizes its output like the state, but
+    these functions have other numbers of outputs.
+    """
+    from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        central_differences,
+        derivatives_agree,
+    )
+    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
+
+    m = len(theta)
+    t = np.zeros(1)
+
+    def derived(state: Array, parameters: Array) -> Array:
+        return derived_fn.eval_rows(t, state[None, :], parameters, n_derived)[0]
+
+    columns = [*range(n), *(n + k for k in theta)]
+    for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 1, seed=1)):
+        grads = gradient_fn.eval_rows(t, y[None, :], pars, n_derived * (n + m))[0]
+        fd = central_differences(derived, y, pars, columns)
+        for col in range(n + m):
+            # Per derived target: its derivatives along all n + m directions
+            got = grads[col :: n + m]
+            if (
+                derivatives_agree(got, fd[:, col], strict=i == 0, rtol=CHECK_RTOL)
+                is False
+            ):
+                msg = "compiled derived-target gradients disagree with the model"
+                raise NativeUnsupported(msg)
+
+
+def compile_derived(
+    model: Any,
+    derived: list[str],
+    theta: list[int],
+    *,
+    n: int,
+    pars: Array,
+    y0: Array,
+    backend: Any,
+) -> tuple[Any, Any]:
+    """Compile derived targets and their gradients [d/dy, d/dtheta], checked numerically."""
+    from mxlpy.integrators._native import differentiate  # noqa: PLC0415
+    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
+        NativeLoweringError,
+        lower_outputs,
+    )
+
+    try:
+        outputs = lower_outputs(model, derived)
+    except NativeLoweringError as e:
+        raise NativeUnsupported(str(e)) from e
+    if outputs.arrays or outputs.data:
+        msg = "derived targets use arrays or data"
+        raise NativeUnsupported(msg)
+    try:
+        derived_fn = backend.compile_model(outputs)
+        gradient_fn = backend.compile_model(differentiate.gradients(outputs, theta))
+    except Exception as e:
+        msg = f"the derived targets can't be compiled ({e})"
+        raise NativeUnsupported(msg) from e
+    check_gradients(
+        gradient_fn,
+        derived_fn,
+        n=n,
+        n_derived=len(derived),
+        theta=theta,
+        pars=pars,
+        y0=y0,
+    )
+    return derived_fn, gradient_fn

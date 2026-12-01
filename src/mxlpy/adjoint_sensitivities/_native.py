@@ -19,13 +19,20 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
-from mxlpy.forward_sensitivities._core import _unwrap
-from mxlpy.symbolic.jacobian import _generated, all_parameter_values
+from mxlpy.integrators._native.compiled import (
+    CHECK_RTOL,
+    NativeUnsupported,
+    backend_module,
+    cached,
+    compile_derived,
+    initial_values,
+    lower_checked,
+    native_options,
+    parameters,
+)
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from mxlpy.integrators import IntegratorType
     from mxlpy.integrators._native.lower import Lowered
     from mxlpy.types import Array, DynamicModel
@@ -34,7 +41,6 @@ __all__ = ["NativeUnsupported", "supports", "vjp"]
 _DP = ct.POINTER(ct.c_double)
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
 _TIME_COURSE = 0
-_CHECK_RTOL = 1e-5
 # mxn_adjoint_vjp's codes for problems it can't run; it returns failed solves as
 # -1000 plus the solver's code, so they can't be mistaken for these
 _SETUP_ERRORS = {
@@ -44,10 +50,6 @@ _SETUP_ERRORS = {
     -5: "missing derived functions",
     -7: "missing functions",
 }
-
-
-class NativeUnsupported(Exception):
-    """The compiled adjoint can't run this problem."""
 
 
 @dataclass
@@ -71,34 +73,6 @@ class _Settings:
     atol: float
 
 
-def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any]]:
-    """Backend of a Native integrator and a getter of its other options.
-
-    The getter returns the integrator's keyword argument, else Native's
-    default. Raises `NativeUnsupported` for other integrators and backends
-    that aren't installed.
-    """
-    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
-    from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
-
-    base, kwargs = _unwrap(integrator)
-    if not (isinstance(base, type) and issubclass(base, Native)):
-        msg = "the integrator isn't Native"
-        raise NativeUnsupported(msg)
-
-    def get(name: str) -> Any:
-        return kwargs.get(name, getattr(base, name))
-
-    backend = str(get("backend"))
-    try:
-        backend = _pick_backend() if backend == "auto" else backend
-    except ImportError as e:
-        raise NativeUnsupported(str(e)) from e
-    if (reason := problem(backend)) is not None:
-        raise NativeUnsupported(reason)
-    return backend, get
-
-
 def _settings(integrator: IntegratorType) -> _Settings:
     """Backend, solver and tolerances of a Native integrator."""
     from mxlpy.fit._native import _SOLVERS  # noqa: PLC0415
@@ -114,16 +88,6 @@ def _settings(integrator: IntegratorType) -> _Settings:
         rtol=float(get("rtol")),
         atol=float(get("atol")),
     )
-
-
-def _backend(name: str) -> Any:
-    if name == "wasm":
-        from mxlpy.integrators._native import wasm_backend  # noqa: PLC0415
-
-        return wasm_backend
-    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
-
-    return llvm_backend
 
 
 def supports(integrator: IntegratorType) -> bool:
@@ -167,7 +131,7 @@ def _check_adjoint(
         df = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
         expected = -(lam @ df)
         got = np.concatenate([dlam, dtheta[: len(theta)]])
-        agree = derivatives_agree(got, expected, strict=i == 0, rtol=_CHECK_RTOL)
+        agree = derivatives_agree(got, expected, strict=i == 0, rtol=CHECK_RTOL)
         if agree is None:
             if i == 0:
                 msg = "the compiled adjoint can't be checked, the model isn't finite at y0"
@@ -181,31 +145,16 @@ def _check_adjoint(
 def _compile(
     model: DynamicModel, wrt: list[str], outputs: list[str], backend_name: str
 ) -> _Compiled:
-    from mxlpy.fit._native import _compile_derived, _Unsupported  # noqa: PLC0415
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
-    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
-        NativeLoweringError,
-        lower,
-    )
 
     if getattr(model, "_events", None):
         msg = "the model has events"
         raise NativeUnsupported(msg)
-    try:
-        low = lower(model)
-    except NativeLoweringError as e:
-        raise NativeUnsupported(str(e)) from e
-    if low.arrays or low.data:
-        msg = "the model uses arrays or data"
-        raise NativeUnsupported(msg)
-    if unknown := [k for k in wrt if k not in low.par_names]:
-        msg = f"{unknown} aren't model parameters"
-        raise NativeUnsupported(msg)
-    theta = [low.par_names.index(k) for k in wrt]
+    low, theta = lower_checked(model, wrt)
     var_names = list(model.get_variable_names())
     derived = [c for c in outputs if c not in var_names]
 
-    backend = _backend(backend_name)
+    backend = backend_module(backend_name)
     try:
         plain = backend.compile_model(low)
         adjoint = backend.compile_model(
@@ -214,9 +163,8 @@ def _compile(
     except Exception as e:
         msg = f"the adjoint can't be compiled ({e})"
         raise NativeUnsupported(msg) from e
-    values = all_parameter_values(model)
-    pars = np.array([values[k] for k in low.par_names] or [0.0], dtype=float)
-    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
+    pars = parameters(model, low.par_names)
+    y0 = initial_values(model)
     _check_adjoint(adjoint, plain, low, theta, pars=pars, y0=y0)
     compiled = _Compiled(
         low=low,
@@ -232,24 +180,12 @@ def _compile(
         pointers=[plain.address, adjoint.address, 0, 0],
     )
     if derived:
-        try:
-            derived_fn, gradient_fn = _compile_derived(
-                model, derived, theta, n=low.n, pars=pars, y0=y0, backend=backend
-            )
-        except _Unsupported as e:
-            raise NativeUnsupported(str(e)) from e
+        derived_fn, gradient_fn = compile_derived(
+            model, derived, theta, n=low.n, pars=pars, y0=y0, backend=backend
+        )
         compiled.functions += [derived_fn, gradient_fn]
         compiled.pointers[2:] = [derived_fn.address, gradient_fn.address]
     return compiled
-
-
-def _try_compile(
-    model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
-) -> _Compiled | NativeUnsupported:
-    try:
-        return _compile(model, wrt, outputs, backend)
-    except NativeUnsupported as e:
-        return e
 
 
 # mxn_adjoint_vjp's arguments: ("i", int), ("d", float), ("ints", list[int]),
@@ -331,18 +267,12 @@ def vjp(
 
     settings = _settings(integrator)
     outputs = [str(c) for c in cotangents.columns]
-    # Failures are cached too, so a fit doesn't retry them for every gradient.
-    # Compiling for wasm uses the process-wide store, like Native's own calls
-    with _LOCK:
-        c = _generated(
-            model,
-            ("native_adjoint", settings.backend, tuple(wrt), tuple(outputs)),
-            lambda: _try_compile(model, wrt, outputs, settings.backend),
-        )
-    if isinstance(c, NativeUnsupported):
-        raise c
-    values = all_parameter_values(model)
-    pars = np.array([values[k] for k in c.low.par_names] or [0.0], dtype=float)
+    c = cached(
+        model,
+        ("native_adjoint", settings.backend, tuple(wrt), tuple(outputs)),
+        lambda: _compile(model, wrt, outputs, settings.backend),
+    )
+    pars = parameters(model, c.low.par_names)
     times = cotangents.index.to_numpy(dtype=float)
     n_targets, n_points, n_y = len(outputs), len(times), len(x0)
     # Target-major: all time points of the first target, then the second, ...
