@@ -122,6 +122,39 @@ def _guarded_mass_action(x: float, k: float) -> float:
         return 0.0
 
 
+def _halving_mass_action(x: float, k: float) -> float:
+    # The codegen silently drops the loop, compiling this to k * x
+    for _ in range(2):
+        x = x / 2
+    return k * x
+
+
+def test_diffrax_falls_back_for_models_codegen_miscompiles() -> None:
+    def simulate(integrator: type) -> pd.DataFrame:
+        model = (
+            get_model()
+            .update_variable("x", 3.0)
+            .update_reaction("v_out", fn=_halving_mass_action)
+        )
+        return (
+            Simulator(model, integrator=integrator)
+            .simulate(t_end=2.0, steps=4)
+            .get_result()
+            .unwrap_or_err()
+            .variables
+        )
+
+    model = get_model().update_reaction("v_out", fn=_halving_mass_action)
+    integrator = Diffrax(model, (3.0,))
+    assert (
+        _compile(model, integrator.solver, integrator.stepsize_controller, 0.0, (3.0,))
+        is None
+    )
+    np.testing.assert_allclose(
+        simulate(Diffrax).to_numpy(), simulate(Scipy).to_numpy(), rtol=RTOL
+    )
+
+
 def test_diffrax_solves_in_float64() -> None:
     res = (
         Diffrax(
@@ -142,7 +175,9 @@ def test_diffrax_solves_in_float64() -> None:
 def test_diffrax_protocol_does_not_retrace() -> None:
     model = get_model()
     integrator = Diffrax(model, (0.0,))
-    compiled = _compile(model, integrator.solver, integrator.stepsize_controller)
+    compiled = _compile(
+        model, integrator.solver, integrator.stepsize_controller, 0.0, (0.0,)
+    )
     assert compiled is not None
     # A number of time points no other test uses, as the trace is shared
     n_traces = compiled.solve._cache_size()  # type: ignore[attr-defined]
@@ -172,7 +207,10 @@ def test_diffrax_parameter_update_is_honoured() -> None:
 def test_diffrax_falls_back_for_models_codegen_rejects() -> None:
     model = get_model().update_reaction("v_out", fn=_guarded_mass_action)
     integrator = Diffrax(model, (0.0,))
-    assert _compile(model, integrator.solver, integrator.stepsize_controller) is None
+    assert (
+        _compile(model, integrator.solver, integrator.stepsize_controller, 0.0, (0.0,))
+        is None
+    )
 
     res = integrator.integrate(t_end=1.0, steps=4).unwrap_or_err()
     np.testing.assert_allclose(

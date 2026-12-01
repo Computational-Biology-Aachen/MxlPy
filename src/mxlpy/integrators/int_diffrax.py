@@ -33,7 +33,11 @@ from mxlpy.integrators.abstract import (
     AbstractIntegrator,
     TimeCourse,
 )
-from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.integrators.utils import (
+    OscillationDetector,
+    check_states,
+    no_oscillation_detection,
+)
 from mxlpy.meta._via_sym_repr import generate_model_code_jax
 from mxlpy.types import ArrayLike, NoSteadyState, Result
 
@@ -46,6 +50,8 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _CACHE_SIZE = 32
+_CHECK_RTOL = 1e-9
+_CHECK_STATES = 2
 # What generate_model_code_jax raises for models it can't lower
 _CODEGEN_ERRORS = (ArityMismatchError, NotImplementedError, ValueError)
 
@@ -85,12 +91,48 @@ def _solve(
     ).ys
 
 
+def _disagreement(
+    rhs: Callable[[float, jax.Array, jax.Array], jax.Array],
+    model: Any,
+    par_names: list[str],
+    t: float,
+    y0: tuple[float, ...],
+) -> list[int]:
+    """Variables where the generated rhs disagrees with the model itself.
+
+    Compares at y0 and at random states around it, as the codegen can silently
+    miscompile functions it doesn't understand. States the model can't
+    evaluate are skipped, as are its non-finite entries.
+    """
+    pars = model.get_parameter_values()
+    for y in check_states(np.asarray(y0, dtype=float), _CHECK_STATES, seed=0):
+        try:
+            expected = np.asarray(model(t, y), dtype=float)
+        except (ArithmeticError, ValueError):
+            continue
+        with jax.enable_x64(new_val=True):
+            args = jnp.asarray([pars[k] for k in par_names])
+            got = np.asarray(rhs(t, jnp.asarray(y), args), dtype=float)
+        finite = np.isfinite(expected)
+        scale = np.abs(expected[finite]).max() if finite.any() else 1.0
+        close = np.isclose(got, expected, rtol=_CHECK_RTOL, atol=_CHECK_RTOL * scale)
+        if not close[finite].all():
+            return np.flatnonzero(finite & ~close).tolist()
+    return []
+
+
 def _compile(
     model: Any,
     solver: AbstractSolver,
     stepsize_controller: AbstractStepSizeController,
+    t: float,
+    y0: tuple[float, ...],
 ) -> _Compiled | None:
-    """Jitted solve for the model's structure, None if it needs the Python path."""
+    """Jitted solve for the model's structure, None if it needs the Python path.
+
+    Whether the generated rhs agrees with the model is checked once per
+    structure, at the first `t` and `y0` it is compiled for.
+    """
     try:
         key = (fingerprint(model), solver, stepsize_controller)
         hash(key)
@@ -103,17 +145,25 @@ def _compile(
         return _CACHE[key]
 
     par_names = model.get_parameter_names()
-    entry = None
     try:
         codegen = generate_model_code_jax(model, free_parameters=par_names)
     except _CODEGEN_ERRORS as e:
         _LOGGER.debug("Diffrax uses the Python rhs, codegen failed: %s", e)
-    else:
-        namespace: dict[str, Any] = {}
-        exec(codegen.imports, namespace)  # noqa: S102
-        exec(codegen.model, namespace)  # noqa: S102
-        term = ODETerm(namespace["model"])
-        entry = _Compiled(
+        return _store(key, None)
+    namespace: dict[str, Any] = {}
+    exec(codegen.imports, namespace)  # noqa: S102
+    exec(codegen.model, namespace)  # noqa: S102
+    rhs = namespace["model"]
+    if bad := _disagreement(rhs, model, par_names, t, y0):
+        _LOGGER.debug(
+            "Diffrax uses the Python rhs, codegen disagrees with the model at variables %s",
+            bad,
+        )
+        return _store(key, None)
+    term = ODETerm(rhs)
+    return _store(
+        key,
+        _Compiled(
             solve=jax.jit(
                 lambda y0, args, ts: _solve(
                     term,
@@ -125,7 +175,11 @@ def _compile(
                 )
             ),
             par_names=par_names,
-        )
+        ),
+    )
+
+
+def _store(key: Hashable, entry: _Compiled | None) -> _Compiled | None:
     _CACHE[key] = entry
     while len(_CACHE) > _CACHE_SIZE:
         _CACHE.popitem(last=False)
@@ -215,8 +269,10 @@ class Diffrax(AbstractIntegrator):
             time_points = np.insert(time_points, 0, self.t0)
 
         t = np.atleast_1d(np.asarray(time_points, dtype=float))
-        compiled = _compile(self.rhs, self.solver, self.stepsize_controller)
         with jax.enable_x64(new_val=True):
+            compiled = _compile(
+                self.rhs, self.solver, self.stepsize_controller, self.t0, self.y0
+            )
             ts = jnp.asarray(t)
             if compiled is None:
                 ys = _solve(

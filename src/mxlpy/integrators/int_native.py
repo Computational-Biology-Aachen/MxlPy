@@ -33,7 +33,11 @@ from mxlpy.integrators._native.lower import (
     lower_outputs,
 )
 from mxlpy.integrators.abstract import AbstractIntegrator, TimeCourse
-from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.integrators.utils import (
+    OscillationDetector,
+    check_states,
+    no_oscillation_detection,
+)
 from mxlpy.parallel import register_worker_state
 from mxlpy.types import ArrayLike, IntegrationFailure, NoSteadyState, Result
 
@@ -248,17 +252,6 @@ def _compile(model: Any, backend: str, t: float, y0: Array) -> _Entry:
                 _store(_SHARED, shared, entry)
         _store(_CACHE, key, entry)
         return entry
-
-
-def check_states(y0: Array, n_random: int, seed: int) -> list[Array]:
-    """States for the compiled-derivative checks: y0, then random states around it.
-
-    y0 comes first, as the solvers start there. The random states (scaled
-    U(0.5, 1.5)) exercise entries that vanish at y0, e.g. where states are 0.
-    """
-    rng = np.random.default_rng(seed)
-    scale = np.where(y0 > 0, y0, 1.0)
-    return [y0, *(scale * rng.uniform(0.5, 1.5, len(y0)) for _ in range(n_random))]
 
 
 def check_step(value: float) -> float:

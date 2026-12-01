@@ -5,17 +5,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
 
 from mxlpy.types import OscillationDetected
+
+if TYPE_CHECKING:
+    from mxlpy.types import Array
 
 __all__ = [
     "DetectOscillations",
     "DetectOscillationsScipY",
     "NoOscillationDetection",
     "OscillationDetector",
+    "check_states",
 ]
 
 # Minimum number of elements in the autocorrelation search window required to
@@ -330,3 +334,14 @@ class DetectOscillationsScipY:
 no_oscillation_detection = NoOscillationDetection()
 detect_oscillations = DetectOscillations()
 detect_oscillations_scipy = DetectOscillationsScipY()
+
+
+def check_states(y0: Array, n_random: int, seed: int) -> list[Array]:
+    """States for the compiled-derivative checks: y0, then random states around it.
+
+    y0 comes first, as the solvers start there. The random states (scaled
+    U(0.5, 1.5)) exercise entries that vanish at y0, e.g. where states are 0.
+    """
+    rng = np.random.default_rng(seed)
+    scale = np.where(y0 > 0, y0, 1.0)
+    return [y0, *(scale * rng.uniform(0.5, 1.5, len(y0)) for _ in range(n_random))]
