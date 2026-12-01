@@ -180,6 +180,15 @@ def _export() -> (
         ] or None
 
 
+def _version() -> frozenset[Hashable]:
+    """Keys of the shared compiled code (cheap fingerprint of `_export`).
+
+    A set: cache hits reorder `_SHARED`, which mustn't restart pools.
+    """
+    with _LOCK:
+        return frozenset(_SHARED)
+
+
 def _install(
     entries: list[tuple[Hashable, tuple[str, bytes, list[str], list[str]] | None]],
 ) -> None:
@@ -188,7 +197,7 @@ def _install(
             _store(_SHARED, key, None if entry is None else _Entry(*entry))
 
 
-register_worker_state(_export, _install)
+register_worker_state(_export, _install, version=_version)
 
 
 def _parameters(model: Any, names: list[str]) -> Array:

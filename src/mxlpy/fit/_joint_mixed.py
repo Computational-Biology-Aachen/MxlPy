@@ -168,7 +168,9 @@ def joint_mixed(
         for i in to_fit
     ]
 
-    with _pool(parallel=parallel, max_workers=max_workers) as pool:
+    with _pool(
+        parallel=parallel, max_workers=max_workers, n_fits=len(full_settings)
+    ) as pool:
         return _minimize_joint(
             partial(
                 _mixed_sum_of_residuals,

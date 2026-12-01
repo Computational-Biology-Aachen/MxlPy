@@ -41,7 +41,7 @@ from mxlpy.fit.penalties import (
     penalised,
 )
 from mxlpy.minimizers.abstract import OptimisationState
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 from mxlpy.runners import default_runner, precompile
 from mxlpy.select._criteria import (
     Criterion,
@@ -1089,224 +1089,231 @@ def condition_specific(
         >>> plot.condition_specific_path(res)
 
     """
-    parts = make_parts(model, data, loss_fn, y0=y0, protocol=protocol)
-    names = [p.name for p in parts]
-    reference = names[0] if reference is None else reference
-    _check(
-        names,
-        p0=p0,
-        candidates=candidates,
-        reference=reference,
-        regularisation=regularisation,
-        lambdas=lambdas,
-        criterion=criterion,
-        significance=significance,
-        l1_ratio=l1_ratio,
-        gamma=gamma,
-        max_fold_change=max_fold_change,
-        n_starts=n_starts,
-        bounds=bounds,
-        transform=transform,
-    )
-    _check_parts(model, parts, p0, candidates)
-
-    # The reference first, so it leads every structure's first group
-    parts.sort(key=lambda p: p.name != reference)
-    order = [p.name for p in parts]
-    runner = default_runner(model) if runner is None else runner
-    precompile(runner, model)
-    settings: dict[str, _Settings[Any]] = {}
-    sources: list[dict[str, str]] = []
-    for part in parts:
-        settings[part.name], src = _part_settings(
-            model, part, p0, runner=runner, postprocess_fn=postprocess_fn
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        parts = make_parts(model, data, loss_fn, y0=y0, protocol=protocol)
+        names = [p.name for p in parts]
+        reference = names[0] if reference is None else reference
+        _check(
+            names,
+            p0=p0,
+            candidates=candidates,
+            reference=reference,
+            regularisation=regularisation,
+            lambdas=lambdas,
+            criterion=criterion,
+            significance=significance,
+            l1_ratio=l1_ratio,
+            gamma=gamma,
+            max_fold_change=max_fold_change,
+            n_starts=n_starts,
+            bounds=bounds,
+            transform=transform,
         )
-        sources.append(src)
-    theta = _nominal(model, p0, parts, parts[0].y0)
-    bounds = {} if bounds is None else dict(bounds)
-    starts = [theta, *_random_starts(p0, theta, bounds, n_starts, seed)]
-    if bad := sorted({k for st in starts for k in candidates if not st[k] > 0}):
-        msg = f"Fold-changes need positive values of the candidates, not of {bad} (start values or random starts)"
-        raise ValueError(msg)
+        _check_parts(model, parts, p0, candidates)
 
-    candidate_list = list(candidates)
-    detector = _Detector(
-        regularisation=regularisation,
-        candidates=candidate_list,
-        conditions=order,
-        reference=reference,
-        smoothing=smoothing,
-        l1_ratio=l1_ratio,
-    )
-    problem = _Problem(
-        settings=list(settings.values()),
-        sources=sources,
-        conditions=order,
-        theta=list(theta),
-        minimizer=pick_minimizer(parts, minimizer),
-        bounds=bounds,
-        penalties=collect_penalties(prior, penalty, list(theta)),
-        transform=transform,
-        max_fc=math.log(max_fold_change),
-        callback=callback,
-    )
-    n_data = sum(int(np.isfinite(p.data.to_numpy(dtype=float)).sum()) for p in parts)
+        # The reference first, so it leads every structure's first group
+        parts.sort(key=lambda p: p.name != reference)
+        order = [p.name for p in parts]
+        runner = default_runner(model) if runner is None else runner
+        precompile(runner, model)
+        settings: dict[str, _Settings[Any]] = {}
+        sources: list[dict[str, str]] = []
+        for part in parts:
+            settings[part.name], src = _part_settings(
+                model, part, p0, runner=runner, postprocess_fn=postprocess_fn
+            )
+            sources.append(src)
+        theta = _nominal(model, p0, parts, parts[0].y0)
+        bounds = {} if bounds is None else dict(bounds)
+        starts = [theta, *_random_starts(p0, theta, bounds, n_starts, seed)]
+        if bad := sorted({k for st in starts for k in candidates if not st[k] > 0}):
+            msg = f"Fold-changes need positive values of the candidates, not of {bad} (start values or random starts)"
+            raise ValueError(msg)
 
-    outcomes: dict[_Key, tuple[float, float, dict[str, float]] | None] = {}
-    shared_key, full_key = detector.shared(), detector.full()
-    structure = partial(_structure, candidates=candidate_list)
-
-    # 1. Shared model (multistart) and full model
-    shared_runs = dict(
-        parallelise(
-            _fit_task,
-            inputs=[
-                (i, (problem, structure(shared_key), st, f"shared-{i}"))
-                for i, st in enumerate(starts)
-            ],
-            parallel=parallel and (len(starts) > 1 or timeout is not None),
-            max_workers=max_workers,
-            timeout=timeout,
-            disable_tqdm=len(starts) == 1,
-            tqdm_desc="shared fits",
+        candidate_list = list(candidates)
+        detector = _Detector(
+            regularisation=regularisation,
+            candidates=candidate_list,
+            conditions=order,
+            reference=reference,
+            smoothing=smoothing,
+            l1_ratio=l1_ratio,
         )
-    )
-    shared_objectives = tuple(
-        math.inf if (r := shared_runs.get(i)) is None else r[0] + r[1]
-        for i in range(len(starts))
-    )
-    done = [r for r in shared_runs.values() if r is not None]
-    if not done:
-        msg = "The fit of the shared model (no condition-specific parameters) failed"
-        raise RuntimeError(msg)
-    outcomes[shared_key] = shared = min(done, key=lambda r: r[0] + r[1])
-    fc0 = dict.fromkeys(detector.fc_names(), 0.0)
-    start = shared[2] | fc0
-    full = problem.fit(structure(full_key), start, label="full")
-
-    scales = None
-    if regularisation == "adaptive":
-        if full is None:
-            msg = "The adaptive lasso needs a fit of the full model, which failed"
-            raise RuntimeError(msg)
-        floor = _ADAPTIVE_FLOOR * smoothing
-        scales = np.array(
-            [max(abs(full[2][k]), floor) ** -gamma for k in detector.fc_names()]
+        problem = _Problem(
+            settings=list(settings.values()),
+            sources=sources,
+            conditions=order,
+            theta=list(theta),
+            minimizer=pick_minimizer(parts, minimizer),
+            bounds=bounds,
+            penalties=collect_penalties(prior, penalty, list(theta)),
+            transform=transform,
+            max_fc=math.log(max_fold_change),
+            callback=callback,
+        )
+        n_data = sum(
+            int(np.isfinite(p.data.to_numpy(dtype=float)).sum()) for p in parts
         )
 
-    # 2. Regularisation path
-    if isinstance(lambdas, int):
-        gradient = problem.gradient(structure(full_key), start)[len(theta) :]
-        lambda_max = detector.lambda_max(gradient, scales)
-        if not (math.isfinite(lambda_max) and lambda_max > 0):
-            msg = f"Can't scale the penalty: maximal penalty strength {lambda_max}"
-            raise RuntimeError(msg)
-        grid = np.geomspace(_LAMBDA_MARGIN * lambda_max, lambda_max / 1e3, lambdas)
-    else:
-        grid = np.sort(np.asarray(lambdas, dtype=float))[::-1]
+        outcomes: dict[_Key, tuple[float, float, dict[str, float]] | None] = {}
+        shared_key, full_key = detector.shared(), detector.full()
+        structure = partial(_structure, candidates=candidate_list)
 
-    path_rows: list[dict[str, float]] = []
-    path_info: list[dict[str, Any]] = []
-    seen: dict[_Key, list[float]] = {}
-    first_values: dict[_Key, dict[str, float]] = {}
-    for i, lam in enumerate(grid):
-        l1 = detector.penalty(float(lam), scales)
-        res = problem.fit(structure(full_key), start, l1, label=f"path-{i}")
-        if res is None:
-            path_rows.append(dict.fromkeys(detector.fc_names(), math.nan))
-            path_info.append({"loss": math.inf, "penalty": math.nan, "structure": None})
-            continue
-        loss, _, values = res
-        start = values
-        key = detector.detect(values)
-        seen.setdefault(key, []).append(float(lam))
-        first_values.setdefault(key, values)
-        path_rows.append({k: values[k] for k in detector.fc_names()})
-        path_info.append(
-            {
-                "loss": loss,
-                "penalty": l1(np.array([values[k] for k in l1.names])),
-                "structure": _structure_id(structure(key)),
-            }
-        )
-
-    # 3. Unpenalised refits of all structures on the path. A failed fit of the
-    # full model is retried from the weakest penalty's solution
-    if full is not None:
-        outcomes[full_key] = full
-    elif full_key not in first_values:
-        first_values[full_key] = start
-    tasks = []
-    for key, values in first_values.items():
-        if key in outcomes:
-            continue
-        fc = {k: detector.fc(values, k) for k in candidate_list}
-        theta_values = {k: values[k] for k in theta}
-        tasks.append(
-            (
-                key,
-                (
-                    problem,
-                    structure(key),
-                    _start_for(key, candidate_list, theta_values, fc),
-                    f"refit-{_structure_id(structure(key))}",
-                ),
+        # 1. Shared model (multistart) and full model
+        shared_runs = dict(
+            parallelise(
+                _fit_task,
+                inputs=[
+                    (i, (problem, structure(shared_key), st, f"shared-{i}"))
+                    for i, st in enumerate(starts)
+                ],
+                parallel=parallel and (len(starts) > 1 or timeout is not None),
+                max_workers=max_workers,
+                timeout=timeout,
+                disable_tqdm=len(starts) == 1,
+                tqdm_desc="shared fits",
             )
         )
-    outcomes |= dict(
-        parallelise(
-            _fit_task,
-            inputs=tasks,
-            parallel=parallel and (len(tasks) > 1 or timeout is not None),
-            max_workers=max_workers,
-            timeout=timeout,
-            tqdm_desc="refits",
+        shared_objectives = tuple(
+            math.inf if (r := shared_runs.get(i)) is None else r[0] + r[1]
+            for i in range(len(starts))
         )
-    )
+        done = [r for r in shared_runs.values() if r is not None]
+        if not done:
+            msg = (
+                "The fit of the shared model (no condition-specific parameters) failed"
+            )
+            raise RuntimeError(msg)
+        outcomes[shared_key] = shared = min(done, key=lambda r: r[0] + r[1])
+        fc0 = dict.fromkeys(detector.fc_names(), 0.0)
+        start = shared[2] | fc0
+        full = problem.fit(structure(full_key), start, label="full")
 
-    fits: dict[str, ConditionFit] = {}
-    for key in [shared_key, *seen, full_key]:
-        s = structure(key)
-        sid = _structure_id(s)
-        if sid in fits:
-            continue
-        layout = problem.layout(s)
-        if (out := outcomes.get(key)) is None:
-            loss, pen = math.inf, 0.0
-            best = dict.fromkeys(layout.names, math.nan)
+        scales = None
+        if regularisation == "adaptive":
+            if full is None:
+                msg = "The adaptive lasso needs a fit of the full model, which failed"
+                raise RuntimeError(msg)
+            floor = _ADAPTIVE_FLOOR * smoothing
+            scales = np.array(
+                [max(abs(full[2][k]), floor) ** -gamma for k in detector.fc_names()]
+            )
+
+        # 2. Regularisation path
+        if isinstance(lambdas, int):
+            gradient = problem.gradient(structure(full_key), start)[len(theta) :]
+            lambda_max = detector.lambda_max(gradient, scales)
+            if not (math.isfinite(lambda_max) and lambda_max > 0):
+                msg = f"Can't scale the penalty: maximal penalty strength {lambda_max}"
+                raise RuntimeError(msg)
+            grid = np.geomspace(_LAMBDA_MARGIN * lambda_max, lambda_max / 1e3, lambdas)
         else:
-            loss, pen, best = out
-        fits[sid] = ConditionFit(
-            id=sid,
-            structure=s,
-            best_pars={k: float(best[k]) for k in layout.names},
-            parameters=layout.parameters(best),
-            n_data=n_data,
-            loss=float(loss),
-            penalty=float(pen),
-            lambdas=seen.get(key, []),
-            objectives=shared_objectives if key == shared_key else (loss + pen,),
+            grid = np.sort(np.asarray(lambdas, dtype=float))[::-1]
+
+        path_rows: list[dict[str, float]] = []
+        path_info: list[dict[str, Any]] = []
+        seen: dict[_Key, list[float]] = {}
+        first_values: dict[_Key, dict[str, float]] = {}
+        for i, lam in enumerate(grid):
+            l1 = detector.penalty(float(lam), scales)
+            res = problem.fit(structure(full_key), start, l1, label=f"path-{i}")
+            if res is None:
+                path_rows.append(dict.fromkeys(detector.fc_names(), math.nan))
+                path_info.append(
+                    {"loss": math.inf, "penalty": math.nan, "structure": None}
+                )
+                continue
+            loss, _, values = res
+            start = values
+            key = detector.detect(values)
+            seen.setdefault(key, []).append(float(lam))
+            first_values.setdefault(key, values)
+            path_rows.append({k: values[k] for k in detector.fc_names()})
+            path_info.append(
+                {
+                    "loss": loss,
+                    "penalty": l1(np.array([values[k] for k in l1.names])),
+                    "structure": _structure_id(structure(key)),
+                }
+            )
+
+        # 3. Unpenalised refits of all structures on the path. A failed fit of the
+        # full model is retried from the weakest penalty's solution
+        if full is not None:
+            outcomes[full_key] = full
+        elif full_key not in first_values:
+            first_values[full_key] = start
+        tasks = []
+        for key, values in first_values.items():
+            if key in outcomes:
+                continue
+            fc = {k: detector.fc(values, k) for k in candidate_list}
+            theta_values = {k: values[k] for k in theta}
+            tasks.append(
+                (
+                    key,
+                    (
+                        problem,
+                        structure(key),
+                        _start_for(key, candidate_list, theta_values, fc),
+                        f"refit-{_structure_id(structure(key))}",
+                    ),
+                )
+            )
+        outcomes |= dict(
+            parallelise(
+                _fit_task,
+                inputs=tasks,
+                parallel=parallel and (len(tasks) > 1 or timeout is not None),
+                max_workers=max_workers,
+                timeout=timeout,
+                tqdm_desc="refits",
+            )
         )
 
-    full_id = _structure_id(structure(full_key))
-    columns = pd.MultiIndex.from_tuples(
-        [(k, c) for k in candidate_list for c in detector.others],
-        names=["parameter", "condition"],
-    )
-    path = pd.DataFrame(
-        [[row[_fc_name(k, (c,))] for k, c in columns] for row in path_rows],
-        index=pd.Index(grid, name="lambda"),
-        columns=columns,
-    )
-    return ConditionSpecific(
-        path=path,
-        path_fits=pd.DataFrame(path_info, index=pd.Index(grid, name="lambda")),
-        fits=fits,
-        criterion=criterion,
-        best_id=_select(fits, full_id, criterion, significance),
-        full_id=full_id,
-        reference=reference,
-        conditions=order,
-        significance=significance,
-        _settings=settings,
-    )
+        fits: dict[str, ConditionFit] = {}
+        for key in [shared_key, *seen, full_key]:
+            s = structure(key)
+            sid = _structure_id(s)
+            if sid in fits:
+                continue
+            layout = problem.layout(s)
+            if (out := outcomes.get(key)) is None:
+                loss, pen = math.inf, 0.0
+                best = dict.fromkeys(layout.names, math.nan)
+            else:
+                loss, pen, best = out
+            fits[sid] = ConditionFit(
+                id=sid,
+                structure=s,
+                best_pars={k: float(best[k]) for k in layout.names},
+                parameters=layout.parameters(best),
+                n_data=n_data,
+                loss=float(loss),
+                penalty=float(pen),
+                lambdas=seen.get(key, []),
+                objectives=shared_objectives if key == shared_key else (loss + pen,),
+            )
+
+        full_id = _structure_id(structure(full_key))
+        columns = pd.MultiIndex.from_tuples(
+            [(k, c) for k in candidate_list for c in detector.others],
+            names=["parameter", "condition"],
+        )
+        path = pd.DataFrame(
+            [[row[_fc_name(k, (c,))] for k, c in columns] for row in path_rows],
+            index=pd.Index(grid, name="lambda"),
+            columns=columns,
+        )
+        return ConditionSpecific(
+            path=path,
+            path_fits=pd.DataFrame(path_info, index=pd.Index(grid, name="lambda")),
+            fits=fits,
+            criterion=criterion,
+            best_id=_select(fits, full_id, criterion, significance),
+            full_id=full_id,
+            reference=reference,
+            conditions=order,
+            significance=significance,
+            _settings=settings,
+        )

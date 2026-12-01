@@ -27,7 +27,7 @@ from mxlpy.fit._problem import (
 from mxlpy.fit.abstract import Condition, as_conditions
 from mxlpy.fit.callbacks import tagged
 from mxlpy.fit.penalties import Penalty, collect_penalties, fix_penalties
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 from mxlpy.runners import default_runner, precompile
 from mxlpy.select._criteria import (
     Criterion,
@@ -829,100 +829,101 @@ def run[M: AnyModel](
         >>> selection.best_model
 
     """
-    _check_args(data, loss_fn, n_starts, space.base, y0)
-    if criterion not in ("aic", "aicc", "bic", "lrt"):
-        msg = f"Unknown criterion {criterion!r}, use 'aic', 'aicc', 'bic' or 'lrt'"
-        raise ValueError(msg)
-    if method not in ("forward", "backward", "adaptive", "brute_force"):
-        msg = f"Unknown method {method!r}"
-        raise ValueError(msg)
-    if criterion == "lrt" and method == "brute_force":
-        msg = "Likelihood-ratio tests compare neighbours, use an information criterion for brute_force"
-        raise ValueError(msg)
-    if not 0 < significance < 1:
-        msg = f"significance has to be between 0 and 1, got {significance}"
-        raise ValueError(msg)
-    if not min_improvement >= 0:
-        msg = f"min_improvement can't be negative, got {min_improvement}"
-        raise ValueError(msg)
-    if max_candidates is not None and max_candidates < 1:
-        msg = f"max_candidates has to be positive, got {max_candidates}"
-        raise ValueError(msg)
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        _check_args(data, loss_fn, n_starts, space.base, y0)
+        if criterion not in ("aic", "aicc", "bic", "lrt"):
+            msg = f"Unknown criterion {criterion!r}, use 'aic', 'aicc', 'bic' or 'lrt'"
+            raise ValueError(msg)
+        if method not in ("forward", "backward", "adaptive", "brute_force"):
+            msg = f"Unknown method {method!r}"
+            raise ValueError(msg)
+        if criterion == "lrt" and method == "brute_force":
+            msg = "Likelihood-ratio tests compare neighbours, use an information criterion for brute_force"
+            raise ValueError(msg)
+        if not 0 < significance < 1:
+            msg = f"significance has to be between 0 and 1, got {significance}"
+            raise ValueError(msg)
+        if not min_improvement >= 0:
+            msg = f"min_improvement can't be negative, got {min_improvement}"
+            raise ValueError(msg)
+        if max_candidates is not None and max_candidates < 1:
+            msg = f"max_candidates has to be positive, got {max_candidates}"
+            raise ValueError(msg)
 
-    fitter = _Fitter(
-        data=data,
-        p0=p0,
-        loss_fn=loss_fn,
-        minimizer=minimizer,
-        n_starts=n_starts,
-        y0=y0,
-        protocol=protocol,
-        runner=runner,
-        bounds={} if bounds is None else dict(bounds),
-        prior=prior,
-        penalty=_penalties(penalty),
-        transform=transform,
-        postprocess_fn=postprocess_fn,
-        seed=seed,
-        parallel=parallel,
-        max_workers=max_workers,
-        timeout=timeout,
-        callback=callback,
-    )
-    fitter.check_names(
-        [space.build([])[0], *(space.build([k])[0] for k in space.names)]
-    )
-    fits: dict[str, CandidateFit[M]] = {}
-    if reuse is not None:
-        if any(c.n_data != fitter.n_data for c in reuse.candidates.values()):
-            msg = "reuse has to be a selection on the same data"
-            raise ValueError(msg)
-        fits = dict(reuse.candidates)
-    search = _Search(
-        space=space,
-        fitter=fitter,
-        criterion=criterion,
-        significance=significance,
-        min_improvement=min_improvement,
-        max_candidates=max_candidates,
-        fits=fits,
-    )
+        fitter = _Fitter(
+            data=data,
+            p0=p0,
+            loss_fn=loss_fn,
+            minimizer=minimizer,
+            n_starts=n_starts,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds={} if bounds is None else dict(bounds),
+            prior=prior,
+            penalty=_penalties(penalty),
+            transform=transform,
+            postprocess_fn=postprocess_fn,
+            seed=seed,
+            parallel=parallel,
+            max_workers=max_workers,
+            timeout=timeout,
+            callback=callback,
+        )
+        fitter.check_names(
+            [space.build([])[0], *(space.build([k])[0] for k in space.names)]
+        )
+        fits: dict[str, CandidateFit[M]] = {}
+        if reuse is not None:
+            if any(c.n_data != fitter.n_data for c in reuse.candidates.values()):
+                msg = "reuse has to be a selection on the same data"
+                raise ValueError(msg)
+            fits = dict(reuse.candidates)
+        search = _Search(
+            space=space,
+            fitter=fitter,
+            criterion=criterion,
+            significance=significance,
+            min_improvement=min_improvement,
+            max_candidates=max_candidates,
+            fits=fits,
+        )
 
-    if method == "brute_force":
-        candidates = space.candidates()
-        if search.evaluate(candidates, None) is None:
-            msg = f"brute_force needs {len(candidates)} candidates, more than max_candidates"
-            raise ValueError(msg)
-        name = cast("InformationCriterion", criterion)
-        ids = [space.id(c) for c in candidates]
-        best_id = min(ids, key=lambda k: fits[k].criterion(name))
-        path, complete = [best_id], True
-    else:
-        if start is None:
-            start = space.names if method == "backward" else ()
-        on = frozenset(start)
-        if not space.is_allowed(on):
-            msg = f"The start model {space.id(on)!r} isn't allowed"
-            raise ValueError(msg)
-        path, complete = search.run(on, method)
-        if not path:
-            msg = "max_candidates is too small to fit the start model"
-            raise ValueError(msg)
-        best_id = path[-1]
-        if not complete:
-            warnings.warn(
-                "The search stopped at max_candidates before converging",
-                stacklevel=2,
-            )
-    return Selection(
-        candidates=fits,
-        criterion=criterion,
-        best_id=best_id,
-        path=path,
-        complete=complete,
-        switches=space.names,
-        significance=significance,
-    )
+        if method == "brute_force":
+            candidates = space.candidates()
+            if search.evaluate(candidates, None) is None:
+                msg = f"brute_force needs {len(candidates)} candidates, more than max_candidates"
+                raise ValueError(msg)
+            name = cast("InformationCriterion", criterion)
+            ids = [space.id(c) for c in candidates]
+            best_id = min(ids, key=lambda k: fits[k].criterion(name))
+            path, complete = [best_id], True
+        else:
+            if start is None:
+                start = space.names if method == "backward" else ()
+            on = frozenset(start)
+            if not space.is_allowed(on):
+                msg = f"The start model {space.id(on)!r} isn't allowed"
+                raise ValueError(msg)
+            path, complete = search.run(on, method)
+            if not path:
+                msg = "max_candidates is too small to fit the start model"
+                raise ValueError(msg)
+            best_id = path[-1]
+            if not complete:
+                warnings.warn(
+                    "The search stopped at max_candidates before converging",
+                    stacklevel=2,
+                )
+        return Selection(
+            candidates=fits,
+            criterion=criterion,
+            best_id=best_id,
+            path=path,
+            complete=complete,
+            switches=space.names,
+            significance=significance,
+        )
 
 
 def compare[M: AnyModel](

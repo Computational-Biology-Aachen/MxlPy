@@ -27,7 +27,7 @@ from mxlpy.fit._problem import (
     setup_problem,
     start_values,
 )
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -671,96 +671,99 @@ def profile_likelihood(
         >>> plot.profile_likelihood(profiles)
 
     """
-    start = start_values(parameters)
-    names = list(start) if names is None else list(names)
-    if unknown := sorted(set(names) - set(start)):
-        msg = f"Profiled parameters have to be fitted ones, not {unknown}"
-        raise ValueError(msg)
-    if max_steps < 1:
-        msg = f"max_steps has to be positive, got {max_steps}"
-        raise ValueError(msg)
-    if threshold is None:
-        threshold = likelihood_threshold(
-            condition_losses(data, loss_fn), alpha, "Confidence thresholds"
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        start = start_values(parameters)
+        names = list(start) if names is None else list(names)
+        if unknown := sorted(set(names) - set(start)):
+            msg = f"Profiled parameters have to be fitted ones, not {unknown}"
+            raise ValueError(msg)
+        if max_steps < 1:
+            msg = f"max_steps has to be positive, got {max_steps}"
+            raise ValueError(msg)
+        if threshold is None:
+            threshold = likelihood_threshold(
+                condition_losses(data, loss_fn), alpha, "Confidence thresholds"
+            )
+            used_alpha: float | None = alpha
+        else:
+            threshold = check_threshold(threshold)
+            used_alpha = None
+        problem = setup_problem(
+            model,
+            data,
+            start,
+            loss_fn=loss_fn,
+            minimizer=minimizer,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            transform=transform,
+            postprocess_fn=postprocess_fn,
+            standard_scale=standard_scale,
+            callback=callback,
         )
-        used_alpha: float | None = alpha
-    else:
-        threshold = check_threshold(threshold)
-        used_alpha = None
-    problem = setup_problem(
-        model,
-        data,
-        start,
-        loss_fn=loss_fn,
-        minimizer=minimizer,
-        y0=y0,
-        protocol=protocol,
-        runner=runner,
-        bounds=bounds,
-        prior=prior,
-        penalty=penalty,
-        transform=transform,
-        postprocess_fn=postprocess_fn,
-        standard_scale=standard_scale,
-        callback=callback,
-    )
-    log = _log_names(start, transform)
-    objective, start = refit(problem, start)
+        log = _log_names(start, transform)
+        objective, start = refit(problem, start)
 
-    coordinates = coordinates_of(names, start, problem, log)
-    tasks = [((k, d), (k, d)) for k in names for d in (-1, 1)]
-    walks = dict(
-        parallelise(
-            partial(
-                walk,
-                problem=problem,
-                optimum=start,
-                objective=objective,
+        coordinates = coordinates_of(names, start, problem, log)
+        tasks = [((k, d), (k, d)) for k in names for d in (-1, 1)]
+        walks = dict(
+            parallelise(
+                partial(
+                    walk,
+                    problem=problem,
+                    optimum=start,
+                    objective=objective,
+                    threshold=threshold,
+                    coordinates=coordinates,
+                    max_steps=max_steps,
+                ),
+                inputs=tasks,
+                parallel=parallel,
+                max_workers=max_workers,
+                tqdm_desc="profiles",
+            )
+        )
+
+        profiles = {}
+        best_delta, better = -BETTER_OPTIMUM * threshold, None
+        for k in names:
+            lower, lower_status = walks[(k, -1)]
+            upper, upper_status = walks[(k, 1)]
+            points = sorted(
+                [*lower, (start[k], 0.0, start), *upper], key=lambda p: p[0]
+            )
+            index = pd.Index([p[0] for p in points], name=k)
+            profiles[k] = Profile(
+                name=k,
+                value=start[k],
+                log=k in log,
                 threshold=threshold,
-                coordinates=coordinates,
-                max_steps=max_steps,
-            ),
-            inputs=tasks,
-            parallel=parallel,
-            max_workers=max_workers,
-            tqdm_desc="profiles",
-        )
-    )
-
-    profiles = {}
-    best_delta, better = -BETTER_OPTIMUM * threshold, None
-    for k in names:
-        lower, lower_status = walks[(k, -1)]
-        upper, upper_status = walks[(k, 1)]
-        points = sorted([*lower, (start[k], 0.0, start), *upper], key=lambda p: p[0])
-        index = pd.Index([p[0] for p in points], name=k)
-        profiles[k] = Profile(
-            name=k,
-            value=start[k],
-            log=k in log,
+                delta=pd.Series([p[1] for p in points], index=index, name="delta"),
+                parameters=pd.DataFrame(
+                    [p[2] for p in points], index=index, columns=list(start)
+                ),
+                lower_status=lower_status,
+                upper_status=upper_status,
+            )
+            for _, delta, pars in points:
+                if delta < best_delta:
+                    best_delta, better = delta, pars
+        if better is not None:
+            warnings.warn(
+                "A profile found a better fit than the optimum, which is a local "
+                "optimum. Refit from ProfileLikelihood.better_optimum and profile again",
+                stacklevel=2,
+            )
+        return ProfileLikelihood(
+            profiles=profiles,
+            optimum=start,
+            objective=objective,
             threshold=threshold,
-            delta=pd.Series([p[1] for p in points], index=index, name="delta"),
-            parameters=pd.DataFrame(
-                [p[2] for p in points], index=index, columns=list(start)
-            ),
-            lower_status=lower_status,
-            upper_status=upper_status,
+            alpha=used_alpha,
+            log_parameters=sorted(log),
+            better_optimum=better,
         )
-        for _, delta, pars in points:
-            if delta < best_delta:
-                best_delta, better = delta, pars
-    if better is not None:
-        warnings.warn(
-            "A profile found a better fit than the optimum, which is a local "
-            "optimum. Refit from ProfileLikelihood.better_optimum and profile again",
-            stacklevel=2,
-        )
-    return ProfileLikelihood(
-        profiles=profiles,
-        optimum=start,
-        objective=objective,
-        threshold=threshold,
-        alpha=used_alpha,
-        log_parameters=sorted(log),
-        better_optimum=better,
-    )

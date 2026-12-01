@@ -26,7 +26,7 @@ from mxlpy.fit._gradient import GradientResidual
 from mxlpy.fit._problem import _Problem, setup_problem
 from mxlpy.fit.abstract import as_conditions
 from mxlpy.fit.losses import GaussianNll, NoiseLike
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _check_cancelled, parallelise
 from mxlpy.types import Array, Result
 
 if TYPE_CHECKING:
@@ -425,6 +425,7 @@ class _Posterior:
 
     def __call__(self, z: Array) -> float:
         """Log posterior of the natural parameters, plus the log-transform's Jacobian."""
+        _check_cancelled()
         z = np.asarray(z, dtype=float)
         theta = self.to_natural(z)
         if not np.isfinite(lp := self.log_prior(theta)):

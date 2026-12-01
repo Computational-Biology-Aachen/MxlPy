@@ -26,7 +26,7 @@ from mxlpy.fit._problem import (
     setup_problem,
     start_values,
 )
-from mxlpy.parallel import parallelise
+from mxlpy.parallel import _pool_scope, parallelise
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -516,113 +516,114 @@ def identifiability_test(
         >>> test.displacement
 
     """
-    if not (math.isfinite(radius) and radius > 0):
-        msg = f"radius has to be positive, got {radius}"
-        raise ValueError(msg)
-    if n_starts < 1:
-        msg = f"n_starts has to be positive, got {n_starts}"
-        raise ValueError(msg)
-    if not 0 < min_displacement <= 1:
-        msg = f"min_displacement has to be in (0, 1], got {min_displacement}"
-        raise ValueError(msg)
-    if threshold is not None:
-        threshold = check_threshold(threshold)
-    elif is_likelihood(condition_losses(data, loss_fn)):
-        threshold = likelihood_threshold(
-            condition_losses(data, loss_fn), alpha, "Thresholds from alpha"
-        )
-    elif not (math.isfinite(threshold_rtol) and threshold_rtol > 0):
-        msg = f"threshold_rtol has to be positive, got {threshold_rtol}"
-        raise ValueError(msg)
-    start = start_values(parameters)
-    problem = setup_problem(
-        model,
-        data,
-        start,
-        loss_fn=loss_fn,
-        minimizer=minimizer,
-        y0=y0,
-        protocol=protocol,
-        runner=runner,
-        bounds=bounds,
-        prior=prior,
-        penalty=penalty,
-        transform=transform,
-        postprocess_fn=postprocess_fn,
-        standard_scale=standard_scale,
-        callback=callback,
-    )
-    log = _log_names(start, transform)
-    objective, start = refit(problem, start)
-    if threshold is None:
-        threshold = threshold_rtol * abs(objective)
-        if not threshold > _MIN_THRESHOLD:
-            msg = (
-                f"The objective at the optimum ({objective:.3g}) is too small for a "
-                "relative threshold (noise-free data?), pass threshold="
-            )
+    with _pool_scope(parallel=parallel, max_workers=max_workers):
+        if not (math.isfinite(radius) and radius > 0):
+            msg = f"radius has to be positive, got {radius}"
             raise ValueError(msg)
-
-    rng = np.random.default_rng(seed)
-    rounds: list[PullingRound] = []
-    fixed: list[str] = []
-    while len(fixed) < len(start):
-        rnd = _round(
-            problem,
-            optimum=start,
-            objective=objective,
-            fixed=fixed,
-            log=log,
-            radius=radius,
-            threshold=threshold,
-            min_displacement=min_displacement,
-            n_starts=n_starts,
-            rng=rng,
-            parallel=parallel,
-            max_workers=max_workers,
+        if n_starts < 1:
+            msg = f"n_starts has to be positive, got {n_starts}"
+            raise ValueError(msg)
+        if not 0 < min_displacement <= 1:
+            msg = f"min_displacement has to be in (0, 1], got {min_displacement}"
+            raise ValueError(msg)
+        if threshold is not None:
+            threshold = check_threshold(threshold)
+        elif is_likelihood(condition_losses(data, loss_fn)):
+            threshold = likelihood_threshold(
+                condition_losses(data, loss_fn), alpha, "Thresholds from alpha"
+            )
+        elif not (math.isfinite(threshold_rtol) and threshold_rtol > 0):
+            msg = f"threshold_rtol has to be positive, got {threshold_rtol}"
+            raise ValueError(msg)
+        start = start_values(parameters)
+        problem = setup_problem(
+            model,
+            data,
+            start,
+            loss_fn=loss_fn,
+            minimizer=minimizer,
+            y0=y0,
+            protocol=protocol,
+            runner=runner,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            transform=transform,
+            postprocess_fn=postprocess_fn,
+            standard_scale=standard_scale,
+            callback=callback,
         )
-        if rnd.n_failed == n_starts:
-            if not rounds:
-                msg = "All pulled fits failed"
+        log = _log_names(start, transform)
+        objective, start = refit(problem, start)
+        if threshold is None:
+            threshold = threshold_rtol * abs(objective)
+            if not threshold > _MIN_THRESHOLD:
+                msg = (
+                    f"The objective at the optimum ({objective:.3g}) is too small for a "
+                    "relative threshold (noise-free data?), pass threshold="
+                )
                 raise ValueError(msg)
+
+        rng = np.random.default_rng(seed)
+        rounds: list[PullingRound] = []
+        fixed: list[str] = []
+        while len(fixed) < len(start):
+            rnd = _round(
+                problem,
+                optimum=start,
+                objective=objective,
+                fixed=fixed,
+                log=log,
+                radius=radius,
+                threshold=threshold,
+                min_displacement=min_displacement,
+                n_starts=n_starts,
+                rng=rng,
+                parallel=parallel,
+                max_workers=max_workers,
+            )
+            if rnd.n_failed == n_starts:
+                if not rounds:
+                    msg = "All pulled fits failed"
+                    raise ValueError(msg)
+                warnings.warn(
+                    f"All pulled fits failed with {fixed} fixed, stopping the recursion",
+                    stacklevel=2,
+                )
+                break
+            rounds.append(rnd)
+            if rnd.is_identifiable or not recursive:
+                break
+            fixed = [*fixed, str(rnd.max_displacement.index[0])]
+
+        if (last := rounds[-1]).is_identifiable and last.n_blocked:
             warnings.warn(
-                f"All pulled fits failed with {fixed} fixed, stopping the recursion",
+                f"{last.n_blocked} pulled fits stayed short of the radius without "
+                "exceeding the threshold, usually because of bounds, so the test is "
+                "inconclusive for the directions they moved in",
                 stacklevel=2,
             )
-            break
-        rounds.append(rnd)
-        if rnd.is_identifiable or not recursive:
-            break
-        fixed = [*fixed, str(rnd.max_displacement.index[0])]
-
-    if (last := rounds[-1]).is_identifiable and last.n_blocked:
-        warnings.warn(
-            f"{last.n_blocked} pulled fits stayed short of the radius without "
-            "exceeding the threshold, usually because of bounds, so the test is "
-            "inconclusive for the directions they moved in",
-            stacklevel=2,
+        better, best_delta = None, -BETTER_OPTIMUM * threshold
+        for rnd in rounds:
+            deltas = rnd.fits["delta"].to_numpy(dtype=float)
+            for i, delta in zip(rnd.fits.index, deltas, strict=True):
+                if delta < best_delta:
+                    best_delta = float(delta)
+                    better = {k: float(v) for k, v in rnd.parameters.loc[i].items()}
+        if better is not None:
+            warnings.warn(
+                "A pulled fit found a better fit than the optimum, which is a local "
+                "optimum. Refit from IdentifiabilityTest.better_optimum and test again",
+                stacklevel=2,
+            )
+        return IdentifiabilityTest(
+            rounds=rounds,
+            optimum=start,
+            objective=objective,
+            threshold=threshold,
+            radius=radius,
+            min_displacement=min_displacement,
+            log_parameters=sorted(log),
+            fixed=fixed if recursive else [],
+            better_optimum=better,
         )
-    better, best_delta = None, -BETTER_OPTIMUM * threshold
-    for rnd in rounds:
-        deltas = rnd.fits["delta"].to_numpy(dtype=float)
-        for i, delta in zip(rnd.fits.index, deltas, strict=True):
-            if delta < best_delta:
-                best_delta = float(delta)
-                better = {k: float(v) for k, v in rnd.parameters.loc[i].items()}
-    if better is not None:
-        warnings.warn(
-            "A pulled fit found a better fit than the optimum, which is a local "
-            "optimum. Refit from IdentifiabilityTest.better_optimum and test again",
-            stacklevel=2,
-        )
-    return IdentifiabilityTest(
-        rounds=rounds,
-        optimum=start,
-        objective=objective,
-        threshold=threshold,
-        radius=radius,
-        min_displacement=min_displacement,
-        log_parameters=sorted(log),
-        fixed=fixed if recursive else [],
-        better_optimum=better,
-    )
