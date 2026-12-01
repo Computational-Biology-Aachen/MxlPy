@@ -503,3 +503,82 @@ def test_old_pickles_and_lab_configs() -> None:
     assert restored.noise == 0.1
     config = LabConfig.from_dict({"sigma": {"a": 0.1}})
     assert config.noise == {"a": 0.1}
+
+
+def _time_course_data() -> tuple[pd.DataFrame, pd.DataFrame]:
+    rng = np.random.default_rng(3)
+    t = np.linspace(0.0, 5.0, 20)
+    pred = pd.DataFrame({"x": 2.0 * np.exp(-0.7 * t), "y": 1.0 + t}, index=t)
+    data = pred + rng.normal(scale=0.1, size=pred.shape)
+    data.iloc[3, 1] = np.nan
+    return pred, data
+
+
+def test_chi2_of_constant_noise_is_twice_the_nll() -> None:
+    pred, data = _time_course_data()
+    for sigma in (0.1, pd.Series({"x": 0.05, "y": 0.2})):
+        noise = as_noise(sigma)
+        z = noise.standardized_residuals(pred, data)
+        gof = fit.chi2_test(z, n_parameters=2)
+        assert gof.chi2 == pytest.approx(2 * fit.GaussianNll(sigma)(pred, data))
+        assert gof.dof == int(np.isfinite(data.to_numpy()).sum()) - 2
+
+
+def test_chi2_of_relative_noise_is_calibrated() -> None:
+    rng = np.random.default_rng(0)
+    t = np.linspace(0.1, 5.0, 30)
+    pred = pd.DataFrame({"x": 2.0 * np.exp(-0.7 * t), "y": 1.0 + t**2}, index=t)
+    noise = fit.Noise(absolute=0.01, relative=0.2)
+    sigma = noise.sigma(pred).to_numpy()
+    ratios, p_values = [], []
+    for _ in range(400):
+        data = pred + rng.normal(size=pred.shape) * sigma
+        gof = fit.chi2_test(noise.standardized_residuals(pred, data), 0)
+        ratios.append(gof.chi2 / gof.dof)
+        p_values.append(gof.p_value)
+    assert np.mean(ratios) == pytest.approx(1.0, abs=0.02)
+    assert stats.kstest(p_values, "uniform").pvalue > 0.01
+    # 2·nll includes the log sigma terms, so it's far from χ²
+    nll = fit.GaussianNll(noise)(pred, data)
+    assert 2 * nll / gof.dof > 1.5 or 2 * nll / gof.dof < 0.5
+
+
+def test_standardized_residuals_skip_censored_entries() -> None:
+    pred = pd.DataFrame({"x": [0.01, 0.5, 1.0, 2.0]}, index=[0.0, 1.0, 2.0, 3.0])
+    data = pd.DataFrame({"x": [0.02, 0.6, np.nan, 2.5]}, index=pred.index)
+    noise = fit.Noise(0.1, lower_limit=0.05, upper_limit=2.2)
+    z = noise.standardized_residuals(pred, data)
+    assert isinstance(z, pd.DataFrame)
+    assert z.index.equals(data.index)
+    np.testing.assert_allclose(
+        z["x"].to_numpy(), [np.nan, 1.0, np.nan, np.nan], equal_nan=True
+    )
+    gof = fit.chi2_test(z, 0)
+    assert gof.chi2 == pytest.approx(1.0)
+    assert gof.dof == 1
+
+
+def test_standardized_residuals_align_by_label() -> None:
+    pred = pd.DataFrame({"y": [1.0, 2.0], "x": [3.0, 4.0]}, index=[1.0, 0.0])
+    data = pd.DataFrame({"x": [4.5, 3.0, 3.2]}, index=[0.0, 1.0, 1.0])
+    z = fit.Noise(0.5).standardized_residuals(pred, data)
+    np.testing.assert_allclose(z["x"].to_numpy(), [1.0, 0.0, 0.4])
+    steady = fit.Noise(0.5).standardized_residuals(
+        pd.Series({"x": 1.0, "y": 2.0}), pd.Series({"x": 1.5})
+    )
+    assert isinstance(steady, pd.Series)
+    assert steady["x"] == pytest.approx(1.0)
+
+
+def test_chi2_sums_over_data_sets() -> None:
+    pred, data = _time_course_data()
+    noise = fit.Noise(0.1)
+    z = noise.standardized_residuals(pred, data)
+    joint = fit.chi2_test({"a": z, "b": z.iloc[:5]}, n_parameters=3)
+    expected = float(
+        np.nansum(z.to_numpy() ** 2) + np.nansum(z.iloc[:5].to_numpy() ** 2)
+    )
+    n = int(np.isfinite(z.to_numpy()).sum() + np.isfinite(z.iloc[:5].to_numpy()).sum())
+    assert joint.chi2 == pytest.approx(expected)
+    assert joint.dof == n - 3
+    assert joint.p_value == pytest.approx(stats.chi2.sf(expected, n - 3))

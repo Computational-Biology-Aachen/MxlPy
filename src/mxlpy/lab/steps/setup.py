@@ -17,7 +17,7 @@ import pandas as pd
 
 from mxlpy import fns, mca
 from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy.fit.diagnostics import chi2_test, estimate_sigma
+from mxlpy.fit.diagnostics import estimate_sigma
 from mxlpy.fit.losses import Noise
 from mxlpy.lab._core import (
     Current,
@@ -25,6 +25,8 @@ from mxlpy.lab._core import (
     Observable,
     Option,
     StepResult,
+    goodness_of_fit,
+    residuals_of,
     simulate_conditions,
 )
 from mxlpy.runners import default_runner
@@ -330,9 +332,7 @@ def run(state: LabState) -> StepResult:
         t_sens = math.nan
     state.runtime.seed(t_sim, t_sens, len(candidates))
 
-    nominal = problem.fit_result(deepcopy(problem.model), dict(current.estimates), {})
-    nll = math.inf if nominal is None else nominal.loss
-    gof = chi2_test(nll, current.n_data, 0)
+    gof = goodness_of_fit(current, residuals_of(current, predictions), 0)
 
     sigma_table = {
         name: (

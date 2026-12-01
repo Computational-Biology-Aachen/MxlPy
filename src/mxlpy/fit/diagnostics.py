@@ -3,7 +3,7 @@
 """Fit diagnostics: measurement noise, goodness of fit and residual whiteness.
 
 - `estimate_sigma`: noise per observable from replicates or neighbouring points
-- `chi2_test`: χ² goodness of fit of a Gaussian negative log-likelihood
+- `chi2_test`: χ² goodness of fit from standardized (Pearson) residuals
 - `check_residuals`: runs and Ljung-Box tests per data set and observable
   (structured residuals point to missing dynamics)
 """
@@ -19,6 +19,8 @@ import pandas as pd
 from scipy import stats
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mxlpy.types import Array
 
 __all__ = [
@@ -131,10 +133,9 @@ class GoodnessOfFit:
     Attributes
     ----------
     chi2
-        Sum of squared noise-weighted residuals, twice the negative
-        log-likelihood
+        Sum of squared standardized (noise-weighted) residuals
     dof
-        Degrees of freedom, data points minus estimated parameters
+        Degrees of freedom, compared data points minus estimated parameters
     p_value
         Probability of a χ² at least this large if the model is right
 
@@ -149,15 +150,39 @@ class GoodnessOfFit:
         return self.p_value >= significance
 
 
-def chi2_test(nll: float, n_data: int, n_parameters: int) -> GoodnessOfFit:
-    """χ² test of a Gaussian negative log-likelihood `nll` (half the χ²).
+def chi2_test(
+    standardized: pd.Series | pd.DataFrame | Mapping[str, pd.Series | pd.DataFrame],
+    n_parameters: int,
+) -> GoodnessOfFit:
+    """χ² test of standardized residuals of a maximum-likelihood fit.
 
-    Only meaningful for constant noise without censored data: with a
-    relative noise part or detection limits, `fit.GaussianNll` also contains
-    `log sigma` and censoring terms, so twice it isn't χ²-distributed.
+    χ² is the sum of squares of the finite standardized (Pearson) residuals
+    (y - ŷ)/sigma(ŷ) of all data sets, e.g. from
+    `fit.Noise.standardized_residuals`, with as many degrees of freedom as
+    there are finite entries minus `n_parameters` (at least one). As sigma
+    is evaluated on the prediction and censored entries are left out (NaN),
+    it also holds for relative noise and detection limits. For constant
+    noise without censoring χ² is twice the `fit.GaussianNll`.
+
+    Parameters
+    ----------
+    standardized
+        Standardized residuals, or a mapping of them by data set
+    n_parameters
+        Number of estimated parameters
+
     """
-    chi2 = 2 * nll
-    dof = max(n_data - n_parameters, 1)
+    frames = (
+        [standardized]
+        if isinstance(standardized, (pd.Series, pd.DataFrame))
+        else list(standardized.values())
+    )
+    values = np.concatenate(
+        [np.asarray(f.to_numpy(dtype=float)).ravel() for f in frames] or [np.empty(0)]
+    )
+    compared = values[np.isfinite(values)]
+    chi2 = float(np.sum(np.square(compared)))
+    dof = max(compared.size - n_parameters, 1)
     p_value = float(stats.chi2.sf(chi2, dof)) if math.isfinite(chi2) else 0.0
     return GoodnessOfFit(chi2=float(chi2), dof=dof, p_value=p_value)
 

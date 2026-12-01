@@ -90,7 +90,8 @@ def test_residual_tests() -> None:
     )
     assert not check.passed
     assert list(check.flagged.index) == [("d", "s")]
-    gof = diagnostics.chi2_test(nll=50.0, n_data=100, n_parameters=2)
+    standardized = pd.DataFrame({"x": np.full(100, 1.0)})
+    gof = diagnostics.chi2_test(standardized, n_parameters=2)
     assert gof.chi2 == 100.0
     assert gof.dof == 98
     assert gof.passed(0.05)
@@ -199,6 +200,9 @@ def test_lab_runs_to_the_fit(tmp_path: Path, two_sets: dict) -> None:
     assert res.proposal["next"] == "identifiability"
     assert res.summary["estimates"]["scale_y_au"] == pytest.approx(5.0, rel=0.05)
     assert run.decisions()["parameters"]["source"] == "implicit"
+    # constant noise: χ² of the standardized residuals is twice the NLL
+    joint = res.summary["joint"]
+    assert joint["chi2"] == pytest.approx(2 * joint["nll"])
     assert {e.kind for e in events} >= {"started", "progress", "finished"}
     assert all(e.step in {"setup", "parameters", "fit"} for e in events)
 

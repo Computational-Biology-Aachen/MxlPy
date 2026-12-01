@@ -17,6 +17,8 @@ from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit._problem import _Problem, setup_problem
 from mxlpy.fit.callbacks import JsonlCallback
+from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
+from mxlpy.fit.losses import NoiseLike, as_noise
 from mxlpy.fit.residuals import predicted
 from mxlpy.simulator import Simulator
 
@@ -644,6 +646,25 @@ def residuals_of(
         aligned.index = data.index
         out[name] = data - aligned
     return out
+
+
+def goodness_of_fit(
+    current: Current, residuals: Mapping[str, pd.DataFrame], n_parameters: int
+) -> GoodnessOfFit:
+    """χ² test of the standardized residuals of every data set (from `residuals_of`).
+
+    χ² is infinite if a data set has no residuals (its simulation failed).
+    """
+    if set(current.conditions) - set(residuals):
+        dof = max(current.n_data - n_parameters, 1)
+        return GoodnessOfFit(chi2=math.inf, dof=dof, p_value=0.0)
+    standardized = {}
+    for name, res in residuals.items():
+        cond = current.conditions[name]
+        data = cast(pd.DataFrame, cond.data)
+        noise = as_noise(cast(NoiseLike, cond.noise))
+        standardized[name] = noise.standardized_residuals(data - res, data)
+    return chi2_test(standardized, n_parameters)
 
 
 def nrmse(current: Current, residuals: Mapping[str, pd.DataFrame]) -> pd.DataFrame:

@@ -14,12 +14,13 @@ import pandas as pd
 
 from mxlpy import fit, select
 from mxlpy.fit.callbacks import tagged
-from mxlpy.fit.diagnostics import ResidualCheck, check_residuals, chi2_test
+from mxlpy.fit.diagnostics import ResidualCheck, check_residuals
 from mxlpy.lab._core import (
     Current,
     LabState,
     Option,
     StepResult,
+    goodness_of_fit,
     nrmse,
     residuals_of,
     safe_name,
@@ -103,7 +104,7 @@ class Evaluation:
             data = cast(pd.DataFrame, cond.data)
             nll += cond.loss(None)(data - res, data)
         self.nll = float(nll)
-        self.gof = chi2_test(self.nll, current.n_data, len(estimates))
+        self.gof = goodness_of_fit(current, self.residuals, len(estimates))
         self.check: ResidualCheck = check_residuals(self.residuals, config.significance)
         self.nrmse = nrmse(current, self.residuals)
         self.significance = config.significance
