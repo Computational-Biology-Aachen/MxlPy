@@ -32,6 +32,7 @@ from mxlpy.fit.residuals import _apply_updates
 from mxlpy.integrators._native import differentiate
 from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
+from mxlpy.parallel import _check_cancelled
 from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import FitFailure, Result
 
@@ -117,9 +118,9 @@ def _check_tangents(
     """
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
         central_differences,
-        check_states,
         derivatives_agree,
     )
+    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
 
     rng = np.random.default_rng(0)
     n, m = low.n, len(theta)
@@ -163,9 +164,9 @@ def _check_gradients(
     """
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
         central_differences,
-        check_states,
         derivatives_agree,
     )
+    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
 
     m = len(theta)
     t = np.zeros(1)
@@ -475,6 +476,7 @@ def _run(
         try:
             info, used = _OUT_OF_EVALUATIONS, 0
             while info == _OUT_OF_EVALUATIONS and used < max_nfev:
+                _check_cancelled()
                 info = lib.mxn_fit_chunk(min(_MAXFEV_CHUNK, max_nfev - used))
                 used += _MAXFEV_CHUNK
             out = (ct.c_double * len(p.pars))()

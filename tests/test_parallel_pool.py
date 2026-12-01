@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
 import sys
 import textwrap
@@ -42,6 +41,23 @@ def _sleep(seconds: float) -> float:
 
 
 def _alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # os.kill(pid, 0) would terminate the process on Windows
+        import ctypes  # noqa: PLC0415
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        query_limited_information, still_active = 0x1000, 259
+        handle = kernel32.OpenProcess(query_limited_information, False, pid)  # noqa: FBT003
+        if not handle:
+            # Only an unknown pid means the process is gone, not e.g. access denied
+            error_invalid_parameter = 87
+            return kernel32.GetLastError() != error_invalid_parameter
+        try:
+            code = ctypes.c_ulong()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -189,9 +205,8 @@ def test_cancel_stops_a_fit_at_its_next_evaluation() -> None:
     assert res.unwrap_or_err().best_pars["k"] == pytest.approx(0.5, rel=1e-3)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
 def test_workers_die_with_a_killed_parent(tmp_path: Path) -> None:
-    """SIGKILL the parent (like the OOM killer): no worker survives it."""
+    """Kill the parent (SIGKILL, like the OOM killer): no worker survives it."""
     pids = tmp_path / "pids"
     script = textwrap.dedent(
         f"""
@@ -204,7 +219,8 @@ def test_workers_die_with_a_killed_parent(tmp_path: Path) -> None:
             time.sleep(60)
 
         print("ready", flush=True)
-        parallelise_keyless(work, range(3), max_workers=3, disable_tqdm=True)
+        if __name__ == "__main__":
+            parallelise_keyless(work, range(3), max_workers=3, disable_tqdm=True)
         """
     )
     proc = subprocess.Popen(  # noqa: S603
@@ -218,7 +234,7 @@ def test_workers_die_with_a_killed_parent(tmp_path: Path) -> None:
             time.sleep(0.1)
         workers = [int(p) for p in pids.read_text().split()]
         assert len(workers) == 3
-        os.kill(proc.pid, signal.SIGKILL)
+        proc.kill()  # SIGKILL, TerminateProcess on Windows
         proc.wait(10)
         assert _wait_dead(workers, 10) == []
     finally:

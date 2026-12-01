@@ -1,6 +1,7 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 
 import numpy as np
@@ -15,11 +16,13 @@ from mxlpy import (
     fit,
     fns,
     make_protocol,
+    parallel,
 )
 from mxlpy.fit import _native
 from mxlpy.fit.residuals import time_course_residual
 from mxlpy.integrators import Native
 from mxlpy.integrators._native.backends import problem
+from mxlpy.integrators.int_native import _LOCK
 from mxlpy.runners import KineticRunner
 
 pytestmark = pytest.mark.skipif(
@@ -410,3 +413,52 @@ def test_priors_fall_back_to_scipy(caplog: pytest.LogCaptureFixture) -> None:
     for k in TRUE:
         assert native.best_pars[k] == pytest.approx(scipy.best_pars[k], rel=1e-6)
     assert native.penalty == pytest.approx(scipy.penalty, rel=1e-6)
+
+
+class _ChunkSpy:
+    def __init__(self, lib: object) -> None:
+        self._lib = lib
+        self.chunks = 0
+        self.freed = 0
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._lib, name)
+
+    def mxn_fit_chunk(self, maxfev: int) -> int:
+        self.chunks += 1
+        return self._lib.mxn_fit_chunk(maxfev)  # type: ignore[attr-defined]
+
+    def mxn_fit_free(self) -> None:
+        self.freed += 1
+        self._lib.mxn_fit_free()  # type: ignore[attr-defined]
+
+
+def test_cancelled_token_stops_the_compiled_fit(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spy = _ChunkSpy(_native._library())
+    monkeypatch.setattr(_native, "_library", lambda: spy)
+    token = parallel.CancelToken()
+    token.cancel()
+    with token, pytest.raises(parallel.Cancelled):
+        _fit(caplog, data=_data())
+    _assert_native(caplog)
+    # Stopped before the first chunk, and the compiled fit was freed
+    assert (spy.chunks, spy.freed) == (0, 1)
+
+    # The native lock was released (an RLock, so check from another thread)
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(_native_lock_is_free).result()
+
+    res = _fit(caplog, data=_data())
+    _assert_native(caplog)
+    assert spy.chunks > 0
+    for k, v in TRUE.items():
+        assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
+
+
+def _native_lock_is_free() -> bool:
+    if not _LOCK.acquire(blocking=False):
+        return False
+    _LOCK.release()
+    return True

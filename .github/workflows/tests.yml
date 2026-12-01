@@ -67,6 +67,28 @@ jobs:
           TORCHDYNAMO_DISABLE: "1"
         run: uv run pytest -n auto --disable-warnings tests/
 
+  # Process pools on Windows: cancellation and the worker watchdog, which
+  # waits on a handle of the parent process there instead of polling getppid
+  windows-parallel:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+
+      - name: Set up Python
+        run: uv python install 3.13.12
+
+      - name: Set Python version
+        run: uv venv --python 3.13.12
+
+      - name: Set up minimal environment
+        run: uv sync
+
+      - name: Run tests
+        run: uv run pytest -n 0 tests/test_parallel_pool.py
+
   # The fitting lab's web UI (web/lab), whose build is committed into the
   # package (src/mxlpy/lab/static) so users need no JS toolchain
   lab-ui:
