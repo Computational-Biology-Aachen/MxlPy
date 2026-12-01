@@ -221,6 +221,8 @@ class _Setup:
     """Everything needed to integrate the forward sensitivities."""
 
     derivs: _Derivatives
+    # The parameters the derivatives are compiled for
+    compiled_wrt: list[str]
     # d (compiled wrt) / d (requested), constant in time
     chain: Array
     # d x0 / d (requested)
@@ -336,6 +338,7 @@ def _setup(
     compiled = compile_derivatives(model, wrt=compiled_wrt, outputs=outputs)
     return _Setup(
         derivs=_Derivatives(model, compiled),
+        compiled_wrt=compiled_wrt,
         chain=chain,
         s0=s0,
         var_names=model.get_variable_names(),
@@ -405,6 +408,92 @@ def _assemble(
     return result
 
 
+class _NativeFallback(Exception):
+    """Native can't compile the forward sensitivities of this model.
+
+    `slow` if it could, but finite differences are faster.
+    """
+
+    def __init__(self, msg: str, *, slow: bool = False) -> None:
+        super().__init__(msg)
+        self.slow = slow
+
+
+def _native_time_course(
+    model: DynamicModel,
+    time_points: Array,
+    x0: Array,
+    integrator: IntegratorType,
+    setup: _Setup,
+    *,
+    capped: bool,
+) -> tuple[Array, Array, Array] | Exception:
+    from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+
+    try:
+        return _native.time_course(
+            model,
+            time_points,
+            x0=x0,
+            compiled_wrt=setup.compiled_wrt,
+            chain=setup.chain,
+            s0=setup.s0,
+            integrator=integrator,
+            capped=capped,
+        )
+    except _native.TooLarge as e:
+        raise _NativeFallback(str(e), slow=True) from e
+    except _native.NativeUnsupported as e:
+        raise _NativeFallback(str(e)) from e
+
+
+def _native_too_large(
+    model: DynamicModel, wrt: list[str], integrator: IntegratorType | None
+) -> str | None:
+    """Why `auto` would use finite differences for a Native time course, if it would.
+
+    For callers forcing `forward` so failures raise, e.g. `mca`, which then
+    computes finite differences in parallel.
+    """
+    from mxlpy.adjoint_sensitivities._native import native_options  # noqa: PLC0415
+    from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+
+    if integrator is None:
+        return None
+    try:
+        _, get = native_options(integrator)
+    except _native.NativeUnsupported:
+        return None
+    compiled_wrt, _, s0 = _chain_factors(
+        model, wrt, y0_from_model=True, displacement=1e-3
+    )
+    return _native.too_large(
+        str(get("method")),
+        len(model.get_variable_names()),
+        len(compiled_wrt) + len(_native.free_directions(s0)),
+    )
+
+
+def _python_time_course(
+    model: DynamicModel,
+    time_points: Array,
+    x0: Array,
+    integrator: IntegratorType,
+    setup: _Setup,
+) -> tuple[Array, Array, Array] | Exception:
+    n, m = x0.size, setup.chain.shape[1]
+    rhs = _AugmentedRhs(model, setup)
+    z0 = np.concatenate([x0, setup.s0.ravel()])
+    # Integrators accept arrays as rhs return values, not only tuples
+    res = _augmented_integrator(integrator)(
+        cast("Rhs", rhs), tuple(z0), rhs.jacobian
+    ).integrate_time_course(time_points=time_points)
+    if isinstance(tc := res.value, Exception):
+        return tc
+    z = np.asarray(tc.values, dtype=float)
+    return np.asarray(tc.time, dtype=float), z[:, :n], z[:, n:].reshape(-1, n, m)
+
+
 def _forward_time_course(
     model: DynamicModel,
     time_points: Array,
@@ -413,25 +502,25 @@ def _forward_time_course(
     y0: dict[str, float],
     integrator: IntegratorType,
     setup: _Setup,
+    capped: bool = False,
 ) -> Result[ForwardSensitivities]:
-    n, m = len(setup.var_names), len(wrt)
-    rhs = _AugmentedRhs(model, setup)
-    z0 = np.concatenate(
-        [np.array([y0[k] for k in setup.var_names], dtype=float), setup.s0.ravel()]
-    )
-    # Integrators accept arrays as rhs return values, not only tuples
-    res = _augmented_integrator(integrator)(
-        cast("Rhs", rhs), tuple(z0), rhs.jacobian
-    ).integrate_time_course(time_points=time_points)
-    if isinstance(tc := res.value, Exception):
-        return Result(tc)
+    """Integrate the sensitivity equations.
 
-    time = np.asarray(tc.time, dtype=float)
-    z = np.asarray(tc.values, dtype=float)
+    Raises `_NativeFallback` if Native can't compile them, or if `capped` and
+    finite differences are faster.
+    """
+    x0 = np.array([y0[k] for k in setup.var_names], dtype=float)
+    if getattr(_base_integrator(integrator), "compiles_model", False):
+        out = _native_time_course(
+            model, time_points, x0, integrator, setup, capped=capped
+        )
+    else:
+        out = _python_time_course(model, time_points, x0, integrator, setup)
+    if isinstance(out, Exception):
+        return Result(out)
+    time, x, s = out
     mask = _select_times(time, time_points)
-    time, z = time[mask], z[mask]
-    x = z[:, :n]
-    s = z[:, n:].reshape(len(time), n, m)
+    time, x, s = time[mask], x[mask], s[mask]
     values = _values(model, pd.DataFrame(x, index=time, columns=setup.var_names))
     return Result(
         ForwardSensitivities(
@@ -649,14 +738,27 @@ def _left_null_space(jac: Array) -> Array:
     return u[:, sv <= max(tol, 1e-12)].T
 
 
-def _unsupported(model: DynamicModel, integrator: IntegratorType) -> str | None:
-    """Why the integrator can't solve the augmented system, if it can't."""
-    base = _base_integrator(integrator)
-    name = getattr(base, "__name__", type(base).__name__)
-    if getattr(base, "compiles_model", False):
-        return f"the {name} integrator compiles the model itself"
+def _unsupported(
+    model: DynamicModel, integrator: IntegratorType, *, steady_state: bool
+) -> str | None:
+    """Why forward sensitivities can't be computed with the integrator, if they can't.
+
+    Steady states only need the integrator to simulate. Time courses with
+    integrators compiling the model need `Native`, which compiles the
+    sensitivity equations too.
+    """
+    from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+
     if getattr(model, "_events", None):
         return "the model has events"
+    base = _base_integrator(integrator)
+    if (
+        not steady_state
+        and getattr(base, "compiles_model", False)
+        and not _native.supports(integrator)
+    ):
+        name = getattr(base, "__name__", type(base).__name__)
+        return f"the {name} integrator compiles the model itself"
     return None
 
 
@@ -669,6 +771,7 @@ def _resolve(
     *,
     y0_from_model: bool,
     displacement: float,
+    steady_state: bool,
 ) -> tuple[_Setup | None, list[str]]:
     """Validate the inputs, then compile the forward sensitivities if possible.
 
@@ -685,7 +788,9 @@ def _resolve(
     if method == "finite_difference":
         return None, outputs
 
-    if (reason := _unsupported(model, integrator)) is not None:
+    if (
+        reason := _unsupported(model, integrator, steady_state=steady_state)
+    ) is not None:
         if method == "forward":
             msg = f"Forward sensitivities aren't supported, as {reason}"
             raise ValueError(msg)
@@ -741,11 +846,18 @@ def time_course(
     outputs
         Derived quantities and reactions to include. Defaults to all
     method
-        `forward` integrates the sensitivity equations, `finite_difference`
+        `forward` integrates the sensitivity equations (in compiled code with
+        `Native`, whose solver then differences the Jacobian of the whole
+        augmented system, ignoring `jacobian_method`), `finite_difference`
         perturbs every parameter and simulates again, `auto` uses forward
         sensitivities unless the model can't be differentiated symbolically,
-        has events or the integrator compiles it (e.g. `Native`): finite
-        differences then, with a warning. `forward` raises in these cases
+        has events, Native can't compile the sensitivity equations or another
+        integrator compiles the model (e.g. `Diffrax`): finite differences
+        then, with a warning. `forward` raises in these cases. `auto` also
+        uses finite differences, without a warning, for Native with Radau when
+        the augmented system has more than 300 states and sensitivities, where
+        they are faster (Radau factorises the whole system nearly every step;
+        LSODA doesn't)
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well. Too
@@ -776,24 +888,39 @@ def time_course(
         method,
         y0_from_model=y0 is None,
         displacement=displacement,
+        steady_state=False,
     )
     columns = model.get_variable_names() + outputs
 
     if setup is not None:
         start = model.get_initial_conditions() if y0 is None else y0
-        res = _forward_time_course(
-            model,
-            time_points,
-            wrt=wrt,
-            y0=start,
-            integrator=integrator,
-            setup=setup,
-        )
-        if isinstance(sens := res.value, Exception):
+        try:
+            res = _forward_time_course(
+                model,
+                time_points,
+                wrt=wrt,
+                y0=start,
+                integrator=integrator,
+                setup=setup,
+                capped=method == "auto",
+            )
+        except _NativeFallback as e:
+            if e.slow:
+                _LOGGER.debug("Using finite-difference sensitivities, as %s", e)
+            else:
+                reason = f"Native can't compile them ({e})"
+                if method == "forward":
+                    msg = f"Forward sensitivities aren't supported, as {reason}"
+                    raise ValueError(msg) from e
+                _warn_once(f"Using finite-difference sensitivities, as {reason}")
+        else:
+            if isinstance(sens := res.value, Exception):
+                return res
+            sens.simulated = sens.simulated.loc[:, columns]
+            sens.derivatives = {
+                k: v.loc[:, columns] for k, v in sens.derivatives.items()
+            }
             return res
-        sens.simulated = sens.simulated.loc[:, columns]
-        sens.derivatives = {k: v.loc[:, columns] for k, v in sens.derivatives.items()}
-        return res
 
     def simulate(start: dict[str, float]) -> Result[pd.DataFrame]:
         res = (
@@ -854,11 +981,12 @@ def steady_state(
     outputs
         Derived quantities and reactions to include. Defaults to all
     method
-        `forward` uses the implicit function theorem, `finite_difference`
-        perturbs every parameter and simulates again, `auto` uses forward
-        sensitivities unless the model can't be differentiated symbolically,
-        has events or the integrator compiles it (e.g. `Native`): finite
-        differences then, with a warning. `forward` raises in these cases
+        `forward` uses the implicit function theorem at the steady state the
+        integrator finds (any integrator, `Native` included),
+        `finite_difference` perturbs every parameter and simulates again,
+        `auto` uses forward sensitivities unless the model can't be
+        differentiated symbolically or has events: finite differences then,
+        with a warning. `forward` raises in these cases
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well. Too
@@ -892,6 +1020,7 @@ def steady_state(
         method,
         y0_from_model=y0 is None,
         displacement=displacement,
+        steady_state=True,
     )
     columns = model.get_variable_names() + outputs
 

@@ -107,14 +107,22 @@ def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
 
 
 def _check_tangents(
-    compiled: Any, plain: Any, low: Lowered, *, theta: list[int], pars: Array, y0: Array
+    compiled: Any,
+    plain: Any,
+    low: Lowered,
+    *,
+    theta: list[int],
+    pars: Array,
+    y0: Array,
+    n_free: int = 0,
 ) -> None:
     """Compare the compiled sensitivities with central differences of the model.
 
     Like the adjoint check: at the model's parameters, at y0 every entry the
     differences can evaluate must agree, at random states around y0 the
-    finite ones. The expected tangent `J s_j + df/dp_k` uses value-relative
-    steps per state and parameter.
+    finite ones. The expected tangent `J s_j + df/dp_k` (`J s_j` for the
+    `n_free` directions after `theta`, see `differentiate.augmented`) uses
+    value-relative steps per state and parameter.
     """
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
         central_differences,
@@ -123,7 +131,7 @@ def _check_tangents(
     from mxlpy.integrators.utils import check_states  # noqa: PLC0415
 
     rng = np.random.default_rng(0)
-    n, m = low.n, len(theta)
+    n, m = low.n, len(theta) + n_free
     columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
         s = rng.uniform(-1, 1, n * m)
@@ -131,7 +139,11 @@ def _check_tangents(
         d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
         # j-th tangent: J s_j + df/dp_k, parameter-major like the outputs
         expected = np.concatenate(
-            [d[:, :n] @ s[j * n : (j + 1) * n] + d[:, n + j] for j in range(m)]
+            [
+                d[:, :n] @ s[j * n : (j + 1) * n]
+                + (d[:, n + j] if j < len(theta) else 0.0)
+                for j in range(m)
+            ]
         )
         got = out[n : n + n * m]
         agree = derivatives_agree(got, expected, strict=i == 0, rtol=_CHECK_RTOL)

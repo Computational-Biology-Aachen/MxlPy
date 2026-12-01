@@ -36,6 +36,7 @@ from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.forward_sensitivities._core import (
     _Derivatives,
+    _native_too_large,
     _setup,
     _step,
 )
@@ -182,7 +183,18 @@ def _forward_response_coefficients(
         # Fail instead of silently using serial finite differences, which the
         # caller computes in parallel
         runner = dataclasses.replace(runner, derivatives="forward")  # type: ignore[type-var]
+        # ... and use them where `auto` would, as they are faster
+        capped = time_points is not None
+    else:
+        capped = False
     try:
+        if capped and (
+            reason := _native_too_large(
+                cast(Any, model), to_scan, getattr(runner, "integrator", None)
+            )
+        ):
+            _LOGGER.debug("Response coefficients by finite differences, as %s", reason)
+            return None
         res = (
             cast(Any, runner).steady_state_sensitivities(model, to_scan)
             if time_points is None

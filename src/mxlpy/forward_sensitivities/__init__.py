@@ -7,7 +7,8 @@ every requested parameter or variable initial value `theta`.
 
 The sensitivities `S = d x / d theta` of the variables solve the augmented
 system `dS/dt = J S + df/dtheta` alongside the model, with both derivatives
-generated symbolically. Steady-state sensitivities come from the implicit
+generated symbolically. With the `Native` integrator the augmented system is
+compiled and solved by its C solvers. Steady-state sensitivities come from the implicit
 function theorem instead. Models which can't be differentiated symbolically
 (e.g. neural-network surrogates or functions that can't be parsed) fall back
 to central finite differences.
