@@ -27,7 +27,7 @@ from mxlpy.lab._core import (
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.steps import RUNNERS
 from mxlpy.lab.store import RunLockedError, RunStore
-from mxlpy.parallel import _n_workers, content_hash
+from mxlpy.parallel import Cancelled, CancelToken, _n_workers, _reusing, content_hash
 
 if TYPE_CHECKING:
     import os
@@ -75,8 +75,8 @@ class LabEvent:
     step
         The running step
     kind
-        `started`, `progress` (a fit event), `finished` or `cached` (an
-        up-to-date result was loaded)
+        `started`, `progress` (a fit event), `finished`, `stopped` (by a
+        cancelled `CancelToken`) or `cached` (an up-to-date result was loaded)
     best_loss
         Lowest objective of the step so far, None before the first
     n_evaluations
@@ -607,6 +607,12 @@ class FittingLab:
         with _Monitor(self, step, expected, n_parameters) as monitor:
             try:
                 result = RUNNERS[step](self._state())
+            except Cancelled:
+                self.store.append_event(
+                    {"source": "lab", "kind": "step_stopped", "step": step}
+                )
+                self._notify(LabEvent(step=step, kind="stopped"))
+                raise
             except Exception as e:
                 self.store.append_event(
                     {
@@ -711,7 +717,11 @@ class FittingLab:
         self.store.append_event({"source": "lab", "kind": "unpaused"})
 
     def _advance(
-        self, *, auto: bool, stop: threading.Event | None = None
+        self,
+        *,
+        auto: bool,
+        stop: threading.Event | None = None,
+        cancel: CancelToken | None = None,
     ) -> tuple[StepResult | None, str | None]:
         """Run the steps up to the first open gate or pause.
 
@@ -731,7 +741,19 @@ class FittingLab:
                     return last, "stopped"
                 if self.paused:
                     return last, "paused"
-            last = self._step(step, source="auto")
+            if cancel is not None:
+                # Only stops of this step count, not ones while nothing ran
+                cancel.reset()
+            try:
+                last = self._step(step, source="auto")
+            except Cancelled:
+                # The step stays current and runs again from the start
+                if cancel is not None:
+                    cancel.reset()
+                if stop is not None and stop.is_set():
+                    return last, "stopped"
+                self.pause()
+                return last, "paused"
             if self.decision(step) is None:
                 if not auto:
                     return last, step
@@ -744,6 +766,7 @@ class FittingLab:
         auto: bool = False,
         wait: bool = False,
         stop: threading.Event | None = None,
+        cancel: CancelToken | None = None,
     ) -> StepResult | None:
         """Run the steps in order.
 
@@ -763,6 +786,14 @@ class FittingLab:
             Wait at open gates and pauses instead of returning
         stop
             Event that ends the run before its next step or while waiting
+        cancel
+            Token whose `cancel` (from another thread) stops the running step
+            at its next fit evaluation and pauses the run; the step runs
+            again from the start after `unpause`
+
+        All steps share one process pool of `config.max_workers` workers,
+        or the caller's `parallel.Pool`. Its workers are shut down while
+        the run waits at a gate or pause.
 
         Raises
         ------
@@ -770,13 +801,18 @@ class FittingLab:
             If another process or thread is running the steps
 
         """
-        with self._driving():
+        with self._driving(), contextlib.ExitStack() as stack:
+            pool = None
+            if self.config.parallel:
+                pool = stack.enter_context(_reusing(self.config.max_workers))
+            if cancel is not None:
+                stack.enter_context(cancel)
             announced: str | None = None
             while True:
                 # Taken before advancing: decisions made while it stops at a
                 # gate count as changes
                 snapshot = (self.store.decisions(), self.paused)
-                last, stopped_at = self._advance(auto=auto, stop=stop)
+                last, stopped_at = self._advance(auto=auto, stop=stop, cancel=cancel)
                 if stopped_at is None:
                     self.store.append_event({"source": "lab", "kind": "run_finished"})
                     return last
@@ -795,6 +831,8 @@ class FittingLab:
                     announced = stopped_at
                 if not wait:
                     return last
+                if pool is not None:
+                    pool.close()  # free the workers' memory while waiting
                 while snapshot == (self.store.decisions(), self.paused):
                     if stop is not None and stop.wait(_POLL):
                         return last

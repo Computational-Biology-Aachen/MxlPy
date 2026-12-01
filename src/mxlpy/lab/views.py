@@ -628,6 +628,11 @@ class Progress:
                     self.steps[step].passed = ev.get("passed")
                 if self.running == step:
                     self.running = None
+            elif kind == "step_stopped" and isinstance(step, str):
+                if step in self.steps:
+                    self.steps[step].finished = t
+                if self.running == step:
+                    self.running = None
             elif kind == "step_failed":
                 self.error = {"step": step, "message": ev.get("message")}
                 if self.running == step:

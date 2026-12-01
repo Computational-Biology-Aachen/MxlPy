@@ -318,3 +318,18 @@ cache = Cache(tmp_dir=Path(".cache") / "k1_k2_scan")
 result = scan.steady_state(model, to_scan=cartesian_product({"k1": [0.5, 1.0, 2.0], "k2": [0.1, 1.0]}), cache=cache)
 # Second call with the same keys loads from disk instead of recomputing.
 ```
+
+`parallel.Pool(max_workers=None)` is a reusable process pool: inside `with Pool(...)`, every `parallelise` (also inside mxlpy's functions) uses its workers instead of starting new ones (~1 s each time); the calls' own `max_workers` are ignored. It starts as many workers as the first call needs, grows for larger calls, never shrinks, and restarts its workers when they were killed or state sent to workers changed (newly compiled Native models). `select.run`, `select.condition_specific`, `identify.profile_likelihood`, `identify.profile_likelihood_2d`, `identify.identifiability_test`, `identify.prediction_band`, `symbolic.check_identifiability` and `FittingLab.run` open one for their duration (unless `parallel=False` or a pool is active); the lab shuts its workers down while waiting at a gate or pause. A pool is active only in the thread that entered it; prefer one pool per thread (a cancellation or timeout in one thread restarts the shared workers).
+
+`parallel.CancelToken` stops work from another thread: inside `with token:`, `parallelise` and every fit objective evaluation raise `parallel.Cancelled` (a `BaseException`, like `KeyboardInterrupt`) after `token.cancel()`; running workers are killed. `token.reset()` re-arms it. `FittingLab.run(cancel=token)` stops the running step and pauses the run (the step reruns from the start after `unpause`); the lab web UI's "Stop step" button (`POST /api/stop-step`) does the same. Tasks hitting `timeout=` are dropped from the results and their workers killed. Workers exit when the process that started them dies, also on SIGKILL/OOM (parent-pid watchdog thread), so no orphaned workers remain.
+
+```python
+from mxlpy import parallel, select
+
+with parallel.Pool(max_workers=4):
+    res = select.run(space, data, p0, loss_fn=loss)
+
+token = parallel.CancelToken()
+with token:  # token.cancel() from another thread raises parallel.Cancelled
+    fit.time_course(model, p0=p0, data=data, minimizer=fit.LocalScipyMinimizer())
+```

@@ -17,6 +17,7 @@ API (all under `/api`, JSON):
     GET    progress/{step}                loss traces and waterfalls
     GET    live/{step}                    data with the current best fit
     POST   pause | unpause                pause before the next step
+    POST   stop-step                      stop the running step and pause
     POST   run                            (re)start driving: {"auto": bool}
     GET    report                         the HTML report (`FittingLab.report`)
     GET    events                         Server-Sent Events: progress events
@@ -59,6 +60,7 @@ from starlette.routing import Route
 from mxlpy.lab._lab import _key
 from mxlpy.lab.store import RunLockedError
 from mxlpy.lab.views import Progress, live_fit, overview, step_view
+from mxlpy.parallel import CancelToken
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
@@ -178,6 +180,7 @@ class _State:
         self._live_lock = threading.Lock()
         self.report_lock = threading.Lock()
         self.stop = threading.Event()
+        self.cancel = CancelToken()
         self.driver: threading.Thread | None = None
         self.driver_error: str | None = None
         self._live: tuple[Any, Any] = (None, None)
@@ -220,7 +223,9 @@ class _State:
         while not self.stop.is_set():
             snapshot = store.decisions()
             try:
-                self.lab.run(auto=self.auto, wait=True, stop=self.stop)
+                self.lab.run(
+                    auto=self.auto, wait=True, stop=self.stop, cancel=self.cancel
+                )
             except RunLockedError as e:
                 self.driver_error = str(e)
                 return
@@ -334,6 +339,9 @@ def create_app(
             alive = state.driver is not None and state.driver.is_alive()
             out["driving"] = alive
             out["can_run"] = not state.watch
+            out["can_stop_step"] = (
+                alive and not state.watch and out["progress"]["running"] is not None
+            )
             out["driver_error"] = state.driver_error
             return out
 
@@ -390,6 +398,17 @@ def create_app(
 
     async def post_unpause(_: Request) -> JSONResponse:
         await run_in_threadpool(lab.unpause)
+        return JSONResponse({"ok": True})
+
+    async def post_stop_step(_: Request) -> JSONResponse:
+        if state.watch:
+            return _error(RunLockedError("This server only watches the run"), 409)
+        await run_in_threadpool(state.tail)
+        with state.lock:
+            running = state.progress.running
+        if running is None or not (state.driver and state.driver.is_alive()):
+            return _error(RuntimeError("No step is running"), 409)
+        state.cancel.cancel()
         return JSONResponse({"ok": True})
 
     async def post_run(request: Request) -> JSONResponse:
@@ -479,6 +498,7 @@ def create_app(
         Route("/api/live/{step}", get_live),
         Route("/api/pause", post_pause, methods=["POST"]),
         Route("/api/unpause", post_unpause, methods=["POST"]),
+        Route("/api/stop-step", post_stop_step, methods=["POST"]),
         Route("/api/run", post_run, methods=["POST"]),
         Route("/api/report", get_report),
         Route("/api/events", get_events),
@@ -577,8 +597,9 @@ class LabServer:
             self.stop()
 
     def stop(self) -> None:
-        """Stop serving and driving (a running step finishes first)."""
+        """Stop serving and driving (a running step is stopped, see `FittingLab.run`)."""
         self.state.stop.set()
+        self.state.cancel.cancel()
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is not None:

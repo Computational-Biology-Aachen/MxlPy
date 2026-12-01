@@ -51,6 +51,8 @@ export interface Overview {
   driving: boolean;
   /** The server may run the steps (not watch-only). */
   can_run: boolean;
+  /** The server runs the steps and can stop the running one. */
+  can_stop_step: boolean;
   driver_error: string | null;
   active_time: number;
   time_budget: number | null;
@@ -170,6 +172,7 @@ export const api = {
     request(`steps/${step}/decision`, { method: "DELETE" }),
   pause: () => request("pause", { method: "POST" }),
   unpause: () => request("unpause", { method: "POST" }),
+  stopStep: () => request("stop-step", { method: "POST" }),
   run: (auto?: boolean) =>
     request("run", { method: "POST", body: JSON.stringify({ auto }) }),
 };
