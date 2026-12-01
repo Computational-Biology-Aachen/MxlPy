@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+from collections import OrderedDict
 from functools import partial
 from typing import Any
 
@@ -377,6 +378,74 @@ def test_analytic_jacobian_with_non_finite_entries(
         )
         _, got = _values(Simulator(factory(), integrator=integrator).simulate(5))
         assert got[-1] == pytest.approx(expected[-1], rel=1e-5, abs=1e-6)
+
+
+def _sqrt_loss(x: float, k: float) -> float:
+    return k * np.sqrt(x)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_jacobian_check_uses_the_solvers_step(backend: Any, monkeypatch) -> None:  # noqa: ANN001
+    """Near x = 0, sqrt's central differences need the solvers' step.
+
+    With a step of 1e-6 * max(|x|, 1e-3) = 1e-9 at x = 5e-8, the check's own
+    differences are off by ~(h / x)^2 / 8 = 5e-5 and reject the exact Jacobian.
+    """
+    from mxlpy.integrators import int_native
+
+    model = (
+        Model()
+        .add_variables({"x": 5e-8})
+        .add_parameters({"k": 1.0})
+        .add_reaction("loss", _sqrt_loss, stoichiometry={"x": -1}, args=["x", "k"])
+    )
+    y0 = np.array([5e-8])
+
+    def compiled_jacobian() -> object:
+        monkeypatch.setattr(int_native, "_CACHE", OrderedDict())
+        monkeypatch.setattr(int_native, "_SHARED", OrderedDict())
+        rhs = int_native._compile(model, backend, 0.0, y0)
+        return int_native._compile_jacobian(model, backend, 0.0, y0, rhs)
+
+    assert int_native.jacobian_step(5e-8) == pytest.approx(6.055454e-11, rel=1e-6)
+    assert int_native.jacobian_step(10.0) == pytest.approx(6.055454e-5, rel=1e-6)
+    assert compiled_jacobian() is not None
+    monkeypatch.setattr(
+        int_native, "jacobian_step", lambda value: 1e-6 * max(abs(value), 1e-3)
+    )
+    assert compiled_jacobian() is None
+
+
+def _influx(a: float) -> float:
+    return a
+
+
+def _linear_loss(x: float, k: float) -> float:
+    return k * x
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_jacobian_check_allows_for_its_rounding(backend: Any, monkeypatch) -> None:  # noqa: ANN001
+    """A small state with a large constant term keeps its exact Jacobian.
+
+    At x = 1e-8 the solvers' step is ~6e-11, so the influx of 10 leaves the
+    check's differences with a rounding error of ~eps * 10 / h = 4e-5, above the
+    tolerance, unless the check allows for it.
+    """
+    from mxlpy.integrators import int_native
+
+    model = (
+        Model()
+        .add_variables({"x": 1e-8})
+        .add_parameters({"a": 10.0, "k": 0.1})
+        .add_reaction("influx", _influx, stoichiometry={"x": 1}, args=["a"])
+        .add_reaction("loss", _linear_loss, stoichiometry={"x": -1}, args=["x", "k"])
+    )
+    y0 = np.array([1e-8])
+    monkeypatch.setattr(int_native, "_CACHE", OrderedDict())
+    monkeypatch.setattr(int_native, "_SHARED", OrderedDict())
+    rhs = int_native._compile(model, backend, 0.0, y0)
+    assert int_native._compile_jacobian(model, backend, 0.0, y0, rhs) is not None
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

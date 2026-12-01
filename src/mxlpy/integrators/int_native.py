@@ -34,6 +34,8 @@ from mxlpy.integrators._native.lower import (
 )
 from mxlpy.integrators.abstract import AbstractIntegrator, TimeCourse
 from mxlpy.integrators.utils import (
+    RHS_CHECK_RTOL,
+    RHS_CHECK_STATES,
     OscillationDetector,
     check_states,
     no_oscillation_detection,
@@ -65,10 +67,16 @@ METHODS: tuple[str, ...] = get_args(Method)
 
 _LOGGER = logging.getLogger(__name__)
 _CACHE_SIZE = 32
-_CHECK_RTOL = 1e-8
 # Central differences of the compiled model agree with an exact Jacobian to ~1e-8
 _JAC_CHECK_RTOL = 1e-5
+# Outputs and Jacobian checks (the rhs check uses utils.RHS_CHECK_*)
+_CHECK_RTOL = 1e-8
 _CHECK_STATES = 3
+_EPS = float(np.finfo(float).eps)
+# Relative difference step of the solvers' finite Jacobian (mxl-solvers c/finite_jacobian.h)
+_JAC_STEP_REL = float(np.cbrt(_EPS))
+# Allowance for the check's own rounding error, in units of eps * |f| / h
+_JAC_ROUNDING = 10.0
 # The solver keeps global state, so only one solve can run at a time in a process.
 _LOCK = threading.RLock()
 
@@ -204,8 +212,8 @@ def _check_rhs(
         model,
         t,
         y0,
-        n_states=_CHECK_STATES,
-        rtol=_CHECK_RTOL,
+        n_states=RHS_CHECK_STATES,
+        rtol=RHS_CHECK_RTOL,
     ):
         msg = f"Compiled model disagrees with the model at variables {bad}"
         raise NativeLoweringError(msg)
@@ -259,6 +267,15 @@ def check_step(value: float) -> float:
     absolute step of 1e-6 would make the check itself inaccurate.
     """
     return 1e-6 * (abs(value) or 1.0)
+
+
+def jacobian_step(value: float) -> float:
+    """The solvers' finite-difference step for a state, h = cbrt(eps) * max(|y|, 1e-5).
+
+    Mirrors mxl-solvers c/finite_jacobian.h, so the Jacobian check differences
+    a state exactly where the solvers' fallback would.
+    """
+    return _JAC_STEP_REL * max(abs(value), 1e-5)
 
 
 def checked_entries(got: Array, expected: Array, *, strict: bool) -> NDArray[np.bool_]:
@@ -332,12 +349,17 @@ def _check_jacobian(
     for i, y in enumerate(states):
         got = jac.eval_rows(np.array([t]), y[None, :], pars, n * n)[0].reshape(n, n).T
         expected = np.empty((n, n))
+        # Rounding error of each difference, eps * |f| / h: the solvers' step is
+        # small near 0, where a large constant term in f swamps the difference.
+        rounding = np.empty((n, n))
         for j in range(n):
-            h = 1e-6 * max(abs(y[j]), 1e-3)
+            h = jacobian_step(float(y[j]))
             up, down = y.copy(), y.copy()
             up[j] += h
             down[j] -= h
-            expected[:, j] = (rhs.rhs(t, up, pars) - rhs.rhs(t, down, pars)) / (2 * h)
+            f_up, f_down = rhs.rhs(t, up, pars), rhs.rhs(t, down, pars)
+            expected[:, j] = (f_up - f_down) / (2 * h)
+            rounding[:, j] = _EPS * np.maximum(np.abs(f_up), np.abs(f_down)) / h
         broken = ~np.isfinite(got).all(axis=0) & ~np.isfinite(expected).all(axis=0)
         if i == 0 and broken.any():
             msg = "Compiled Jacobian and its finite differences aren't finite at y0"
@@ -346,9 +368,11 @@ def _check_jacobian(
         if not mask.any():
             continue
         checked += 1
-        expected, got = expected[mask], got[mask]
+        expected, got, rounding = expected[mask], got[mask], rounding[mask]
         atol = _JAC_CHECK_RTOL * np.abs(expected).max() + 1e-12
-        if not np.allclose(got, expected, rtol=_JAC_CHECK_RTOL, atol=atol):
+        if not np.allclose(
+            got, expected, rtol=_JAC_CHECK_RTOL, atol=atol + _JAC_ROUNDING * rounding
+        ):
             msg = "Compiled Jacobian disagrees with the model"
             raise NativeLoweringError(msg)
     if n and not checked:
