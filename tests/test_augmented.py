@@ -235,9 +235,9 @@ def test_mixed_protocols_raise() -> None:
 
 def test_condition_specific_names() -> None:
     fast = Simulator(_truth().update_parameter("k", 2.0))
-    data_b = fast.simulate_time_course(T).get_result().unwrap_or_err()
+    data_b = fast.simulate_time_course(T[::2]).get_result().unwrap_or_err()
     data = {
-        "a": fit.Condition(_data(), noise=SIGMA),
+        "a": fit.Condition(_data().iloc[::2], noise=SIGMA),
         "b": fit.Condition(
             data_b.variables.loc[:, ["S", "P"]], local={"k": "k_b"}, noise=SIGMA
         ),
@@ -245,9 +245,15 @@ def test_condition_specific_names() -> None:
     model = _mechanistic().add_hidden_states(
         "aug", n_hidden=1, layers=(3,), targets=["P"], mechanism="additive"
     )
+    # a fixed budget: converging takes ~500 evaluations, not needed for the names
+    minimizer = fit.FixedNMinimizer(n_steps=15)
     # each data set's S decays with its own k
     fixed = fit.augmented_time_course(
-        model, data=data, p0={"k": 1.0, "k_b": 2.0}, joint_refinement=False
+        model,
+        data=data,
+        p0={"k": 1.0, "k_b": 2.0},
+        joint_refinement=False,
+        minimizer=minimizer,
     ).unwrap_or_err()
     assert fixed.best_pars["k_b"] == 2.0
     assert fixed.models["b"].get_parameter_values()["k"] == 2.0
@@ -257,7 +263,7 @@ def test_condition_specific_names() -> None:
 
     # refined separately, the model of every data set has its own value
     res = fit.augmented_time_course(
-        model, data=data, p0={"k": 1.0, "k_b": 2.0}
+        model, data=data, p0={"k": 1.0, "k_b": 2.0}, minimizer=minimizer
     ).unwrap_or_err()
     pars = res.best_pars
     assert pars["k_b"] > pars["k"]
