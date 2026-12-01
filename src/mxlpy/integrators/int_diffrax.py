@@ -34,6 +34,8 @@ from mxlpy.integrators.abstract import (
     TimeCourse,
 )
 from mxlpy.integrators.utils import (
+    RHS_CHECK_RTOL,
+    RHS_CHECK_STATES,
     OscillationDetector,
     no_oscillation_detection,
     rhs_disagreement,
@@ -51,8 +53,6 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _CACHE_SIZE = 32
-_CHECK_RTOL = 1e-8
-_CHECK_STATES = 3
 # What generate_model_code_jax raises for models it can't lower
 _CODEGEN_ERRORS = (ArityMismatchError, NotImplementedError, ValueError)
 
@@ -138,8 +138,8 @@ def _compile(
             model,
             t,
             np.asarray(y0, dtype=float),
-            n_states=_CHECK_STATES,
-            rtol=_CHECK_RTOL,
+            n_states=RHS_CHECK_STATES,
+            rtol=RHS_CHECK_RTOL,
         )
     if bad:
         _LOGGER.debug(

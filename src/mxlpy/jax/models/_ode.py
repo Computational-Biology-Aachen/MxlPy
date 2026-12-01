@@ -25,12 +25,19 @@ from typing import Self, cast
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jaxtyping import PyTree
 
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
+from mxlpy.integrators.utils import (
+    RHS_CHECK_RTOL,
+    RHS_CHECK_STATES,
+    rhs_disagreement,
+)
 from mxlpy.jax.simulation import Simulation
 from mxlpy.meta._via_sym_repr import generate_model_code_jax
+from mxlpy.symbolic.jacobian import all_parameter_values
 
 from ._base import (
     Base,
@@ -41,6 +48,41 @@ from ._base import (
     _readout_names,
     _resolve_readouts,
 )
+
+
+def _check_rhs(
+    rhs: Rhs,
+    mxlpy_model: KineticModelBuilder | OdeModelBuilder,
+    arg_names: list[str],
+) -> None:
+    """Raise if the generated ``rhs`` disagrees with the model itself.
+
+    Codegen silently miscompiles some valid Python, e.g. loops in rate
+    functions, which would train a wrong model. Compares in float64 at
+    states around the initial conditions, at ``t = 0``. Jitted, as eager
+    evaluation would compile every operation on its own.
+    """
+    y0 = mxlpy_model.get_initial_conditions()
+    with jax.enable_x64(new_val=True):
+        values = all_parameter_values(mxlpy_model)
+        args = np.asarray([values[k] for k in arg_names], dtype=float)
+        jitted = jax.jit(rhs)
+        bad = rhs_disagreement(
+            lambda y: np.asarray(jitted(0.0, y, args), dtype=float),
+            mxlpy_model,
+            0.0,
+            np.asarray(list(y0.values()), dtype=float),
+            n_states=RHS_CHECK_STATES,
+            rtol=RHS_CHECK_RTOL,
+        )
+    if bad:
+        names = [list(y0)[i] for i in bad]
+        msg = (
+            f"The generated JAX rhs disagrees with the model at variables {names}. "
+            "Code generation doesn't support every Python construct, e.g. loops "
+            "in rate functions; rewrite them as closed-form expressions"
+        )
+        raise ValueError(msg)
 
 
 class Ode(Base[Simulation]):
@@ -118,7 +160,9 @@ class Ode(Base[Simulation]):
 
         Generates JAX code for the RHS and the readouts via symbolic code
         generation and initialises ``pars`` from the model's current
-        parameter values.
+        parameter values. The generated RHS is checked against the model
+        (in float64, around the initial conditions, with the current
+        parameter values); the readouts are not checked.
 
         Parameters
         ----------
@@ -138,6 +182,15 @@ class Ode(Base[Simulation]):
         -------
         Self
             A new :class:`Ode`.
+
+        Raises
+        ------
+        ValueError
+            If the generated RHS disagrees with the model, e.g. because a
+            rate function uses a Python loop, which code generation
+            silently miscompiles. Code generation errors that used to show
+            at the first call (e.g. ``NameError``) also show here, as the
+            check runs the generated code.
         """
         parameters_to_fit = [] if parameters_to_fit is None else parameters_to_fit
         free_parameters = [] if free_parameters is None else free_parameters
@@ -156,10 +209,12 @@ class Ode(Base[Simulation]):
         exec(codegen.imports, generated)  # noqa: S102
         exec(codegen.model, generated)  # noqa: S102
         exec(codegen.derived, generated)  # noqa: S102
+        rhs = cast(Rhs, generated["model"])
+        _check_rhs(rhs, mxlpy_model, free_parameters + parameters_to_fit)
 
         model_pars = mxlpy_model.get_addressable_values()
         return cls(
-            rhs=cast(Rhs, generated["model"]),
+            rhs=rhs,
             pars=jnp.array([model_pars[k] for k in parameters_to_fit]),
             variable_names=tuple(mxlpy_model.get_initial_conditions()),
             readout_fn=cast(ReadoutFn, generated["derived"]),
@@ -251,7 +306,9 @@ class FluxOde(FluxBase):
         See :meth:`Ode.from_mxlpy` for the parameters; additionally
         generates the flux function and the stoichiometric map. By default
         the readouts exclude the fluxes, which :meth:`fluxes` already
-        reports (scaled by ``flux_scale``).
+        reports (scaled by ``flux_scale``). As there, ``nv(flux_fn(...))``
+        is checked against the model and a disagreement raises
+        ``ValueError``; the readouts are not checked.
         """
         if terms := mxlpy_model.get_term_names():
             msg = (
@@ -295,11 +352,18 @@ class FluxOde(FluxBase):
         exec(codegen.fluxes, generated)  # noqa: S102
         exec(codegen.nv, generated)  # noqa: S102
         exec(codegen.derived, generated)  # noqa: S102
+        flux_fn = cast(Rhs, generated["fluxes"])
+        nv = cast(Nv, generated["nv"])
+        _check_rhs(
+            lambda t, y, args: nv(flux_fn(t, y, args)),
+            mxlpy_model,
+            free_parameters + parameters_to_fit,
+        )
 
         model_pars = mxlpy_model.get_addressable_values()
         return cls(
-            flux_fn=cast(Rhs, generated["fluxes"]),
-            nv=cast(Nv, generated["nv"]),
+            flux_fn=flux_fn,
+            nv=nv,
             pars=jnp.array([model_pars[k] for k in parameters_to_fit]),
             variable_names=tuple(mxlpy_model.get_initial_conditions()),
             flux_names=flux_names,

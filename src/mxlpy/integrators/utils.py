@@ -19,6 +19,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DetectOscillations",
     "DetectOscillationsScipY",
+    "RHS_CHECK_RTOL",
+    "RHS_CHECK_STATES",
     "NoOscillationDetection",
     "OscillationDetector",
     "check_states",
@@ -32,6 +34,9 @@ _MIN_PEAK_SEARCH_LEN = 3
 # Minimum number of peaks required to estimate a period: need at least two
 # consecutive peaks to compute an inter-peak interval.
 _MIN_PEAKS_FOR_PERIOD = 2
+# How closely, and at how many states, rhs_disagreement checks generated JAX code
+RHS_CHECK_RTOL = 1e-8
+RHS_CHECK_STATES = 3
 
 
 class OscillationDetector(Protocol):

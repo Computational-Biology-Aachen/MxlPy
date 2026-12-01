@@ -136,7 +136,7 @@
   "peak_mb": 25
  },
  "tests/jax/test_models.py::test_adjoint_reaches_every_solve": {
-  "compiles": 30,
+  "compiles": 31,
   "peak_mb": 241
  },
  "tests/jax/test_models.py::test_boundaries_to_ts_converts_flat_array_to_per_step_singletons": {
@@ -144,15 +144,15 @@
   "peak_mb": 2
  },
  "tests/jax/test_models.py::test_boundaries_to_ts_is_jit_compatible": {
-  "compiles": 6,
+  "compiles": 7,
   "peak_mb": 74
  },
  "tests/jax/test_models.py::test_boundaries_to_ts_matches_hand_built_ts_in_integrate_protocol": {
-  "compiles": 7,
+  "compiles": 8,
   "peak_mb": 76
  },
  "tests/jax/test_models.py::test_conditional_model_from_mxlpy_integrates_under_jit": {
-  "compiles": 13,
+  "compiles": 14,
   "peak_mb": 78
  },
  "tests/jax/test_models.py::test_conditional_rate_generates_jnp_select_not_ternary": {
@@ -160,7 +160,7 @@
   "peak_mb": 0
  },
  "tests/jax/test_models.py::test_dtmax_reaches_every_solve": {
-  "compiles": 25,
+  "compiles": 26,
   "peak_mb": 128
  },
  "tests/jax/test_models.py::test_fluxode_call_appends_pars_after_free_args": {
@@ -172,47 +172,59 @@
   "peak_mb": 8
  },
  "tests/jax/test_models.py::test_fluxode_from_mxlpy_sets_names": {
-  "compiles": 1,
+  "compiles": 2,
   "peak_mb": 1
  },
  "tests/jax/test_models.py::test_fluxode_from_mxlpy_translates_math_to_jnp": {
-  "compiles": 9,
+  "compiles": 11,
   "peak_mb": 11
  },
  "tests/jax/test_models.py::test_fluxode_from_mxlpy_wires_readout_fn_in_correct_arg_order": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_fluxode_integrate_protocol_with_ragged_step_lengths": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 81
  },
  "tests/jax/test_models.py::test_fluxode_simulate_protocol_time_course_prepends_t0": {
-  "compiles": 6,
+  "compiles": 7,
   "peak_mb": 77
  },
  "tests/jax/test_models.py::test_fluxode_simulate_time_course": {
-  "compiles": 11,
+  "compiles": 12,
   "peak_mb": 79
  },
  "tests/jax/test_models.py::test_fluxode_simulate_time_course_defaults_args_to_empty_array": {
-  "compiles": 14,
+  "compiles": 15,
   "peak_mb": 71
  },
  "tests/jax/test_models.py::test_fluxode_simulate_to_steady_state": {
-  "compiles": 11,
+  "compiles": 12,
   "peak_mb": 21
  },
  "tests/jax/test_models.py::test_freeze_preeq_gradient_cuts_preeq_path_sensitivity": {
-  "compiles": 28,
+  "compiles": 29,
   "peak_mb": 212
  },
  "tests/jax/test_models.py::test_freeze_preeq_gradient_does_not_change_forward_value": {
-  "compiles": 12,
+  "compiles": 13,
   "peak_mb": 84
  },
+ "tests/jax/test_models.py::test_from_mxlpy_check_leaves_x64_flag_untouched": {
+  "compiles": 2,
+  "peak_mb": 0
+ },
+ "tests/jax/test_models.py::test_from_mxlpy_raises_for_models_codegen_miscompiles[FluxOde]": {
+  "compiles": 1,
+  "peak_mb": 0
+ },
+ "tests/jax/test_models.py::test_from_mxlpy_raises_for_models_codegen_miscompiles[Ode]": {
+  "compiles": 1,
+  "peak_mb": 0
+ },
  "tests/jax/test_models.py::test_from_mxlpy_sets_readout_names_in_return_order": {
-  "compiles": 9,
+  "compiles": 11,
   "peak_mb": 9
  },
  "tests/jax/test_models.py::test_generated_model_unpacks_free_then_fit": {
@@ -224,23 +236,23 @@
   "peak_mb": 0
  },
  "tests/jax/test_models.py::test_integrate_to_steady_state_returns_time_and_state": {
-  "compiles": 10,
+  "compiles": 11,
   "peak_mb": 23
  },
  "tests/jax/test_models.py::test_max_rate_jax_export_matches_reference": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 9
  },
  "tests/jax/test_models.py::test_min_and_sign_rates_are_jit_compatible": {
-  "compiles": 5,
+  "compiles": 7,
   "peak_mb": 6
  },
  "tests/jax/test_models.py::test_min_rate_jax_export_matches_reference": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_ode_and_fluxode_from_mxlpy_agree": {
-  "compiles": 9,
+  "compiles": 11,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_ode_call_appends_pars_after_free_args": {
@@ -252,39 +264,39 @@
   "peak_mb": 7
  },
  "tests/jax/test_models.py::test_ode_from_mxlpy_accepts_ode_model_builder": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 9
  },
  "tests/jax/test_models.py::test_ode_from_mxlpy_pars_hold_only_fit_parameters": {
-  "compiles": 2,
+  "compiles": 3,
   "peak_mb": 1
  },
  "tests/jax/test_models.py::test_ode_from_mxlpy_uses_runtime_free_arg_and_fit_pars": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_ode_from_mxlpy_wires_readout_fn_in_correct_arg_order": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_ode_integrate_accepts_explicit_dt0": {
-  "compiles": 18,
+  "compiles": 19,
   "peak_mb": 99
  },
  "tests/jax/test_models.py::test_ode_integrate_defaults_args_to_empty_array": {
-  "compiles": 17,
+  "compiles": 18,
   "peak_mb": 75
  },
  "tests/jax/test_models.py::test_ode_integrate_dt0_defaults_to_none_and_is_unaffected": {
-  "compiles": 13,
+  "compiles": 14,
   "peak_mb": 69
  },
  "tests/jax/test_models.py::test_ode_integrate_protocol_from_steady_state_preequilibrates_first": {
-  "compiles": 16,
+  "compiles": 17,
   "peak_mb": 85
  },
  "tests/jax/test_models.py::test_ode_integrate_to_steady_state_defaults_args_to_empty_array": {
-  "compiles": 12,
+  "compiles": 13,
   "peak_mb": 25
  },
  "tests/jax/test_models.py::test_ode_readout_scale_multiplies_readout_fn_output": {
@@ -296,7 +308,7 @@
   "peak_mb": 1
  },
  "tests/jax/test_models.py::test_single_variable_model_integrates_with_correct_shape": {
-  "compiles": 15,
+  "compiles": 16,
   "peak_mb": 74
  },
  "tests/jax/test_models.py::test_single_variable_model_unpacks_scalar_state": {
@@ -304,15 +316,15 @@
   "peak_mb": 0
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[ceiling]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[erf]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[floor]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[gamma]": {
@@ -320,23 +332,23 @@
   "peak_mb": 15
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[log]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[loggamma]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[sign]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[sin]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models.py::test_unary_special_function_jax_export_matches_reference[sqrt]": {
-  "compiles": 9,
+  "compiles": 10,
   "peak_mb": 10
  },
  "tests/jax/test_models_nn.py::test_anode_integrate_alpha_defaults_to_none_for_non_blending_mapper": {

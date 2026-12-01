@@ -332,6 +332,41 @@ def test_ode_and_fluxode_from_mxlpy_agree() -> None:
 
 
 # ---------------------------------------------------------------------------
+# from_mxlpy rejects models whose generated rhs disagrees with the model
+# ---------------------------------------------------------------------------
+
+
+def _halving_rate(v: float, k: float) -> float:
+    # The codegen silently drops the loop, compiling this to k * v
+    for _ in range(2):
+        v = v / 2
+    return k * v
+
+
+def _looping_model() -> KineticModelBuilder:
+    return (
+        KineticModelBuilder()
+        .add_variable("v", initial_value=3.0)
+        .add_parameter("k", value=0.5)
+        .add_reaction("r", fn=_halving_rate, args=["v", "k"], stoichiometry={"v": -1})
+    )
+
+
+@pytest.mark.parametrize("cls", [Ode, FluxOde])
+def test_from_mxlpy_raises_for_models_codegen_miscompiles(
+    cls: type[Ode] | type[FluxOde],
+) -> None:
+    with pytest.raises(ValueError, match=r"variables \['v'\].*loops"):
+        cls.from_mxlpy(_looping_model(), parameters_to_fit=["k"])
+
+
+def test_from_mxlpy_check_leaves_x64_flag_untouched() -> None:
+    before = jax.config.read("jax_enable_x64")
+    Ode.from_mxlpy(_distinguishable_model(), parameters_to_fit=["b"])
+    assert jax.config.read("jax_enable_x64") == before
+
+
+# ---------------------------------------------------------------------------
 # from_mxlpy wires up the generated readout function, with free args and
 # fit pars landing in the same order readouts() actually unpacks them
 # ---------------------------------------------------------------------------
