@@ -587,7 +587,7 @@ class GradientResidual:
                 )
         except Exception as e:  # noqa: BLE001
             # Models the sensitivity codegen can't handle with
-            # derivatives="forward" (events, Native, unparsable functions, ...)
+            # derivatives="forward" (events, Diffrax, unparsable functions, ...)
             self._fall_back(str(e))
             return None
         if isinstance(sens := res.value, Exception):

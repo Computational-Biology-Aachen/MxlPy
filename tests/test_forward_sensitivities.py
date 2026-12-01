@@ -330,18 +330,215 @@ def test_any_compile_error_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
         forward_sensitivities.time_course(_chain(), T, ["k1"], method="forward")
 
 
-def test_partial_native_uses_finite_differences() -> None:
+###############################################################################
+# Native: compiled augmented system
+###############################################################################
+
+
+def _native(**kwargs: object) -> functools.partial:
     native = pytest.importorskip("mxlpy.integrators.int_native")
-    if native.problem("llvm") is not None and native.problem("wasm") is not None:
-        pytest.skip("No native backend installed")
-    integrator = functools.partial(native.Native, rtol=1e-10, atol=1e-10)
-    sens = forward_sensitivities.time_course(
-        _chain(), T, ["k1"], integrator=integrator
+    backend = str(kwargs.get("backend", "llvm"))
+    if native.problem(backend) is not None:
+        pytest.skip(f"Native's {backend} backend isn't installed")
+    return functools.partial(native.Native, rtol=1e-10, atol=1e-12, **kwargs)
+
+
+def _assigned() -> KineticModelBuilder:
+    """_chain with an assigned parameter and an assigned initial value."""
+    return (
+        _chain()
+        .add_parameter("k3", InitialAssignment(fn=fns.mul, args=["k1", "k2"]))
+        .add_reaction(
+            "v3", fns.mass_action_1s, args=["x", "k3"], stoichiometry={"x": -1}
+        )
+        .update_variable("y", InitialAssignment(fn=fns.mul, args=["k1", "k2"]))
+    )
+
+
+_ASSIGNED_WRT = ["k1", "k2", "x"]
+
+
+def _python_reference(
+    model: KineticModelBuilder, time_points: np.ndarray
+) -> forward_sensitivities.ForwardSensitivities:
+    return forward_sensitivities.time_course(
+        model,
+        time_points,
+        _ASSIGNED_WRT,
+        integrator=functools.partial(Scipy, rtol=1e-10, atol=1e-12),
+        method="forward",
     ).unwrap_or_err()
-    assert sens.method == "finite_difference"
-    with pytest.raises(ValueError, match="Native"):
+
+
+@pytest.mark.parametrize(
+    ("backend", "method"),
+    [
+        ("llvm", "Radau"),
+        ("llvm", "LSODA"),
+        ("llvm", "CVODE_BDF"),
+        ("wasm", "Radau"),
+        ("wasm", "CVODE_Adams"),
+    ],
+)
+def test_native_matches_the_python_augmented_path(backend: str, method: str) -> None:
+    model = _assigned()
+    integrator = _native(backend=backend, method=method)
+    got = forward_sensitivities.time_course(
+        model, T, _ASSIGNED_WRT, integrator=integrator, method="forward"
+    ).unwrap_or_err()
+    ref = _python_reference(model, T)
+    assert got.method == "forward"
+    pd.testing.assert_frame_equal(got.simulated, ref.simulated, rtol=1e-7)
+    for k in _ASSIGNED_WRT:
+        # reactions and derived values too
+        assert list(got.derivatives[k].columns) == list(ref.derivatives[k].columns)
+        np.testing.assert_allclose(
+            got.derivatives[k].to_numpy(),
+            ref.derivatives[k].to_numpy(),
+            rtol=1e-6,
+            atol=1e-9,
+        )
+
+
+def test_native_matches_finite_differences() -> None:
+    model = _assigned()
+    integrator = _native()
+    got = forward_sensitivities.time_course(
+        model, T, _ASSIGNED_WRT, integrator=integrator
+    ).unwrap_or_err()
+    fd = forward_sensitivities.time_course(
+        model,
+        T,
+        _ASSIGNED_WRT,
+        integrator=integrator,
+        method="finite_difference",
+        displacement=1e-5,
+    ).unwrap_or_err()
+    assert got.method == "forward"
+    for k in _ASSIGNED_WRT:
+        np.testing.assert_allclose(
+            got.derivatives[k].to_numpy(),
+            fd.derivatives[k].to_numpy(),
+            rtol=1e-5,
+            atol=1e-7,
+        )
+
+
+def test_native_time_points() -> None:
+    integrator = _native()
+    time_points = np.array([0.0, 1.0, 2.0])
+    got = forward_sensitivities.time_course(
+        _assigned(), time_points, _ASSIGNED_WRT, integrator=integrator
+    ).unwrap_or_err()
+    ref = _python_reference(_assigned(), time_points)
+    assert list(got.simulated.index) == list(time_points)
+    np.testing.assert_allclose(
+        got.derivatives["k1"].to_numpy(),
+        ref.derivatives["k1"].to_numpy(),
+        rtol=1e-6,
+        atol=1e-9,
+    )
+    # Only t = 0: the initial sensitivities, y(0) = k1 k2
+    got = forward_sensitivities.time_course(
+        _assigned(), [0.0], _ASSIGNED_WRT, integrator=integrator
+    ).unwrap_or_err()
+    assert list(got.simulated.index) == [0.0]
+    assert got.derivatives["k1"].loc[0.0, "y"] == pytest.approx(2.0, rel=1e-6)
+    assert got.derivatives["x"].loc[0.0, "x"] == 1.0
+    assert got.derivatives["k2"].loc[0.0, "x"] == 0.0
+
+
+def test_native_explicit_y0_and_initial_values_only() -> None:
+    integrator = _native()
+    y0 = {"x": 1.5, "y": 0.25}
+    got = forward_sensitivities.time_course(
+        _chain(), T, ["x", "y"], y0=y0, integrator=integrator
+    ).unwrap_or_err()
+    # x(t) = x0 exp(-k1 t)
+    np.testing.assert_allclose(got.derivatives["x"]["x"], np.exp(-0.5 * T), rtol=1e-8)
+    np.testing.assert_allclose(got.derivatives["y"]["x"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(got.simulated["x"], 1.5 * np.exp(-0.5 * T), rtol=1e-8)
+
+
+def test_native_integration_failure_is_a_result() -> None:
+    res = forward_sensitivities.time_course(
+        _chain(), T, ["k1"], integrator=_native(nmax=1), method="forward"
+    )
+    assert isinstance(res.value, Exception)
+
+
+def test_native_compiles_once_per_structure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+
+    integrator = _native()
+    calls: list[int] = []
+    original = native_forward._compile
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native_forward, "_compile", counting)
+    model = _chain()
+    forward_sensitivities.time_course(model, T, ["k1"], integrator=integrator)
+    model.update_parameter("k1", 0.7).update_variable("x", 3.0)
+    sens = forward_sensitivities.time_course(
+        model, T, ["k1"], integrator=integrator
+    ).unwrap_or_err()
+    assert len(calls) == 1
+    np.testing.assert_allclose(
+        sens.derivatives["k1"]["x"], -T * 3.0 * np.exp(-0.7 * T), rtol=1e-7
+    )
+
+
+def test_native_compile_failures_fall_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+
+    integrator = _native()
+    calls: list[int] = []
+
+    def fail(*_: object, **__: object) -> None:
+        calls.append(1)
+        msg = "boom"
+        raise native_forward.NativeUnsupported(msg)
+
+    monkeypatch.setattr(native_forward, "_compile", fail)
+    monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
+    model = _chain()
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            sens = forward_sensitivities.time_course(
+                model, T, ["k1"], integrator=integrator
+            ).unwrap_or_err()
+            assert sens.method == "finite_difference"
+    # Failures are cached, and warned about once
+    assert len(calls) == 1
+    assert [r.getMessage() for r in caplog.records] == [
+        "Using finite-difference sensitivities, as Native can't compile them (boom)"
+    ]
+    with pytest.raises(ValueError, match="boom"):
         forward_sensitivities.time_course(
-            _chain(), T, ["k1"], integrator=integrator, method="forward"
+            model, T, ["k1"], integrator=integrator, method="forward"
+        )
+
+
+def test_native_steady_state() -> None:
+    integrator = _native()
+    got = forward_sensitivities.steady_state(
+        _reversible(), ["kf", "kr", "A"], integrator=integrator, method="forward"
+    ).unwrap_or_err()
+    ref = forward_sensitivities.steady_state(
+        _reversible(), ["kf", "kr", "A"], method="forward"
+    ).unwrap_or_err()
+    assert got.method == "forward"
+    for k in ("kf", "kr", "A"):
+        np.testing.assert_allclose(
+            got.derivatives[k].to_numpy(),
+            ref.derivatives[k].to_numpy(),
+            rtol=1e-6,
+            atol=1e-9,
         )
 
 
@@ -537,3 +734,113 @@ def test_runner_passes_parallel_to_finite_differences() -> None:
     pd.testing.assert_frame_equal(
         sens.derivatives["k1"], expected.derivatives["k1"], check_exact=True
     )
+
+
+def test_native_radau_cap_uses_finite_differences(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+
+    # _chain with ["k1", "k2"]: 2 states x (1 + 2 directions) = 6
+    monkeypatch.setattr(native_forward, "RADAU_MAX_SIZE", 5)
+    monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
+
+    def run(method: str, solver: str) -> str:
+        return (
+            forward_sensitivities.time_course(
+                _chain(),
+                T,
+                ["k1", "k2"],
+                integrator=_native(method=solver),
+                method=method,  # type: ignore[arg-type]
+            )
+            .unwrap_or_err()
+            .method
+        )
+
+    with caplog.at_level(logging.WARNING):
+        assert run("auto", "Radau") == "finite_difference"
+    # A performance choice, not a failure: no warning
+    assert caplog.records == []
+    assert run("forward", "Radau") == "forward"
+    assert run("auto", "LSODA") == "forward"
+    monkeypatch.setattr(native_forward, "RADAU_MAX_SIZE", 6)
+    assert run("auto", "Radau") == "forward"
+
+
+def test_native_starts_at_the_integrators_t0() -> None:
+    times = np.array([1.0, 2.0, 4.0])
+    got = forward_sensitivities.time_course(
+        _chain(), times, ["k1", "x"], integrator=_native(t0=1.0)
+    ).unwrap_or_err()
+    ref = forward_sensitivities.time_course(
+        _chain(),
+        times,
+        ["k1", "x"],
+        integrator=functools.partial(Scipy, rtol=1e-10, atol=1e-12, t0=1.0),
+        method="forward",
+    ).unwrap_or_err()
+    assert got.method == "forward"
+    # x(t) = 2 exp(-k1 (t - 1))
+    np.testing.assert_allclose(got.simulated["x"], 2 * np.exp(-0.5 * (times - 1)))
+    for k in ("k1", "x"):
+        np.testing.assert_allclose(
+            got.derivatives[k].to_numpy(),
+            ref.derivatives[k].to_numpy(),
+            rtol=1e-6,
+            atol=1e-9,
+        )
+
+
+def test_native_options_are_checked_like_for_simulations() -> None:
+    with pytest.raises(ValueError, match="reuse_jacobian"):
+        forward_sensitivities.time_course(
+            _chain(),
+            T,
+            ["k1"],
+            integrator=_native(method="LSODA", reuse_jacobian=True),
+            method="forward",
+        )
+
+
+def test_native_radau_cap_applies_to_response_coefficients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mxlpy import mca  # noqa: PLC0415
+    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+
+    runner = KineticRunner(integrator=_native())
+    model = _chain()
+
+    def forward() -> pd.DataFrame | None:
+        return mca._forward_response_coefficients(
+            model, ["k1", "k2"], runner, normalized=False, time_points=T
+        )
+
+    assert forward() is not None
+    monkeypatch.setattr(native_forward, "RADAU_MAX_SIZE", 5)
+    # The caller computes finite differences in parallel instead
+    assert forward() is None
+
+
+def test_diffrax_steady_states_use_forward_sensitivities() -> None:
+    pytest.importorskip("diffrax")
+    diffrax = pytest.importorskip("mxlpy.integrators.int_diffrax")
+    got = forward_sensitivities.steady_state(
+        _reversible(), ["kf", "A"], integrator=diffrax.Diffrax, method="forward"
+    ).unwrap_or_err()
+    ref = forward_sensitivities.steady_state(
+        _reversible(), ["kf", "A"], method="forward"
+    ).unwrap_or_err()
+    for k in ("kf", "A"):
+        np.testing.assert_allclose(
+            got.derivatives[k].to_numpy(),
+            ref.derivatives[k].to_numpy(),
+            rtol=1e-5,
+            atol=1e-8,
+        )
+    # Time courses still need finite differences with Diffrax
+    with pytest.raises(ValueError, match="Diffrax"):
+        forward_sensitivities.time_course(
+            _reversible(), T, ["kf"], integrator=diffrax.Diffrax, method="forward"
+        )

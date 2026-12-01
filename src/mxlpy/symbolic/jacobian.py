@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import atexit
 import functools
 import weakref
 from dataclasses import dataclass
@@ -41,6 +42,9 @@ __all__ = ["jacobian_fn"]
 _GENERATED: weakref.WeakKeyDictionary[object, dict[tuple, Any]] = (
     weakref.WeakKeyDictionary()
 )
+# Compiled wasm entries (Native's adjoints and sensitivities) can't be freed
+# once the interpreter has started shutting down
+atexit.register(_GENERATED.clear)
 
 
 def _generated[T](

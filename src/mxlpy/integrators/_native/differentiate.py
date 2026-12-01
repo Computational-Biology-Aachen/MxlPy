@@ -62,22 +62,25 @@ def _differentiate(
     return assignments, [[tangent(out, t) for t in tangents] for out in outputs]
 
 
-def augmented(low: Lowered, theta: list[int]) -> Lowered:
+def augmented(low: Lowered, theta: list[int], n_free: int = 0) -> Lowered:
     """States and their sensitivities to the parameters `theta` (indices into pars).
 
     The sensitivities are inputs `y{n}`, ... and outputs after the states,
-    parameter-major, as mxl-solvers' jacobian_wrapper.c reads them.
+    parameter-major, as mxl-solvers' jacobian_wrapper.c reads them. `n_free`
+    more directions follow the parameter ones, seeded by the states only
+    (`dS/dt = J S`): the sensitivities to initial values.
     """
     n = low.n
     seeds: list[_Seed] = [
         {sympy.Symbol(f"y{i}"): sympy.Symbol(f"y{n + j * n + i}") for i in range(n)}
-        | {sympy.Symbol(f"p{k}"): sympy.Integer(1)}
-        for j, k in enumerate(theta)
+        | ({sympy.Symbol(f"p{k}"): sympy.Integer(1)} if k is not None else {})
+        for j, k in enumerate([*theta, *[None] * n_free])
     ]
     assignments, d = _differentiate(low, seeds, low.dydt)
-    sens = [d[i][j] for j in range(len(theta)) for i in range(n)]
+    m = len(seeds)
+    sens = [d[i][j] for j in range(m) for i in range(n)]
     return Lowered(
-        n=n * (1 + len(theta)),
+        n=n * (1 + m),
         par_names=low.par_names,
         assignments=assignments,
         dydt=[*low.dydt, *sens],
