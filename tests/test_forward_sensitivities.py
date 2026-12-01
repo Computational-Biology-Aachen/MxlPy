@@ -2,6 +2,7 @@
 
 import copy
 import functools
+import logging
 import math
 import pickle
 
@@ -344,7 +345,10 @@ def test_partial_native_uses_finite_differences() -> None:
         )
 
 
-def test_events_use_finite_differences() -> None:
+def test_events_use_finite_differences(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
     model = _chain().add_event(
         "reset",
         fns.minus,
@@ -352,10 +356,18 @@ def test_events_use_finite_differences() -> None:
         assignments={"y": Derived(fn=fns.constant, args=["k2"])},
         direction="falling",
     )
-    sens = forward_sensitivities.time_course(
-        model, T, ["k1"], integrator=Scipy
-    ).unwrap_or_err()
-    assert sens.method == "finite_difference"
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            sens = forward_sensitivities.time_course(
+                model, T, ["k1"], integrator=Scipy
+            ).unwrap_or_err()
+            assert sens.method == "finite_difference"
+    warned = [r.getMessage() for r in caplog.records]
+    assert warned == ["Using finite-difference sensitivities, as the model has events"]
+    with pytest.raises(ValueError, match="events"):
+        forward_sensitivities.time_course(
+            model, T, ["k1"], integrator=Scipy, method="forward"
+        )
 
 
 def test_jacobian_refreshes_data_constants() -> None:

@@ -336,6 +336,15 @@ def test_events(monkeypatch: pytest.MonkeyPatch) -> None:
         _with_event(), w, ["k1"], integrator=Scipy
     ).unwrap_or_err()
     assert res.method == "finite_difference"
+    # An explicit forward method raises instead of falling back
+    with pytest.raises(ValueError, match="events"):
+        adjoint_sensitivities.time_course(
+            _with_event(), w, ["k1"], method="forward", integrator=Scipy
+        )
+    with pytest.raises(ValueError, match="events"):
+        adjoint_sensitivities.steady_state_pullback(
+            _with_event(), ["k1"], method="forward", integrator=Scipy
+        )
 
 
 def _unparsable(x: float, k: float) -> float:
@@ -917,3 +926,54 @@ def test_power_of_zero_state_has_finite_adjoint(
     got, expected = adj.gradient.to_numpy(float), fd.gradient.to_numpy(float)
     assert np.isfinite(got).all()
     np.testing.assert_allclose(got, expected, rtol=1e-6)
+
+
+def test_protocol_finite_difference_fallbacks_warn_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mxlpy.forward_sensitivities._core as forward_core  # noqa: PLC0415
+
+    monkeypatch.setattr(forward_core, "_WARNED", set())
+    w = _cotangents(["x"], _PROTOCOL_TIMES)
+    wrt = ["k1", "k2", "x"]
+    # adjoints fail on assignments depending on the protocol
+    model = _with_input().add_parameter(
+        "k3", InitialAssignment(fn=fns.mul, args=["u", "k1"])
+    )
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            res = adjoint_sensitivities.protocol_time_course(
+                model, _PROTOCOL, w, wrt
+            ).unwrap_or_err()
+            assert res.method == "finite_difference"
+    assert [r.getMessage() for r in caplog.records] == [
+        "Using finite-difference sensitivities, as the continuous_adjoint method failed"
+    ]
+    caplog.clear()
+    # auto would use adjoints for this many parameters, if not for the event
+    events = _with_input().add_event(
+        "reset",
+        fns.minus,
+        trigger_args=["x", "k1"],
+        assignments={"y": Derived(fn=fns.constant, args=["k2"])},
+        direction="falling",
+    )
+    with caplog.at_level(logging.WARNING):
+        res = adjoint_sensitivities.protocol_time_course(
+            events, _PROTOCOL, w, wrt, integrator=Scipy
+        ).unwrap_or_err()
+    assert res.method == "finite_difference"
+    assert [r.getMessage() for r in caplog.records] == [
+        "Using finite-difference sensitivities, as the model has events"
+    ]
+    caplog.clear()
+    # a runner asked for forward sensitivities can't use them for protocols
+    runner = KineticRunner(derivatives="forward")
+    with caplog.at_level(logging.WARNING):
+        res = runner.protocol_time_course_pullback(
+            _with_input(), _PROTOCOL, _PROTOCOL_TIMES, ["k1"], columns=["x"]
+        ).unwrap_or_err()
+    assert res.method == "finite_difference"
+    assert [r.getMessage() for r in caplog.records] == [
+        "Using finite-difference sensitivities, as forward sensitivities don't support protocols"
+    ]

@@ -27,6 +27,7 @@ from mxlpy.forward_sensitivities._core import (
     _select_times,
     _unwrap,
     _values,
+    _warn_once,
 )
 from mxlpy.integrators import DefaultIntegrator
 from mxlpy.simulator import Simulator, _normalise_protocol_index
@@ -42,6 +43,7 @@ from mxlpy.types import Result
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from mxlpy.forward_sensitivities import ForwardMethod
     from mxlpy.integrators import IntegratorType
     from mxlpy.symbolic.jacobian import CompiledVjp
     from mxlpy.types import Array, ArrayLike, DerivativeMethod, DynamicModel, Rhs
@@ -1238,6 +1240,14 @@ def _time_course_pullback(
     candidates = _candidates(
         method, model, len(wrt), integrator, protocol=protocol is not None
     )
+    if (
+        method == "auto"
+        and protocol is not None
+        and getattr(model, "_events", None)
+        # Without events, auto would use adjoints
+        and (_discrete.supports(integrator) or len(wrt) >= PROTOCOL_ADJOINT_THRESHOLD)
+    ):
+        _warn_once("Using finite-difference sensitivities, as the model has events")
     for i, candidate in enumerate(candidates):
         last = i == len(candidates) - 1
         try:
@@ -1251,21 +1261,31 @@ def _time_course_pullback(
                 y0=y0,
                 integrator=integrator,
                 displacement=displacement,
+                # Only a requested forward method raises instead of falling
+                # back to finite differences
+                forward_method="forward" if method == "forward" else "auto",
             )
         except Exception as e:
             if last:
                 raise
-            _LOGGER.debug("Using %s instead of %s: %s", candidates[i + 1], candidate, e)
+            _fall_back(candidate, candidates[i + 1], e)
             continue
         # A failed solve, e.g. of the discrete adjoint's tighter Newton
         # iterations, may still succeed with the next method
         if last or not isinstance(res.value, Exception):
             return res
-        _LOGGER.debug(
-            "Using %s instead of %s: %s", candidates[i + 1], candidate, res.value
-        )
+        _fall_back(candidate, candidates[i + 1], res.value)
     msg = "unreachable"
     raise AssertionError(msg)
+
+
+def _fall_back(candidate: _Method, fallback: _Method, error: Exception) -> None:
+    """Report trying the next method; warns once on reaching finite differences."""
+    _LOGGER.debug("Using %s instead of %s: %s", fallback, candidate, error)
+    if fallback == "finite_difference":
+        _warn_once(
+            f"Using finite-difference sensitivities, as the {candidate} method failed"
+        )
 
 
 def _build(
@@ -1279,6 +1299,7 @@ def _build(
     y0: dict[str, float] | None,
     integrator: IntegratorType,
     displacement: float,
+    forward_method: ForwardMethod,
 ) -> Result[Pullback]:
     if method == "discrete_adjoint":
         return _discrete_pullback(
@@ -1322,7 +1343,7 @@ def _build(
             y0=y0,
             integrator=integrator,
             outputs=outputs,
-            method="auto" if method == "forward" else "finite_difference",
+            method=forward_method if method == "forward" else "finite_difference",
             displacement=displacement,
         )
     if isinstance(sens := res.value, Exception):
@@ -1602,7 +1623,7 @@ def steady_state_pullback(
         y0=y0,
         integrator=integrator,
         outputs=outputs,
-        method="finite_difference" if method == "finite_difference" else "auto",
+        method=method if method in ("forward", "finite_difference") else "auto",
         displacement=displacement,
         tolerance=tolerance,
         rel_norm=rel_norm,

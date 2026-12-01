@@ -49,6 +49,7 @@ from mxlpy import adjoint_sensitivities, forward_sensitivities
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.forward_sensitivities._core import _warn_once
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
 from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 from mxlpy.simulator import Simulator
@@ -341,12 +342,19 @@ class _IntegratingRunner[
             wrt,
             columns=columns,
             integrator=self.integrator,
-            # Forward sensitivities don't support protocols
-            method="finite_difference"
-            if self.derivatives == "forward"
-            else self.derivatives,
+            method=self._protocol_method,
             displacement=self.displacement,
         )
+
+    @property
+    def _protocol_method(self) -> DerivativeMethod:
+        """Method of protocol pullbacks, which forward sensitivities don't support."""
+        if self.derivatives != "forward":
+            return self.derivatives
+        _warn_once(
+            "Using finite-difference sensitivities, as forward sensitivities don't support protocols"
+        )
+        return "finite_difference"
 
     @property
     def _forward_method(self) -> ForwardMethod:

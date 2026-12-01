@@ -689,6 +689,7 @@ def _resolve(
         if method == "forward":
             msg = f"Forward sensitivities aren't supported, as {reason}"
             raise ValueError(msg)
+        _warn_once(f"Using finite-difference sensitivities, as {reason}")
         return None, outputs
 
     try:
@@ -742,7 +743,9 @@ def time_course(
     method
         `forward` integrates the sensitivity equations, `finite_difference`
         perturbs every parameter and simulates again, `auto` uses forward
-        sensitivities unless the model can't be differentiated symbolically
+        sensitivities unless the model can't be differentiated symbolically,
+        has events or the integrator compiles it (e.g. `Native`): finite
+        differences then, with a warning. `forward` raises in these cases
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well. Too
@@ -853,7 +856,9 @@ def steady_state(
     method
         `forward` uses the implicit function theorem, `finite_difference`
         perturbs every parameter and simulates again, `auto` uses forward
-        sensitivities unless the model can't be differentiated symbolically
+        sensitivities unless the model can't be differentiated symbolically,
+        has events or the integrator compiles it (e.g. `Native`): finite
+        differences then, with a warning. `forward` raises in these cases
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well. Too
