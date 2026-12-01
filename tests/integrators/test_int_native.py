@@ -301,6 +301,20 @@ def sqrt_at_zero() -> Model:
     return _ramped(_sqrt_drive)
 
 
+def _cubed_sqrt_drive(a: float) -> float:
+    return a * np.sqrt(a)
+
+
+def mixed_column_at_zero() -> Model:
+    """At y0 (a = 0), column a is NaN in the compiled d sqrt(a^2) / da and in the differences of a sqrt(a)."""
+    return (
+        _ramped(_abs_drive)
+        .add_variable("z", 0.0)
+        .add_reaction("drive_z", _cubed_sqrt_drive, stoichiometry={"z": 1}, args=["a"])
+        .add_reaction("loss_z", mass_action_1s, stoichiometry={"z": -1}, args=["z", "k"])
+    )  # fmt: skip
+
+
 def _sqrt_decay(x: float, c: float, k: float) -> float:
     return k * x * np.sqrt(c - x)
 
@@ -324,6 +338,7 @@ def sqrt_off_trajectory() -> Model:
         (abs_at_zero, True, True),
         (sqrt_off_trajectory, True, False),
         (sqrt_at_zero, False, True),
+        (mixed_column_at_zero, False, True),
     ],
 )
 def test_analytic_jacobian_with_non_finite_entries(

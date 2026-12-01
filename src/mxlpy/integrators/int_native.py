@@ -319,8 +319,9 @@ def _check_jacobian(
 
     Its finite entries must agree, at y0 and at random states. Non-finite
     entries are allowed: the solvers replace columns holding them by finite
-    differences (mxl-solvers' finite_jacobian). Not at y0 if the differences
-    are non-finite there too (d sqrt(x) / dx at x = 0), where the solvers start.
+    differences (mxl-solvers' finite_jacobian). Not at y0, where the solvers
+    start, if such a column's differences are non-finite too (d sqrt(x) / dx
+    at x = 0), even in another entry.
     """
     pars = _parameters(model, names)
     n = len(y0)
@@ -335,7 +336,8 @@ def _check_jacobian(
             up[j] += h
             down[j] -= h
             expected[:, j] = (rhs.rhs(t, up, pars) - rhs.rhs(t, down, pars)) / (2 * h)
-        if i == 0 and (~np.isfinite(got) & ~np.isfinite(expected)).any():
+        broken = ~np.isfinite(got).all(axis=0) & ~np.isfinite(expected).all(axis=0)
+        if i == 0 and broken.any():
             msg = "Compiled Jacobian and its finite differences aren't finite at y0"
             raise NativeLoweringError(msg)
         mask = checked_entries(got, expected, strict=False)
