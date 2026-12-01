@@ -20,7 +20,8 @@ from scipy.integrate import simpson
 import mxlpy
 from mxlpy import Model, OdeModelBuilder, Scipy, Simulator, scan
 from mxlpy.fns import constant, mass_action_1s, mass_action_2s
-from mxlpy.integrators._native.lower import content_key
+from mxlpy.integrators._native import differentiate
+from mxlpy.integrators._native.lower import content_key, lower
 from mxlpy.parallel import parallelise
 from mxlpy.runners import KineticRunner, precompile
 from mxlpy.types import IntegrationFailure, NoSteadyState, Result
@@ -268,6 +269,99 @@ def test_reuse_jacobian_stays_correct(backend: Any) -> None:
         ).simulate(100)
     )
     assert got[-1] == pytest.approx(expected[-1], rel=1e-3, abs=1e-5)
+
+
+def _sqrt_drive(a: float) -> float:
+    return np.sqrt(a)
+
+
+def _abs_drive(a: float) -> float:
+    return np.sqrt(a * a)
+
+
+def _ramped(drive: Any) -> Model:
+    """`a` ramps up from 0, driving `x`."""
+    return (
+        Model()
+        .add_variables({"a": 0.0, "x": 0.0})
+        .add_parameters({"k": 1.0, "one": 1.0})
+        .add_reaction("ramp", constant, stoichiometry={"a": 1}, args=["one"])
+        .add_reaction("drive", drive, stoichiometry={"x": 1}, args=["a"])
+        .add_reaction("loss", mass_action_1s, stoichiometry={"x": -1}, args=["x", "k"])
+    )  # fmt: skip
+
+
+def abs_at_zero() -> Model:
+    """d sqrt(a^2) / da = a / sqrt(a^2) is NaN at y0 (a = 0), its differences aren't."""
+    return _ramped(_abs_drive)
+
+
+def sqrt_at_zero() -> Model:
+    """d sqrt(a) / da is inf at y0 (a = 0), and central differences take sqrt(-h)."""
+    return _ramped(_sqrt_drive)
+
+
+def _sqrt_decay(x: float, c: float, k: float) -> float:
+    return k * x * np.sqrt(c - x)
+
+
+def sqrt_off_trajectory() -> Model:
+    """NaN at the random check states with x > c, but x decays from 0.95 < c."""
+    return (
+        Model()
+        .add_variables({"x": 0.95})
+        .add_parameters({"c": 1.0, "k": 1.0})
+        .add_reaction("decay", _sqrt_decay, stoichiometry={"x": -1}, args=["x", "c", "k"])
+    )  # fmt: skip
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered in sqrt:RuntimeWarning")
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("method", ["Radau", "LSODA"])
+@pytest.mark.parametrize(
+    ("factory", "accepted", "non_finite_at_y0"),
+    [
+        (abs_at_zero, True, True),
+        (sqrt_off_trajectory, True, False),
+        (sqrt_at_zero, False, True),
+    ],
+)
+def test_analytic_jacobian_with_non_finite_entries(
+    backend: Any,
+    method: str,
+    factory,  # noqa: ANN001
+    accepted: bool,  # noqa: FBT001
+    non_finite_at_y0: bool,  # noqa: FBT001
+) -> None:
+    """Non-finite Jacobian entries are used unless the solvers can't difference them at y0.
+
+    NaN off the trajectory doesn't reject the Jacobian either.
+    """
+    from mxlpy.integrators import int_native
+
+    model = factory()
+    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
+    rhs = int_native._compile(model, backend, 0.0, y0)
+    jac = int_native._compile_jacobian(model, backend, 0.0, y0, rhs)
+    assert (jac is not None) == accepted
+    lowered = int_native._backend_module(backend).compile_model(
+        differentiate.jacobian(lower(model))
+    )
+    pars = int_native._parameters(model, rhs.par_names)
+    at_y0 = lowered.eval_rows(np.array([0.0]), y0[None, :], pars, len(y0) ** 2)
+    assert (not np.isfinite(at_y0).all()) == non_finite_at_y0
+
+    _, expected = _values(Simulator(factory(), integrator=_tight_scipy()).simulate(5))
+    for jacobian_method in ("analytic", "finite_difference"):
+        integrator = _native(
+            backend,
+            method=method,
+            jacobian_method=jacobian_method,
+            rtol=1e-10,
+            atol=1e-10,
+        )
+        _, got = _values(Simulator(factory(), integrator=integrator).simulate(5))
+        assert got[-1] == pytest.approx(expected[-1], rel=1e-5, abs=1e-6)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

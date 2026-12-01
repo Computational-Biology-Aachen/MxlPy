@@ -330,12 +330,14 @@ def _check_jacobian(
 
     Its finite entries must agree, at y0 and at random states. Non-finite
     entries are allowed: the solvers replace columns holding them by finite
-    differences (mxl-solvers' finite_jacobian).
+    differences (mxl-solvers' finite_jacobian). Not at y0 if the differences
+    are non-finite there too (d sqrt(x) / dx at x = 0), where the solvers start.
     """
     pars = _parameters(model, names)
     n = len(y0)
     checked = 0
-    for y in check_states(np.asarray(y0, dtype=float), _CHECK_STATES, seed=1):
+    states = check_states(np.asarray(y0, dtype=float), _CHECK_STATES, seed=1)
+    for i, y in enumerate(states):
         got = jac.eval_rows(np.array([t]), y[None, :], pars, n * n)[0].reshape(n, n).T
         expected = np.empty((n, n))
         for j in range(n):
@@ -344,6 +346,9 @@ def _check_jacobian(
             up[j] += h
             down[j] -= h
             expected[:, j] = (rhs.rhs(t, up, pars) - rhs.rhs(t, down, pars)) / (2 * h)
+        if i == 0 and (~np.isfinite(got) & ~np.isfinite(expected)).any():
+            msg = "Compiled Jacobian and its finite differences aren't finite at y0"
+            raise NativeLoweringError(msg)
         mask = checked_entries(got, expected, strict=False)
         if not mask.any():
             continue
