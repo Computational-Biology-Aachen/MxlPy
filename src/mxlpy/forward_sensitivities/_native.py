@@ -10,7 +10,9 @@ difference the Jacobian of the whole augmented system.
 The compiled code only depends on the model's structure: one direction per
 compiled parameter with S(0) = 0, and one state-seeded direction per requested
 name with non-zero initial sensitivities. The requested sensitivities are their
-linear combination with the (numeric) chain-rule factors.
+linear combination with the (numeric) chain-rule factors. It's checked
+against Native's compiled model and shared with parallel workers by content
+(`integrators._native.compiled.shared`).
 """
 
 from __future__ import annotations
@@ -24,17 +26,19 @@ from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     backend_module,
     cached,
+    check_tangents,
     compile_augmented,
     initial_values,
     lower_checked,
     native_options,
     parameters,
+    shared,
 )
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
     from mxlpy.integrators import IntegratorType
-    from mxlpy.integrators._native.lower import Lowered
+    from mxlpy.integrators.int_native import _Entry
     from mxlpy.types import Array, DynamicModel
 
 __all__ = [
@@ -63,7 +67,7 @@ class TooLarge(NativeUnsupported):
 class _Compiled:
     """The compiled augmented system, with the parameter order it reads."""
 
-    low: Lowered
+    par_names: list[str]
     function: Any
 
 
@@ -93,18 +97,52 @@ def too_large(method: str, n: int, n_directions: int) -> str | None:
 
 
 def _compile(
-    model: DynamicModel, wrt: list[str], n_free: int, backend_name: str
+    model: DynamicModel, wrt: list[str], n_free: int, backend: str, plain: _Entry
 ) -> _Compiled:
-    low, theta = lower_checked(model, wrt)
-    _, augmented = compile_augmented(
-        low,
-        theta,
-        backend=backend_module(backend_name),
-        pars=parameters(model, low.par_names),
-        y0=initial_values(model),
-        n_free=n_free,
+    """The checked augmented system, shared with parallel workers.
+
+    `plain` is Native's compiled model, which the check differences.
+    """
+    y0 = initial_values(model)
+
+    def build() -> tuple[list[str], list[Any]]:
+        low, theta = lower_checked(model, wrt)
+        if low.par_names != plain.par_names:
+            msg = "the compiled model reads other parameters"
+            raise NativeUnsupported(msg)
+        _, augmented = compile_augmented(
+            low,
+            theta,
+            backend=backend_module(backend),
+            pars=parameters(model, low.par_names),
+            y0=y0,
+            n_free=n_free,
+            plain=plain.compiled,
+        )
+        return low.par_names, [augmented]
+
+    def check(par_names: list[str], functions: list[Any]) -> None:
+        if par_names != plain.par_names:
+            msg = "the compiled model reads other parameters"
+            raise NativeUnsupported(msg)
+        check_tangents(
+            functions[0],
+            plain.compiled,
+            theta=[par_names.index(k) for k in wrt],
+            pars=parameters(model, par_names),
+            y0=y0,
+            n_free=n_free,
+        )
+
+    par_names, (augmented,) = shared(
+        model,
+        ("native_forward", tuple(wrt), n_free),
+        backend,
+        ("augmented",),
+        build=build,
+        check=check,
     )
-    return _Compiled(low=low, function=augmented)
+    return _Compiled(par_names=par_names, function=augmented)
 
 
 def time_course(
@@ -130,6 +168,7 @@ def time_course(
     """
     from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _compile as _compile_plain  # noqa: PLC0415
 
     native_options(integrator)
     # The integrator itself checks its options and resolves the backend, like
@@ -153,9 +192,16 @@ def time_course(
     c = cached(
         model,
         ("native_forward", backend, tuple(compiled_wrt), len(free)),
-        lambda: _compile(model, compiled_wrt, len(free), backend),
+        lambda: _compile(
+            model,
+            compiled_wrt,
+            len(free),
+            backend,
+            # Cached, Native compiled it when it was created
+            _compile_plain(model, backend, t0, np.asarray(x0, dtype=float)),
+        ),
     )
-    pars = parameters(model, c.low.par_names)
+    pars = parameters(model, c.par_names)
     z0 = np.concatenate([x0, np.zeros(n * m_c), *(s0[:, r] for r in free)]).astype(
         float
     )

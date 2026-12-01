@@ -7,7 +7,8 @@ model) and the derived targets with their gradients are compiled by Native's
 LLVM or wasm backend. `mxn_adjoint_vjp` (mxlpy-native or solvers.wasm) then
 runs the forward and the backward solve, with the parameter quadrature, in C.
 Problems it can't express raise `NativeUnsupported`, and the caller falls back
-to the Python adjoint.
+to the Python adjoint. The compiled functions are shared with parallel workers
+by content (`integrators._native.compiled.shared`).
 """
 
 from __future__ import annotations
@@ -24,11 +25,13 @@ from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     backend_module,
     cached,
+    check_gradients,
     compile_derived,
     initial_values,
     lower_checked,
     native_options,
     parameters,
+    shared,
 )
 from mxlpy.types import IntegrationFailure
 
@@ -54,9 +57,13 @@ _SETUP_ERRORS = {
 
 @dataclass
 class _Compiled:
-    """The compiled functions of a model, kept alive while their addresses are used."""
+    """The compiled functions of a model, kept alive while their addresses are used.
 
-    low: Lowered
+    `low` is the lowered model if it was compiled here, None if shared.
+    """
+
+    low: Lowered | None
+    par_names: list[str]
     theta: list[int]
     target_kind: list[int]
     target_index: list[int]
@@ -102,7 +109,6 @@ def supports(integrator: IntegratorType) -> bool:
 def _check_adjoint(
     adjoint: Any,
     plain: Any,
-    low: Lowered,
     theta: list[int],
     *,
     pars: Array,
@@ -123,7 +129,7 @@ def _check_adjoint(
     )
 
     rng = np.random.default_rng(0)
-    n = low.n
+    n = len(y0)
     lam = rng.uniform(-1, 1, n)
     columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(y0, 2, seed=0)):
@@ -145,30 +151,70 @@ def _check_adjoint(
 def _compile(
     model: DynamicModel, wrt: list[str], outputs: list[str], backend_name: str
 ) -> _Compiled:
+    """The checked model, adjoint and derived functions, shared with parallel workers."""
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _check_rhs  # noqa: PLC0415
 
     if getattr(model, "_events", None):
         msg = "the model has events"
         raise NativeUnsupported(msg)
-    low, theta = lower_checked(model, wrt)
     var_names = list(model.get_variable_names())
     derived = [c for c in outputs if c not in var_names]
-
-    backend = backend_module(backend_name)
-    try:
-        plain = backend.compile_model(low)
-        adjoint = backend.compile_model(
-            differentiate.adjoint(low, theta), adjoint=low.n
-        )
-    except Exception as e:
-        msg = f"the adjoint can't be compiled ({e})"
-        raise NativeUnsupported(msg) from e
-    pars = parameters(model, low.par_names)
     y0 = initial_values(model)
-    _check_adjoint(adjoint, plain, low, theta, pars=pars, y0=y0)
-    compiled = _Compiled(
-        low=low,
-        theta=theta,
+    lowered: list[Lowered] = []
+
+    def build() -> tuple[list[str], list[Any]]:
+        low, theta = lower_checked(model, wrt)
+        backend = backend_module(backend_name)
+        try:
+            plain = backend.compile_model(low)
+            adjoint = backend.compile_model(
+                differentiate.adjoint(low, theta), adjoint=low.n
+            )
+        except Exception as e:
+            msg = f"the adjoint can't be compiled ({e})"
+            raise NativeUnsupported(msg) from e
+        pars = parameters(model, low.par_names)
+        _check_adjoint(adjoint, plain, theta, pars=pars, y0=y0)
+        functions = [plain, adjoint]
+        if derived:
+            functions += compile_derived(
+                model, derived, theta, n=low.n, pars=pars, y0=y0, backend=backend
+            )
+        lowered.append(low)
+        return low.par_names, functions
+
+    def check(par_names: list[str], functions: list[Any]) -> None:
+        theta = [par_names.index(k) for k in wrt]
+        pars = parameters(model, par_names)
+        plain, adjoint = functions[:2]
+        # Equal content keys make equal code very likely, not certain
+        _check_rhs(plain, model, par_names, 0.0, y0)
+        _check_adjoint(adjoint, plain, theta, pars=pars, y0=y0)
+        if derived:
+            check_gradients(
+                functions[3],
+                functions[2],
+                n=len(y0),
+                n_derived=len(derived),
+                theta=theta,
+                pars=pars,
+                y0=y0,
+            )
+
+    par_names, functions = shared(
+        model,
+        ("native_adjoint", tuple(wrt), tuple(derived)),
+        backend_name,
+        ("plain", "adjoint", *(("derived", "gradient") if derived else ())),
+        build=build,
+        check=check,
+    )
+    pointers = [f.address for f in functions]
+    return _Compiled(
+        low=lowered[0] if lowered else None,
+        par_names=par_names,
+        theta=[par_names.index(k) for k in wrt],
         target_kind=[
             _TARGET_STATE if c in var_names else _TARGET_DERIVED for c in outputs
         ],
@@ -176,16 +222,9 @@ def _compile(
             var_names.index(c) if c in var_names else derived.index(c) for c in outputs
         ],
         n_derived=len(derived),
-        functions=[plain, adjoint],
-        pointers=[plain.address, adjoint.address, 0, 0],
+        functions=functions,
+        pointers=pointers + [0] * (4 - len(pointers)),
     )
-    if derived:
-        derived_fn, gradient_fn = compile_derived(
-            model, derived, theta, n=low.n, pars=pars, y0=y0, backend=backend
-        )
-        compiled.functions += [derived_fn, gradient_fn]
-        compiled.pointers[2:] = [derived_fn.address, gradient_fn.address]
-    return compiled
 
 
 # mxn_adjoint_vjp's arguments: ("i", int), ("d", float), ("ints", list[int]),
@@ -272,7 +311,7 @@ def vjp(
         ("native_adjoint", settings.backend, tuple(wrt), tuple(outputs)),
         lambda: _compile(model, wrt, outputs, settings.backend),
     )
-    pars = parameters(model, c.low.par_names)
+    pars = parameters(model, c.par_names)
     times = cotangents.index.to_numpy(dtype=float)
     n_targets, n_points, n_y = len(outputs), len(times), len(x0)
     # Target-major: all time points of the first target, then the second, ...
@@ -287,13 +326,13 @@ def vjp(
             # The solvers keep the previous value for NaN, simulations set it
             msg = "the protocol contains NaN"
             raise NativeUnsupported(msg)
-        if unknown := [k for k in protocol.columns if k not in c.low.par_names]:
+        if unknown := [k for k in protocol.columns if k not in c.par_names]:
             msg = f"protocol columns {unknown} aren't model parameters"
             raise NativeUnsupported(msg)
         seg_t_end = np.asarray(
             cast(pd.TimedeltaIndex, protocol.index).total_seconds(), dtype=float
         )
-        ovr_idx = [c.low.par_names.index(k) for k in protocol.columns]
+        ovr_idx = [c.par_names.index(k) for k in protocol.columns]
         seg_ovr = protocol.to_numpy(dtype=float).ravel()
     args: list[_Arg] = [
         ("i", n_y), ("doubles", np.ascontiguousarray(x0, dtype=float)),

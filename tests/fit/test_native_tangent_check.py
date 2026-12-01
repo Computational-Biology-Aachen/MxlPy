@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from mxlpy.integrators._native import compiled
-from mxlpy.integrators._native.lower import Lowered
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,18 +47,16 @@ class _Plain:
 @dataclass
 class _Augmented:
     tangents: Callable[[Array, Array, Array], Array] = _tangents
+    states: Callable[[Array, Array], Array] = _rhs
 
     def rhs(self, _t: float, z: Array, p: Array) -> Array:
         y, s = z[:2], z[2:]
-        return np.concatenate([_rhs(y, p), self.tangents(y, p, s)])
-
-
-LOW = Lowered(n=2, par_names=["p0", "p1"], assignments=[], dydt=[])
+        return np.concatenate([self.states(y, p), self.tangents(y, p, s)])
 
 
 def _check(augmented: _Augmented, pars: Array, y0: Array) -> None:
     with np.errstate(all="ignore"):
-        compiled.check_tangents(augmented, _Plain(), LOW, theta=THETA, pars=pars, y0=y0)
+        compiled.check_tangents(augmented, _Plain(), theta=THETA, pars=pars, y0=y0)
 
 
 def test_tangents_agree() -> None:
@@ -77,6 +74,16 @@ def test_wrong_tangents_are_rejected() -> None:
 
     with pytest.raises(compiled.NativeUnsupported, match="disagree"):
         _check(_Augmented(wrong), np.array([2.0, 0.5]), np.array([1.0, 0.3]))
+
+
+def test_other_states_with_equal_tangents_are_rejected() -> None:
+    """Code of another model with the same content key (shared by a worker)."""
+
+    def offset(y: Array, p: Array) -> Array:
+        return _rhs(y, p) + 1.0  # a constant: same Jacobian and tangents
+
+    with pytest.raises(compiled.NativeUnsupported, match="disagree"):
+        _check(_Augmented(states=offset), np.array([2.0, 0.5]), np.array([1.0, 0.3]))
 
 
 def test_non_finite_tangents_at_y0_are_rejected() -> None:

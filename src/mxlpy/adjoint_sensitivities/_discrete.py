@@ -30,7 +30,9 @@ from mxlpy.integrators._native.compiled import (
     backend_module,
     cached,
     initial_values,
+    lower_checked,
     native_options,
+    shared,
 )
 from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure
@@ -138,21 +140,37 @@ def _compile(
 
     # Looked up on the module, so patching the adjoint's compile reaches it
     compiled = _native._compile(model, wrt, outputs, backend)  # noqa: SLF001
-    try:
-        jacobian = backend_module(backend).compile_model(
-            differentiate.jacobian(compiled.low)
-        )
-        _check_jacobian(
-            jacobian,
-            compiled.functions[0],
-            model,
-            compiled.low.par_names,
-            t=0.0,
-            y0=initial_values(model),
-        )
-    except Exception as e:
-        msg = f"the Jacobian can't be compiled ({e})"
-        raise NativeUnsupported(msg) from e
+    plain = compiled.functions[0]
+    y0 = initial_values(model)
+
+    def build() -> tuple[list[str], list[Any]]:
+        low = compiled.low
+        try:
+            if low is None:
+                low, _ = lower_checked(model, [])
+            jacobian = backend_module(backend).compile_model(
+                differentiate.jacobian(low)
+            )
+            _check_jacobian(jacobian, plain, model, low.par_names, t=0.0, y0=y0)
+        except Exception as e:
+            msg = f"the Jacobian can't be compiled ({e})"
+            raise NativeUnsupported(msg) from e
+        return low.par_names, [jacobian]
+
+    def check(par_names: list[str], functions: list[Any]) -> None:
+        if par_names != compiled.par_names:
+            msg = "the Jacobian reads other parameters"
+            raise ValueError(msg)
+        _check_jacobian(functions[0], plain, model, par_names, t=0.0, y0=y0)
+
+    _, (jacobian,) = shared(
+        model,
+        ("native_discrete_jacobian",),
+        backend,
+        ("jacobian",),
+        build=build,
+        check=check,
+    )
     return _Functions(adjoint=compiled, jacobian=jacobian)
 
 
@@ -406,7 +424,7 @@ class Tape:
     @property
     def parameter_names(self) -> list[str]:
         """Parameters of the compiled model, the columns of `replay`'s parameters."""
-        return list(self._functions.adjoint.low.par_names)
+        return list(self._functions.adjoint.par_names)
 
     def backward(self, cotangent: Array) -> tuple[Array, Array] | Exception:
         """Gradients w.r.t. the parameters and the initial state.
@@ -466,7 +484,7 @@ def forward(
     c = f.adjoint
     if segments is None:
         segments = [(float(times[-1]), {})]
-    names = c.low.par_names
+    names = c.par_names
     seg_pars = []
     for _, overrides in segments:
         if unknown := [k for k in overrides if k not in names]:
