@@ -1,6 +1,7 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
 import math
+from functools import partial
 
 import matplotlib as mpl
 import numpy as np
@@ -11,6 +12,8 @@ from scipy import stats
 from mxlpy import Simulator, fit, identify, make_protocol, plot
 from mxlpy.fit._problem import Constraint, setup_problem
 from mxlpy.identify._profile2d import _Axis, _repair
+from mxlpy.integrators import DefaultIntegrator
+from mxlpy.runners import KineticRunner
 from tests.test_profile_likelihood import (
     SIGMA,
     _decay,
@@ -312,17 +315,31 @@ def test_slices_cant_widen_region() -> None:
 
 
 def test_parameter_and_prediction_region() -> None:
-    data = _decay_data()
-    res = _decay_fit(data, {"k1": 0.4, "k2": 1.5})
-    prediction = identify.Prediction("y", time=8.0)
+    # ~450 refits: kept cheap by few, short data, a loose minimizer and
+    # integrator, and a coarse grid
+    t = np.linspace(0.2, 3.0, 8)
+    sim = Simulator(_decay()).simulate_time_course(t).get_result().unwrap_or_err()
+    data = sim.get_combined().loc[t, ["x", "y"]]
+    data += np.random.default_rng(0).normal(0, SIGMA, data.shape)
+    cheap = {
+        "loss_fn": fit.GaussianNll(SIGMA),
+        "minimizer": fit.LeastSquaresMinimizer(method="lm", tol=1e-3),
+        "runner": KineticRunner(
+            integrator=partial(DefaultIntegrator, rtol=1e-6, atol=1e-6)
+        ),
+    }
+    res = fit.time_course(
+        _decay(), p0={"k1": 0.4, "k2": 1.5}, data=data, **cheap
+    ).unwrap_or_err()
+    prediction = identify.Prediction("y", time=4.0)
     pl2d = identify.profile_likelihood_2d(
         _decay(),
         data,
         res,
         x="k1",
         y=prediction,
-        loss_fn=fit.GaussianNll(SIGMA),
         parallel=False,
+        **cheap,
     )
     assert pl2d.y_name == "y"
     # The pseudo data points lead the predictions away from each slice's start
@@ -336,9 +353,9 @@ def test_parameter_and_prediction_region() -> None:
         data,
         res,
         prediction=prediction,
-        loss_fn=fit.GaussianNll(SIGMA),
         threshold=THRESHOLD_2D,
         parallel=False,
+        **cheap,
     )
     assert np.min(region["lower"].to_numpy()) == pytest.approx(pp.ci[0], rel=2e-3)
     assert np.max(region["upper"].to_numpy()) == pytest.approx(pp.ci[1], rel=2e-3)
@@ -350,10 +367,10 @@ def test_parameter_and_prediction_region() -> None:
         res,
         x="k1",
         y=prediction,
-        loss_fn=fit.GaussianNll(SIGMA),
         method="grid",
-        n_steps=10,
+        n_steps=8,
         parallel=False,
+        **cheap,
     )
     assert grid.method == "grid"
     assert set(grid.points.columns) == {"x", "y", "delta", "slice", "z"}
