@@ -3,7 +3,7 @@
 """Fit diagnostics: measurement noise, goodness of fit and residual whiteness.
 
 - `estimate_sigma`: noise per observable from replicates or neighbouring points
-- `chi2_test`: χ² goodness of fit from standardized (Pearson) residuals
+- `chi2_test`: χ² goodness of fit from standardised (Pearson) residuals
 - `check_residuals`: runs and Ljung-Box tests per data set and observable
   (structured residuals point to missing dynamics)
 """
@@ -133,7 +133,7 @@ class GoodnessOfFit:
     Attributes
     ----------
     chi2
-        Sum of squared standardized (noise-weighted) residuals
+        Sum of squared standardised (noise-weighted) residuals
     dof
         Degrees of freedom, compared data points minus estimated parameters
     p_value
@@ -151,14 +151,14 @@ class GoodnessOfFit:
 
 
 def chi2_test(
-    standardized: pd.Series | pd.DataFrame | Mapping[str, pd.Series | pd.DataFrame],
+    standardised: pd.Series | pd.DataFrame | Mapping[str, pd.Series | pd.DataFrame],
     n_parameters: int,
 ) -> GoodnessOfFit:
-    """χ² test of standardized residuals of a maximum-likelihood fit.
+    """χ² test of standardised residuals of a maximum-likelihood fit.
 
-    χ² is the sum of squares of the finite standardized (Pearson) residuals
-    (y - ŷ)/sigma(ŷ) of all data sets, e.g. from
-    `fit.Noise.standardized_residuals`, with as many degrees of freedom as
+    χ² is the sum of squares of the finite standardised (Pearson) residuals
+    (ŷ - y)/sigma(ŷ) of all data sets, e.g. from
+    `fit.Noise.standardised_residuals`, with as many degrees of freedom as
     there are finite entries minus `n_parameters` (at least one). As sigma
     is evaluated on the prediction and censored entries are left out (NaN),
     it also holds for relative noise and detection limits. For constant
@@ -166,16 +166,16 @@ def chi2_test(
 
     Parameters
     ----------
-    standardized
-        Standardized residuals, or a mapping of them by data set
+    standardised
+        Standardised residuals, or a mapping of them by data set
     n_parameters
         Number of estimated parameters
 
     """
     frames = (
-        [standardized]
-        if isinstance(standardized, (pd.Series, pd.DataFrame))
-        else list(standardized.values())
+        [standardised]
+        if isinstance(standardised, (pd.Series, pd.DataFrame))
+        else list(standardised.values())
     )
     values = np.concatenate(
         [np.asarray(f.to_numpy(dtype=float)).ravel() for f in frames] or [np.empty(0)]

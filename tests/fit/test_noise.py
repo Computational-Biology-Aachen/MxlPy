@@ -518,7 +518,7 @@ def test_chi2_of_constant_noise_is_twice_the_nll() -> None:
     pred, data = _time_course_data()
     for sigma in (0.1, pd.Series({"x": 0.05, "y": 0.2})):
         noise = as_noise(sigma)
-        z = noise.standardized_residuals(pred, data)
+        z = noise.standardised_residuals(pred, data)
         gof = fit.chi2_test(z, n_parameters=2)
         assert gof.chi2 == pytest.approx(2 * fit.GaussianNll(sigma)(pred, data))
         assert gof.dof == int(np.isfinite(data.to_numpy()).sum()) - 2
@@ -533,7 +533,7 @@ def test_chi2_of_relative_noise_is_calibrated() -> None:
     ratios, p_values = [], []
     for _ in range(400):
         data = pred + rng.normal(size=pred.shape) * sigma
-        gof = fit.chi2_test(noise.standardized_residuals(pred, data), 0)
+        gof = fit.chi2_test(noise.standardised_residuals(pred, data), 0)
         ratios.append(gof.chi2 / gof.dof)
         p_values.append(gof.p_value)
     assert np.mean(ratios) == pytest.approx(1.0, abs=0.02)
@@ -543,37 +543,46 @@ def test_chi2_of_relative_noise_is_calibrated() -> None:
     assert 2 * nll / gof.dof > 1.5 or 2 * nll / gof.dof < 0.5
 
 
-def test_standardized_residuals_skip_censored_entries() -> None:
+def test_standardised_residuals_skip_censored_entries() -> None:
     pred = pd.DataFrame({"x": [0.01, 0.5, 1.0, 2.0]}, index=[0.0, 1.0, 2.0, 3.0])
     data = pd.DataFrame({"x": [0.02, 0.6, np.nan, 2.5]}, index=pred.index)
     noise = fit.Noise(0.1, lower_limit=0.05, upper_limit=2.2)
-    z = noise.standardized_residuals(pred, data)
+    z = noise.standardised_residuals(pred, data)
     assert isinstance(z, pd.DataFrame)
     assert z.index.equals(data.index)
     np.testing.assert_allclose(
-        z["x"].to_numpy(), [np.nan, 1.0, np.nan, np.nan], equal_nan=True
+        z["x"].to_numpy(), [np.nan, -1.0, np.nan, np.nan], equal_nan=True
     )
     gof = fit.chi2_test(z, 0)
     assert gof.chi2 == pytest.approx(1.0)
     assert gof.dof == 1
 
 
-def test_standardized_residuals_align_by_label() -> None:
+def test_standardised_residuals_align_by_label() -> None:
     pred = pd.DataFrame({"y": [1.0, 2.0], "x": [3.0, 4.0]}, index=[1.0, 0.0])
     data = pd.DataFrame({"x": [4.5, 3.0, 3.2]}, index=[0.0, 1.0, 1.0])
-    z = fit.Noise(0.5).standardized_residuals(pred, data)
-    np.testing.assert_allclose(z["x"].to_numpy(), [1.0, 0.0, 0.4])
-    steady = fit.Noise(0.5).standardized_residuals(
+    z = fit.Noise(0.5).standardised_residuals(pred, data)
+    np.testing.assert_allclose(z["x"].to_numpy(), [-1.0, 0.0, -0.4])
+    steady = fit.Noise(0.5).standardised_residuals(
         pd.Series({"x": 1.0, "y": 2.0}), pd.Series({"x": 1.5})
     )
     assert isinstance(steady, pd.Series)
-    assert steady["x"] == pytest.approx(1.0)
+    assert steady["x"] == pytest.approx(-1.0)
+
+
+def test_standardised_residuals_have_the_least_squares_sign() -> None:
+    """(ŷ - y)/sigma, like the least-squares residuals and `FisherInformation`."""
+    noise = fit.Noise(0.5)
+    data = pd.Series({"x": 1.5})
+    z = noise.standardised_residuals(pd.Series({"x": 1.0}), data)
+    r, _ = _bind_noise(noise, data).residuals(np.array([1.0]))
+    np.testing.assert_allclose(z.to_numpy(), r)
 
 
 def test_chi2_sums_over_data_sets() -> None:
     pred, data = _time_course_data()
     noise = fit.Noise(0.1)
-    z = noise.standardized_residuals(pred, data)
+    z = noise.standardised_residuals(pred, data)
     joint = fit.chi2_test({"a": z, "b": z.iloc[:5]}, n_parameters=3)
     expected = float(
         np.nansum(z.to_numpy() ** 2) + np.nansum(z.iloc[:5].to_numpy() ** 2)

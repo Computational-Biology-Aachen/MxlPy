@@ -19,6 +19,7 @@ from mxlpy.distributions import Laplace
 from mxlpy.fit._gradient import GradientResidual, _log_names
 from mxlpy.fit._problem import check_estimable, make_parts
 from mxlpy.fit.abstract import _Settings, _split_p0, as_conditions
+from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
 from mxlpy.fit.penalties import (
     Penalty,
     PriorPenalty,
@@ -134,15 +135,20 @@ class FisherInformation:
         names = s.columns
         return pd.DataFrame(values.T @ values, index=names, columns=names)
 
+    @cached_property
+    def goodness_of_fit(self) -> GoodnessOfFit:
+        """χ² test of the residuals (`fit.chi2_test`), without censored entries."""
+        return chi2_test(self.residuals, len(self.parameters))
+
     @property
     def chi2(self) -> float:
         """Sum of the squared weighted residuals (without censored entries)."""
-        return float(np.nansum(np.square(self.residuals.to_numpy())))
+        return self.goodness_of_fit.chi2
 
     @property
     def dof(self) -> int:
-        """Degrees of freedom, (uncensored) data points minus parameters."""
-        return int(self.residuals.notna().sum()) - len(self.parameters)
+        """Degrees of freedom, (uncensored) data points minus parameters, at least 1."""
+        return self.goodness_of_fit.dof
 
     def eigen(self) -> tuple[pd.Series, pd.DataFrame]:
         """Eigenvalues (descending) and eigenvectors (columns) of `F`.

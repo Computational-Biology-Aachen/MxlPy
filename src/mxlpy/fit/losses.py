@@ -236,10 +236,10 @@ class Noise:
         )
         return _like(np.sum(np.square(rows), axis=0), prediction)
 
-    def standardized_residuals(
+    def standardised_residuals(
         self, prediction: pd.Series | pd.DataFrame, data: pd.Series | pd.DataFrame
     ) -> pd.Series | pd.DataFrame:
-        """Noise-weighted (Pearson) residuals (y - ŷ) / sigma(ŷ), shaped like `data`.
+        """Noise-weighted (Pearson) residuals (ŷ - y) / sigma(ŷ), shaped like `data`.
 
         Sigma is evaluated on the prediction, which is aligned to the data by
         label. Censored entries and entries missing in the data or the
@@ -260,7 +260,7 @@ class Noise:
         sigma, _ = bound.sigma(pred)
         compared = bound.observed & ~bound.censored & np.isfinite(pred)
         with np.errstate(invalid="ignore", divide="ignore"):
-            z = np.where(compared, (bound.y - pred) / sigma, np.nan)
+            z = np.where(compared, (pred - bound.y) / sigma, np.nan)
         return _like(z.reshape(data.shape), data)
 
     def _sigma(self, prediction: pd.Series | pd.DataFrame) -> tuple[Array, Array]:

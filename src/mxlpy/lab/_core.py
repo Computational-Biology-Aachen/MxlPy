@@ -651,20 +651,21 @@ def residuals_of(
 def goodness_of_fit(
     current: Current, residuals: Mapping[str, pd.DataFrame], n_parameters: int
 ) -> GoodnessOfFit:
-    """χ² test of the standardized residuals of every data set (from `residuals_of`).
+    """χ² test of the standardised residuals of every data set (from `residuals_of`).
 
-    χ² is infinite if a data set has no residuals (its simulation failed).
+    χ² is infinite if a data set has no residuals (its simulation failed),
+    with the degrees of freedom of the others.
     """
-    if set(current.conditions) - set(residuals):
-        dof = max(current.n_data - n_parameters, 1)
-        return GoodnessOfFit(chi2=math.inf, dof=dof, p_value=0.0)
-    standardized = {}
+    standardised = {}
     for name, res in residuals.items():
         cond = current.conditions[name]
         data = cast(pd.DataFrame, cond.data)
         noise = as_noise(cast(NoiseLike, cond.noise))
-        standardized[name] = noise.standardized_residuals(data - res, data)
-    return chi2_test(standardized, n_parameters)
+        standardised[name] = noise.standardised_residuals(data - res, data)
+    gof = chi2_test(standardised, n_parameters)
+    if set(current.conditions) - set(residuals):
+        return GoodnessOfFit(chi2=math.inf, dof=gof.dof, p_value=0.0)
+    return gof
 
 
 def nrmse(current: Current, residuals: Mapping[str, pd.DataFrame]) -> pd.DataFrame:

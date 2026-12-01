@@ -13,6 +13,7 @@ import pytest
 
 from mxlpy import KineticModelBuilder, Simulator, fit, fns, lab
 from mxlpy.fit import diagnostics
+from mxlpy.lab._core import goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
 
@@ -90,8 +91,8 @@ def test_residual_tests() -> None:
     )
     assert not check.passed
     assert list(check.flagged.index) == [("d", "s")]
-    standardized = pd.DataFrame({"x": np.full(100, 1.0)})
-    gof = diagnostics.chi2_test(standardized, n_parameters=2)
+    standardised = pd.DataFrame({"x": np.full(100, 1.0)})
+    gof = diagnostics.chi2_test(standardised, n_parameters=2)
     assert gof.chi2 == 100.0
     assert gof.dof == 98
     assert gof.passed(0.05)
@@ -190,6 +191,11 @@ def test_lab_runs_to_the_fit(tmp_path: Path, two_sets: dict) -> None:
     # the scale starts at the data's ratio
     current = setup.artifacts["current"]
     assert current.estimates["scale_y_au"] == pytest.approx(5.0, rel=0.1)
+    # a failed simulation ("b") makes χ² infinite, with the dof of the others
+    data_a = current.conditions["a"].data
+    failed = goodness_of_fit(current, {"a": data_a * 0.0}, 1)
+    assert failed.chi2 == math.inf
+    assert failed.dof == int(np.isfinite(data_a.to_numpy()).sum()) - 1
 
     params = run.step1_select_parameters()
     assert set(params.proposal["parameters"]) == {"k1", "k2", "scale_y_au"}
@@ -200,7 +206,7 @@ def test_lab_runs_to_the_fit(tmp_path: Path, two_sets: dict) -> None:
     assert res.proposal["next"] == "identifiability"
     assert res.summary["estimates"]["scale_y_au"] == pytest.approx(5.0, rel=0.05)
     assert run.decisions()["parameters"]["source"] == "implicit"
-    # constant noise: χ² of the standardized residuals is twice the NLL
+    # constant noise: χ² of the standardised residuals is twice the NLL
     joint = res.summary["joint"]
     assert joint["chi2"] == pytest.approx(2 * joint["nll"])
     assert {e.kind for e in events} >= {"started", "progress", "finished"}

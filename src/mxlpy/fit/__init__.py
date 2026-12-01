@@ -96,8 +96,8 @@ parallel workers. Multi-start fits keep failed starts in
 Diagnostics
 -----------
 `fit.diagnostics`: `estimate_sigma` (noise from replicates or neighbouring
-points), `chi2_test` (goodness of fit from the standardized residuals of
-`Noise.standardized_residuals`, also for relative noise and censoring) and
+points), `chi2_test` (goodness of fit from the standardised residuals of
+`Noise.standardised_residuals`, also for relative noise and censoring) and
 `check_residuals` (runs and Ljung-Box tests: structured residuals mean
 missing dynamics).
 
