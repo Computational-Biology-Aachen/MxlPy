@@ -207,15 +207,17 @@ def test_cancel_stops_a_fit_at_its_next_evaluation() -> None:
 
 def test_workers_die_with_a_killed_parent(tmp_path: Path) -> None:
     """Kill the parent (SIGKILL, like the OOM killer): no worker survives it."""
+    # One file per worker: appends of several processes to one file aren't
+    # atomic on Windows, so pids could get lost
     pids = tmp_path / "pids"
+    pids.mkdir()
     script = textwrap.dedent(
         f"""
         import os, sys, time
         from mxlpy.parallel import parallelise_keyless
 
         def work(_):
-            with open({str(pids)!r}, "a") as f:
-                f.write(f"{{os.getpid()}}\\n")
+            open(os.path.join({str(pids)!r}, str(os.getpid())), "w").close()
             time.sleep(60)
 
         print("ready", flush=True)
@@ -227,12 +229,11 @@ def test_workers_die_with_a_killed_parent(tmp_path: Path) -> None:
         [sys.executable, "-c", script], stdout=subprocess.PIPE, text=True
     )
     try:
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            if pids.exists() and len(pids.read_text().split()) == 3:
-                break
+        # Below pytest's timeout, so a failure reports the workers it found
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and len(list(pids.iterdir())) < 3:
             time.sleep(0.1)
-        workers = [int(p) for p in pids.read_text().split()]
+        workers = [int(p.name) for p in pids.iterdir()]
         assert len(workers) == 3
         proc.kill()  # SIGKILL, TerminateProcess on Windows
         proc.wait(10)
