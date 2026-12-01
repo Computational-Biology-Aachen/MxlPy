@@ -679,6 +679,46 @@ def test_failed_native_compiles_are_cached(monkeypatch: pytest.MonkeyPatch) -> N
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("backend", ["llvm", "wasm"])
+def test_native_models_with_equal_content_share_the_code(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """A model's copy in a parallel worker reuses the code Native sends it."""
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
+
+    integrator = _native(backend=backend)
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    w = _cotangents(["x", "d"], T)
+
+    def run() -> float:
+        # A copy with another structure, the same content
+        clone = _chain().add_derived("d", fns.mul, args=["x", "k2"])
+        return cast(
+            float,
+            adjoint_sensitivities.time_course(
+                clone, w, ["k1"], method="adjoint", integrator=integrator
+            )
+            .unwrap_or_err()
+            .gradient["k1"],
+        )
+
+    expected = run()
+    kinds = {k[0] for k, _ in int_native._export() or []}
+    assert {"native_adjoint", "native_discrete_jacobian"} <= kinds
+    calls: list[int] = []
+    module = compiled.backend_module(backend)
+    original = module.compile_model
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, "compile_model", counting)
+    assert run() == pytest.approx(expected, rel=1e-12)
+    assert calls == []
+
+
 def _kinked(x: float, y: float, k: float, k2: float) -> float:
     return k * max(x - 0.5, 0.0) + abs(y - 1.0) * k2
 

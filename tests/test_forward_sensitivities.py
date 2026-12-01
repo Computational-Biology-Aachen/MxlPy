@@ -524,6 +524,48 @@ def test_native_compile_failures_fall_back(
         )
 
 
+@pytest.mark.parametrize("backend", ["llvm", "wasm"])
+def test_native_models_with_equal_content_share_the_code(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """A model's copy in a parallel worker reuses the code Native sends it."""
+    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+
+    integrator = _native(backend=backend)
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+
+    def run() -> forward_sensitivities.ForwardSensitivities:
+        # A new model each time: another structure, the same content
+        return forward_sensitivities.time_course(
+            _chain(), T, ["k1"], integrator=integrator, method="forward"
+        ).unwrap_or_err()
+
+    expected = run()
+    assert any(k[0] == "native_forward" for k, _ in int_native._export() or [])
+    calls: list[int] = []
+    original = native_forward.compile_augmented  # pyright: ignore[reportPrivateImportUsage]
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(1)
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(native_forward, "compile_augmented", counting)
+    sens = run()
+    assert calls == []
+    np.testing.assert_allclose(sens.derivatives["k1"], expected.derivatives["k1"])
+
+    # Shared code failing its check is compiled again
+    def failing(*_: object, **__: object) -> None:
+        msg = "disagrees"
+        raise native_forward.NativeUnsupported(msg)
+
+    monkeypatch.setattr(native_forward, "check_tangents", failing)
+    sens = run()
+    assert calls == [1]
+    np.testing.assert_allclose(sens.derivatives["k1"], expected.derivatives["k1"])
+
+
 def test_native_steady_state() -> None:
     integrator = _native()
     got = forward_sensitivities.steady_state(

@@ -7,13 +7,15 @@ sensitivities and the compiled adjoints lower the model, map the parameters
 they differentiate to the compiled parameter vector, compile with one of
 Native's backends and check the derivatives against central differences.
 Problems they can't run raise `NativeUnsupported`, and callers fall back to
-the Python paths.
+the Python paths. `shared` keeps the compiled code in Native's content-keyed
+store, which parallel workers receive, so they don't compile it again.
 
 Imports no backend at module level, so the checks work without one.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,7 +42,10 @@ __all__ = [
     "lower_checked",
     "native_options",
     "parameters",
+    "shared",
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 # Compiled derivatives vs central differences of the compiled model
 CHECK_RTOL = 1e-5
@@ -154,10 +159,49 @@ def cached[T](model: DynamicModel, key: tuple, build: Callable[[], T]) -> T:
     return result
 
 
+def shared(
+    model: DynamicModel,
+    key: tuple,
+    backend: str,
+    roles: tuple[str, ...],
+    *,
+    build: Callable[[], tuple[list[str], list[Any]]],
+    check: Callable[[list[str], list[Any]], None],
+) -> tuple[list[str], list[Any]]:
+    """Compiled functions (one per role) and the parameter order they read.
+
+    Shared through Native's `_SHARED`, by the model's content key, so they
+    serve copies of the model in parallel workers and are sent to them. Hits
+    have to pass `check(par_names, functions)`, otherwise, or without a hit,
+    `build()` compiles and checks them. Failures aren't shared, `cached` keeps
+    them per structure. Call it holding Native's lock, as `cached` does.
+    """
+    from mxlpy.integrators._native.lower import content_key  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _SHARED, _Entry, _store  # noqa: PLC0415
+
+    c = content_key(model)
+    keys = [] if c is None else [(*key, backend, c, role) for role in roles]
+    hits = [e for k in keys if isinstance(e := _SHARED.get(k), _Entry)]
+    if keys and len(hits) == len(keys):
+        par_names = hits[0].par_names
+        try:
+            functions = [e.compiled for e in hits]
+            check(par_names, functions)
+        except Exception as e:  # noqa: BLE001  code another process compiled
+            _LOGGER.debug("Recompiling, as shared compiled code failed: %r", e)
+        else:
+            for k in keys:
+                _SHARED.move_to_end(k)
+            return par_names, functions
+    par_names, functions = build()
+    for k, f in zip(keys, functions, strict=True):
+        _store(_SHARED, k, _Entry(backend, f.blob, par_names, _compiled=f))
+    return par_names, functions
+
+
 def check_tangents(
     compiled: Any,
     plain: Any,
-    low: Lowered,
     *,
     theta: list[int],
     pars: Array,
@@ -179,21 +223,26 @@ def check_tangents(
     from mxlpy.integrators.utils import check_states  # noqa: PLC0415
 
     rng = np.random.default_rng(0)
-    n, m = low.n, len(theta) + n_free
+    n, m = len(y0), len(theta) + n_free
     columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
         s = rng.uniform(-1, 1, n * m)
         out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
         d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
-        # j-th tangent: J s_j + df/dp_k, parameter-major like the outputs
+        # The states' rhs, then the j-th tangent J s_j + df/dp_k, parameter-major
+        # like the outputs. The states matter for code shared by another
+        # process, whose model only had the same content key.
         expected = np.concatenate(
             [
-                d[:, :n] @ s[j * n : (j + 1) * n]
-                + (d[:, n + j] if j < len(theta) else 0.0)
-                for j in range(m)
+                plain.rhs(0.0, y, pars),
+                *(
+                    d[:, :n] @ s[j * n : (j + 1) * n]
+                    + (d[:, n + j] if j < len(theta) else 0.0)
+                    for j in range(m)
+                ),
             ]
         )
-        got = out[n : n + n * m]
+        got = out[: n + n * m]
         agree = derivatives_agree(got, expected, strict=i == 0, rtol=CHECK_RTOL)
         if agree is None:
             if i == 0:
@@ -213,19 +262,23 @@ def compile_augmented(
     pars: Array,
     y0: Array,
     n_free: int = 0,
+    plain: Any = None,
 ) -> tuple[Any, Any]:
-    """Compile the model and its augmented system (`differentiate.augmented`), checked."""
+    """Compile the model (unless given) and its augmented system, checked.
+
+    The augmented system is `differentiate.augmented`'s.
+    """
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
 
     try:
-        plain = backend.compile_model(low)
+        plain = backend.compile_model(low) if plain is None else plain
         augmented = backend.compile_model(
             differentiate.augmented(low, theta, n_free=n_free)
         )
     except Exception as e:
         msg = f"the sensitivities can't be compiled ({e})"
         raise NativeUnsupported(msg) from e
-    check_tangents(augmented, plain, low, theta=theta, pars=pars, y0=y0, n_free=n_free)
+    check_tangents(augmented, plain, theta=theta, pars=pars, y0=y0, n_free=n_free)
     return plain, augmented
 
 
