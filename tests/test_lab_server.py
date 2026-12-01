@@ -307,3 +307,54 @@ def test_cli(finished: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["lab", "status", str(finished)]) == 0
     assert "identifiability" in capsys.readouterr().out
     assert main(["lab", "status", str(finished / "missing")]) == 1
+
+
+def _hang_until_cancelled(state: object) -> lab.StepResult:  # noqa: ARG001
+    from mxlpy.parallel import _check_cancelled  # noqa: PLC0415
+
+    while True:
+        _check_cancelled()
+        time.sleep(0.01)
+
+
+def test_stop_step_stops_the_running_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mxlpy.lab.steps import RUNNERS  # noqa: PLC0415
+
+    run = lab.FittingLab(_decay(), _data(_decay(), 3), tmp_path / "run", **FAST)
+    original = RUNNERS["parameters"]
+    monkeypatch.setitem(RUNNERS, "parameters", _hang_until_cancelled)
+    app = create_app(run, token=TOKEN, hosts={"testserver"}, watch=False, auto=True)
+    state = app.state.lab
+    client = TestClient(app)
+    client.headers["authorization"] = f"Bearer {TOKEN}"
+    assert client.post("/api/stop-step").status_code == 409  # nothing runs
+    state.start()
+    try:
+        _wait_for(lambda: state.progress.running == "parameters")
+        assert client.get("/api/overview").json()["can_stop_step"]
+        assert client.post("/api/stop-step").status_code == 200
+        _wait_for(lambda: run.paused)
+        state.tail()
+        assert state.progress.running is None
+        assert any(
+            e.get("kind") == "step_stopped" and e.get("step") == "parameters"
+            for e in run.store.read_events()[0]
+        )
+        assert "parameters" not in run.results
+        assert state.progress.steps["parameters"].finished is not None
+        assert not client.get("/api/overview").json()["can_stop_step"]
+        assert client.post("/api/stop-step").status_code == 409  # nothing runs
+        # a stop while nothing runs doesn't stop the next step
+        state.cancel.cancel()
+        # after unpausing, the step runs again from the start
+        monkeypatch.setitem(RUNNERS, "parameters", original)
+        run.unpause()
+        _wait_for(lambda: "parameters" in run.results)
+    finally:
+        state.stop.set()
+        state.cancel.cancel()
+        if state.driver is not None:
+            state.driver.join(60)
+    assert not run.store.is_driven()

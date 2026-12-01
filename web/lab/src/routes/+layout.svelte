@@ -91,6 +91,15 @@
             Run
           </Button>
         {/if}
+        {#if overview.can_stop_step && overview.progress.running}
+          <Button
+            variant="secondary"
+            title="Stop the running step and pause; it starts over after Unpause"
+            onclick={() => void run.act(api.stopStep)}
+          >
+            Stop step
+          </Button>
+        {/if}
         {#if overview.paused}
           <Button
             variant="secondary"
