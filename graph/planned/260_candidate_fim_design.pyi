@@ -3,7 +3,7 @@
 Module: mxlpy.design
 Issue: 260
 Title: oed_candidate_fim_design
-Blocked-by: 257, 258
+Blocked-by: 257, 258, 288
 
 Grill 2026-11-30: shared `fit.Setting` base for `Condition` / `Candidate`; two-level
 criteria (general `DesignCriterion.score(info, allocation)`, FIM criteria are thin
