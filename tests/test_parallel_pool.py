@@ -295,3 +295,17 @@ def test_pooled_entry_points_are_not_wrapped() -> None:
         strike_goldd,
     ]:
         assert not hasattr(fn, "__wrapped__"), fn
+
+
+def test_workers_start_without_importing_mxlpy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Their start-up code is sent by value: importing mxlpy takes ~0.5 s."""
+    namespace: dict[str, object] = {}
+    exec(  # noqa: S102 (a function pickled by value, like one of a script)
+        "import sys\ndef loaded(_):\n    return 'mxlpy' in sys.modules\n", namespace
+    )
+    loaded = namespace["loaded"]
+    loaded.__module__ = "__main__"  # type: ignore[attr-defined]
+    monkeypatch.setattr(parallel, "_WORKER_STATE", [])  # no state to install
+    assert parallelise_keyless(loaded, [0], disable_tqdm=True) == [False]  # type: ignore[arg-type]
