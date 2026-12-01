@@ -18,8 +18,8 @@ import sympy
 from scipy.integrate import simpson
 
 import mxlpy
-from mxlpy import Model, OdeModelBuilder, Scipy, Simulator, scan
-from mxlpy.fns import constant, mass_action_1s, mass_action_2s
+from mxlpy import InitialAssignment, Model, OdeModelBuilder, Scipy, Simulator, scan
+from mxlpy.fns import constant, mass_action_1s, mass_action_2s, twice
 from mxlpy.integrators._native import differentiate
 from mxlpy.integrators._native.lower import content_key, lower
 from mxlpy.parallel import parallelise
@@ -844,3 +844,23 @@ def test_workers_receive_precompiled_code(backend: Any) -> None:
         _shared_keys, [(0, model), (1, model)], max_workers=2, disable_tqdm=True
     ):
         assert ("rhs", backend, key) in keys
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_native_parameters_set_by_initial_assignments(backend: str) -> None:
+    model = (
+        Model()
+        .add_variables({"x": 1.0})
+        .add_parameters({"k": 1.0, "k2": InitialAssignment(fn=twice, args=["k"])})
+        .add_reaction("v", mass_action_1s, stoichiometry={"x": -1}, args=["x", "k2"])
+    )
+    for k in (1.0, 1.5):
+        model.update_parameter("k", k)
+        res = (
+            Simulator(model, integrator=_native(backend, rtol=1e-10, atol=1e-10))
+            .simulate(1.0)
+            .get_result()
+            .unwrap_or_err()
+            .variables
+        )
+        np.testing.assert_allclose(res["x"].iloc[-1], np.exp(-2 * k), rtol=1e-7)
