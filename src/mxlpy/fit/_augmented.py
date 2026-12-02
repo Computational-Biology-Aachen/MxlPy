@@ -335,6 +335,9 @@ def _augmented(
     callback: Callback | None,
 ) -> Result[AugmentedFit]:
     conditions = as_conditions(data)
+    if any(c.scenario is not None for c in conditions.values()):
+        msg = "Augmented fits don't take analysis scenarios as conditions yet"
+        raise NotImplementedError(msg)
     if not all(isinstance(c.data, pd.DataFrame) for c in conditions.values()):
         msg = "Hidden-state blocks are trained on time courses (DataFrames)"
         raise TypeError(msg)

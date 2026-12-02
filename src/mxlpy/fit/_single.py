@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from functools import partial
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, overload
 
 import pandas as pd
 
@@ -38,6 +38,7 @@ from mxlpy.fit.callbacks import (
 from mxlpy.fit.penalties import Penalty, collect_penalties, penalised
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
+    scenario_residual,
     steady_state_residual,
     time_course_residual,
 )
@@ -52,6 +53,9 @@ from mxlpy.runners import DynamicRunner, SteadyStateRunner, default_runner
 from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 from mxlpy.simulator import _normalise_protocol_index
 from mxlpy.types import Result
+
+if TYPE_CHECKING:
+    from mxlpy.analysis import Scenario
 
 __all__ = ["loss_gradient", "protocol_time_course", "steady_state", "time_course"]
 
@@ -588,9 +592,13 @@ def _fit_data(
 
 
 def _residual_for(
-    data: pd.Series | pd.DataFrame, protocol: pd.DataFrame | None
+    data: pd.Series | pd.DataFrame,
+    protocol: pd.DataFrame | None,
+    scenario: "Scenario | None" = None,
 ) -> FitResidual:
-    """Residual of a steady state (Series), time course (DataFrame) or protocol fit."""
+    """Residual of a steady state (Series), time course (DataFrame), protocol or scenario fit."""
+    if scenario is not None:
+        return scenario_residual
     if protocol is not None:
         return protocol_time_course_residual
     if isinstance(data, pd.Series):
@@ -609,9 +617,10 @@ def _settings_for(
     postprocess_fn: PostprocessFn | None,
     standard_scale: bool,
     names: list[str],
+    scenario: "Scenario | None" = None,
 ) -> tuple[FitResidual, _Settings[Any]]:
     """Residual function and settings for any kind of data, fitting `names`."""
-    fn = _residual_for(data, protocol)
+    fn = _residual_for(data, protocol, scenario)
     p_names, v_names = _split_p0(model, dict.fromkeys(names, 0.0))
     if unknown := [k for k in names if k not in p_names + v_names]:
         msg = f"Unknown parameters / variables {unknown}"
@@ -627,6 +636,7 @@ def _settings_for(
         v_names=v_names,
         standard_scale=standard_scale,
         protocol=_normalise_protocol_index(protocol) if protocol is not None else None,
+        scenario=scenario,
     )
     return fn, settings
 

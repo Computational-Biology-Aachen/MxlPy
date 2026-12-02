@@ -15,9 +15,10 @@ from scipy import stats
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.analysis._conditions import check_condition
 from mxlpy.distributions import Laplace
 from mxlpy.fit._gradient import GradientResidual, _log_names
-from mxlpy.fit._problem import check_estimable, make_parts
+from mxlpy.fit._problem import _edited, check_estimable, make_parts
 from mxlpy.fit.abstract import _Settings, _split_p0, as_conditions
 from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
 from mxlpy.fit.penalties import (
@@ -29,6 +30,7 @@ from mxlpy.fit.penalties import (
 )
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
+    scenario_residual,
     steady_state_residual,
     time_course_residual,
 )
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
+    from mxlpy.analysis import Scenario
     from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.abstract import Data
@@ -236,8 +239,14 @@ class FisherInformation:
         return out
 
 
-def residual_fn(data: pd.Series | pd.DataFrame, protocol: pd.DataFrame | None) -> Any:
-    """Residual function of the data: steady state, time course or protocol."""
+def residual_fn(
+    data: pd.Series | pd.DataFrame,
+    protocol: pd.DataFrame | None,
+    scenario: Scenario | None = None,
+) -> Any:
+    """Residual function of the data: steady state, time course, protocol or scenario."""
+    if scenario is not None:
+        return scenario_residual
     if protocol is not None:
         return protocol_time_course_residual
     if isinstance(data, pd.Series):
@@ -353,14 +362,19 @@ def fisher_information(
     single = len(parts) == 1
     r_parts, row_parts = [], []
     block_parts: list[list[Any]] = []
+    edited: dict[str, Any] = {}
     for part, cond_noise in zip(parts, noises, strict=True):
         m = model if single else deepcopy(model)
+        if part.scenario is not None:
+            m = _edited(model, m, part.scenario, edited)
         if part.parameters:
             m.update_addressable(part.parameters)
         skip = set(part.parameters) | set(part.local)
         sources = {k: k for k in names if k in model_names and k not in skip}
         sources |= {k: v for k, v in part.local.items() if v in values}
         fitted = {k: values[v] for k, v in sources.items()}
+        if part.scenario is not None:
+            check_condition(part.name, part.scenario, m, set(fitted))  # type: ignore[arg-type]
         part_p, part_v = _split_p0(m, fitted)
         settings = _Settings(
             model=m,
@@ -372,8 +386,11 @@ def fisher_information(
             v_names=part_v,
             standard_scale=False,
             protocol=part.protocol,
+            scenario=part.scenario,
         )
-        residual = GradientResidual(residual_fn(part.data, part.protocol), settings)
+        residual = GradientResidual(
+            residual_fn(part.data, part.protocol, part.scenario), settings
+        )
         pred = residual._pred_vector(residual._predict(fitted))  # noqa: SLF001
         if not np.isfinite(pred).all():
             msg = "Simulation failed at the given parameters"

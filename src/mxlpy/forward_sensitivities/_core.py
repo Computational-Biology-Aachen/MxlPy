@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -352,12 +352,15 @@ class _AugmentedRhs:
 
     model: DynamicModel
     setup: _Setup
+    # Model time at the integrator's t = 0 (resuming a run at a later time)
+    t0: float = 0.0
 
     def __post_init__(self) -> None:
         self.n = len(self.setup.var_names)
         self.m = self.setup.chain.shape[1]
 
     def __call__(self, t: float, z: Array) -> Array:
+        t = t + self.t0
         x = np.asarray(z[: self.n], dtype=float)
         s = np.asarray(z[self.n :], dtype=float).reshape(self.n, self.m)
         jac, dfdp = self.setup.derivs.rhs(t, x)
@@ -370,7 +373,9 @@ class _AugmentedRhs:
         Only used for the Newton iterations of implicit solvers, so this
         affects their convergence, not the accuracy of the solution.
         """
-        jac, _ = self.setup.derivs.rhs(t, np.asarray(z[: self.n], dtype=float))
+        jac, _ = self.setup.derivs.rhs(
+            t + self.t0, np.asarray(z[: self.n], dtype=float)
+        )
         size = self.n * (1 + self.m)
         out = np.zeros((size, size))
         out[: self.n, : self.n] = jac
@@ -494,6 +499,68 @@ def _python_time_course(
     return np.asarray(tc.time, dtype=float), z[:, :n], z[:, n:].reshape(-1, n, m)
 
 
+def _resume(
+    model: DynamicModel,
+    setup: _Setup,
+    integrator: IntegratorType,
+    *,
+    x0: Array,
+    s0: Array,
+    t0: float,
+    time_points: Array,
+) -> tuple[Array, Array, Array] | Exception:
+    """States and sensitivities from (`x0`, `s0`) at model time `t0`.
+
+    `s0` is d x / d (requested names); returns the time points (`t0`
+    prepended if missing), states (time x states) and sensitivities (time x
+    states x requested), or the solver's failure. Raises `_NativeFallback`
+    if Native can't compile the augmented system.
+    """
+    setup = replace(setup, s0=s0)
+    if getattr(_base_integrator(integrator), "compiles_model", False):
+        from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+
+        try:
+            return _native.time_course(
+                model,
+                time_points,
+                x0=x0,
+                compiled_wrt=setup.compiled_wrt,
+                chain=setup.chain,
+                s0=setup.s0,
+                integrator=integrator,
+                t0=t0,
+            )
+        except _native.NativeUnsupported as e:
+            raise _NativeFallback(str(e)) from e
+    n, m = x0.size, setup.chain.shape[1]
+    rhs = _AugmentedRhs(model, setup, t0=t0)
+    z0 = np.concatenate([x0, setup.s0.ravel()])
+    res = _augmented_integrator(integrator)(
+        cast("Rhs", rhs), tuple(z0), rhs.jacobian
+    ).integrate_time_course(time_points=np.asarray(time_points, dtype=float) - t0)
+    if isinstance(tc := res.value, Exception):
+        return tc
+    z = np.asarray(tc.values, dtype=float)
+    time = np.asarray(tc.time, dtype=float) + t0
+    return time, z[:, :n], z[:, n:].reshape(-1, n, m)
+
+
+def _steady_state_sensitivities(
+    setup: _Setup, x: Array, s_pre: Array, t: float
+) -> Array:
+    """Implicit function theorem at the steady state `x` reached from `s_pre`.
+
+    J dx*/dθ = -df/dθ, and L dx*/dθ = L s_pre for the conserved quantities
+    (left null space L of J), whose totals the start state fixes.
+    """
+    jac, dfdp = setup.derivs.rhs(t, x)
+    left_null = _left_null_space(jac)
+    a = np.vstack([jac, left_null])
+    b = np.vstack([-dfdp @ setup.chain, left_null @ s_pre])
+    return np.linalg.lstsq(a, b, rcond=None)[0]
+
+
 def _forward_time_course(
     model: DynamicModel,
     time_points: Array,
@@ -563,11 +630,7 @@ def _forward_steady_state(
     t = float(variables.index[0])
     x = variables.to_numpy(dtype=float)[0]
 
-    jac, dfdp = setup.derivs.rhs(t, x)
-    left_null = _left_null_space(jac)
-    a = np.vstack([jac, left_null])
-    b = np.vstack([-dfdp @ setup.chain, left_null @ setup.s0])
-    s = np.linalg.lstsq(a, b, rcond=None)[0]
+    s = _steady_state_sensitivities(setup, x, setup.s0, t)
 
     values = _values(model, variables)
     return Result(

@@ -277,6 +277,9 @@ class FittingLab:
         **settings: Any,
     ) -> None:
         conditions = as_conditions(data)
+        if any(c.scenario is not None for c in conditions.values()):
+            msg = "The fitting lab doesn't take analysis scenarios as conditions yet"
+            raise NotImplementedError(msg)
         if noise and (unknown := sorted(set(noise) - set(conditions))):
             msg = f"noise of unknown data sets {unknown}"
             raise KeyError(msg)

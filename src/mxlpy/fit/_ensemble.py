@@ -57,6 +57,11 @@ def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     """
     if not isinstance(data, Condition):
         return list(ensemble), data, y0, loss_fn, protocol
+    if data.scenario is not None:
+        msg = (
+            "Ensemble and carousel fits don't take analysis scenarios as conditions yet"
+        )
+        raise NotImplementedError(msg)
     if data.local:
         msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
         raise ValueError(msg)

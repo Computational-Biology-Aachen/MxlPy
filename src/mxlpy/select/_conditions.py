@@ -26,9 +26,10 @@ import numpy as np
 import pandas as pd
 from wadler_lindig import pformat
 
+from mxlpy.analysis._conditions import check_condition
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient
-from mxlpy.fit._problem import check_estimable, make_parts, pick_minimizer
+from mxlpy.fit._problem import _edited, check_estimable, make_parts, pick_minimizer
 from mxlpy.fit._single import _residual_for, _settings_for
 from mxlpy.fit.abstract import _Settings, _split_p0
 from mxlpy.fit.callbacks import failed, failure_message, finished, tagged, tracked
@@ -457,7 +458,7 @@ class _Problem:
 
     def residual(self, layout: _Layout) -> _ConditionsGradient:
         parts = [
-            GradientResidual(_residual_for(s.data, s.protocol), s)
+            GradientResidual(_residual_for(s.data, s.protocol, s.scenario), s)
             for s in self.settings
         ]
         return _ConditionsGradient(parts, layout)
@@ -826,16 +827,21 @@ def _part_settings(
 ) -> tuple[_Settings[Any], dict[str, str]]:
     """Settings of a condition and the estimated name of each of its model names."""
     m = deepcopy(model)
+    if part.scenario is not None:
+        m = _edited(model, m, part.scenario, {})
     if part.parameters:
         m.update_addressable(part.parameters)
     p_names, v_names = _split_p0(m, dict.fromkeys(p0, 0.0))
     skip = set(part.parameters) | set(part.local)
     names = [k for k in [*p_names, *v_names] if k not in skip]
     names += [k for k, v in part.local.items() if v in p0]
+    if part.scenario is not None:
+        check_condition(part.name, part.scenario, m, set(names))  # type: ignore[arg-type]
     _, settings = _settings_for(
         m,
         part.data,
         part.protocol,
+        scenario=part.scenario,
         y0=part.y0,
         runner=runner,
         loss_fn=part.loss_fn,

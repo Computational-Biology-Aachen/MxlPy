@@ -1,0 +1,602 @@
+# Copyright 2025 Marvin van Aalst, Anna Matuszyńska
+
+"""Scenarios as fit conditions: predictions and forward sensitivities.
+
+A condition's scenario lowers to the ops of its `from` chain, root first,
+with its own recorded run moved to the data's time points. The model is the
+fit's copy of the condition, with the root's edits already applied and the
+fitted values set; it is left with those values.
+
+Sensitivities to the fitted names are carried through the ops (Phase 2 of
+#288 for adjoints, here for forward sensitivities): a variable set by a
+scenario value gets the gradient of its expression, a steady state the
+implicit-function-theorem solution with the conserved totals of the state it
+started from, and every integration starts the augmented system from the
+carried (x, S), compiled by Native where possible.
+
+The state after a condition's prefix (its `from` chain) is cached by the
+model's structure and values, so conditions continuing from the same prefix
+run it once per objective evaluation.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+
+from mxlpy.analysis import _expr
+from mxlpy.analysis._model import Ids, evaluate_value
+from mxlpy.analysis._ops import (
+    Discard,
+    Edit,
+    Emit,
+    EmitState,
+    IntegrateTo,
+    Pop,
+    Push,
+    Restart,
+    SetValues,
+    ToSteadyState,
+    _scenario_ops,
+)
+from mxlpy.forward_sensitivities._core import (
+    ForwardSensitivities,
+    _assemble,
+    _chain_factors,
+    _output_names,
+    _resume,
+    _select_times,
+    _Setup,
+    _setup,
+    _steady_state_sensitivities,
+    _values,
+)
+from mxlpy.integrators import DefaultIntegrator
+from mxlpy.simulation import Simulation
+from mxlpy.simulator import Simulator
+from mxlpy.types import Result
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from mxlpy.analysis._ops import Op
+    from mxlpy.analysis._spec import Scenario
+    from mxlpy.integrators.abstract import IntegratorType
+    from mxlpy.types import Array, DynamicModel
+
+__all__ = [
+    "check_condition",
+    "overridden",
+    "sensitivities",
+    "simulate",
+    "start_offset",
+]
+
+_CACHE_SIZE = 64
+# key -> (prefix, its final state, setup); the prefix is kept alive so its
+# `id` in the key can't be reused by another scenario
+_PREFIXES: OrderedDict[tuple[Any, ...], tuple[Scenario, _State, Any]] = OrderedDict()
+
+
+###############################################################################
+# Static checks
+###############################################################################
+
+
+def _end_offset(s: Scenario) -> float:
+    """The output offset after `s`, see mxl-schemas ADR 0016."""
+    offset = 0.0 if s.from_ is None else _end_offset(s.from_)
+    runs = list(s.stages or ()) if s.stages is not None else []
+    if s.stages is None and s.simulate is not None:
+        runs = [{"simulate": s.simulate}]
+    for run in runs:
+        sim = run["simulate"]
+        match sim["kind"]:
+            case "timeCourse":
+                offset += float(sim["tEval"][-1])
+            case "protocol":
+                offset += (
+                    float(sim["tEval"][-1])
+                    if sim.get("tEval") is not None
+                    else float(sum(step["duration"] for step in sim["steps"]))
+                )
+    return offset
+
+
+def start_offset(s: Scenario) -> float:
+    """Output time at which `s`'s own recorded run starts."""
+    return 0.0 if s.from_ is None else _end_offset(s.from_)
+
+
+def _set_names(s: Scenario) -> set[str]:
+    """Names any op of the chain sets."""
+    out: set[str] = set()
+    for c in s.chain():
+        out |= set(c.parameters) | set(c.initial)
+        for pre in c.pre:
+            out |= set(pre.get("set", {}))
+            out |= {k for step in pre.get("steps", []) for k in step["set"]}
+        if c.simulate is not None and c.simulate.get("kind") == "protocol":
+            out |= {k for step in c.simulate["steps"] for k in step["set"]}
+    return out
+
+
+def _edit_names(s: Scenario) -> set[str]:
+    out: set[str] = set()
+    for edit in s.chain()[0].edits:
+        for key in (
+            "addParameter",
+            "clampVariable",
+            "parameterToAssignment",
+            "setAssignment",
+            "setData",
+        ):
+            if key in edit:
+                out.add(str(edit[key]))
+    return out
+
+
+def _parameter_refs(s: Scenario) -> set[str]:
+    """Parameters the chain's parameter values are computed from."""
+    out: set[str] = set()
+    for c in s.chain():
+        for v in c.parameters.values():
+            if not isinstance(v, (int, float)):
+                out |= {n.removeprefix("param.") for n in _expr.names(v)}
+    return out
+
+
+def overridden(s: Scenario) -> set[str]:
+    """Model ids a scenario condition sets, so they aren't fitted in it."""
+    return _set_names(s) | _edit_names(s)
+
+
+def check_condition(
+    name: str, s: Scenario, model: DynamicModel, fitted: set[str]
+) -> None:
+    """Raise if a scenario condition sets, edits or reads a fitted name.
+
+    Fitted values are the same in every condition, so a scenario can't
+    override them (`Condition` itself rejects stages and pure prefixes).
+    """
+    ids = Ids.of(model)
+    fitted_ids = {ids.id(k) for k in fitted} | set(fitted)
+    if both := sorted(fitted_ids & {ids.id(k) for k in _set_names(s)}):
+        msg = f"Condition {name!r}: its scenario sets the fitted names {both}"
+        raise ValueError(msg)
+    if both := sorted(fitted_ids & {ids.id(k) for k in _edit_names(s)}):
+        msg = f"Condition {name!r}: its scenario's edits change the fitted names {both}"
+        raise ValueError(msg)
+    if both := sorted(fitted_ids & {ids.id(k) for k in _parameter_refs(s)}):
+        msg = f"Condition {name!r}: its scenario computes parameter values from the fitted names {both}"
+        raise ValueError(msg)
+
+
+###############################################################################
+# Lowering for a fit
+###############################################################################
+
+
+def _retimed(s: Scenario, times: Array | None) -> Scenario:
+    """`s` recording at the data's (output) time points, or its steady state."""
+    sim = s.simulate
+    if sim is None or times is None or sim["kind"] == "steadyState":
+        return s
+    local = [float(t) for t in np.asarray(times, dtype=float) - start_offset(s)]
+    if sim["kind"] == "protocol":
+        return replace(s, simulate={**sim, "tEval": local})
+    return replace(s, simulate={"kind": "timeCourse", "tEval": local})
+
+
+def _ops(s: Scenario) -> list[Op]:
+    """A scenario's own ops; edits of the root are already in the fit's model."""
+    ops, _ = _scenario_ops(replace(s, edits=()) if s.from_ is None else s, ())
+    return [op for op in ops if not isinstance(op, Edit)]
+
+
+###############################################################################
+# Execution
+###############################################################################
+
+
+@dataclass
+class _State:
+    offset: float
+    t: float
+    x: dict[str, float]
+    s: Array | None
+    stack: tuple[dict[str, float], ...] = ()
+
+
+@dataclass
+class _Sens:
+    """What carrying sensitivities needs: the compiled derivatives and chain."""
+
+    setup: _Setup
+    wrt: list[str]
+
+
+@dataclass
+class _Run:
+    model: DynamicModel
+    integrator: IntegratorType
+    tolerance: float
+    rel_norm: bool
+    ids: Ids
+    sens: _Sens | None
+    var_names: list[str]
+    recording: bool = False
+    simulator: Simulator[Any] | None = None
+    recorded: list[tuple[pd.DataFrame, dict[str, pd.DataFrame]]] = field(
+        default_factory=list
+    )
+    result: Simulation | None = None
+
+    # Values ###################################################################
+
+    def _set_parameters(self, values: Mapping[str, float]) -> None:
+        current = self.model.get_parameter_values()
+        if changed := {k: v for k, v in values.items() if current.get(k) != v}:
+            self.model.update_parameters(changed)
+
+    def _set(self, st: _State, op: SetValues) -> _State:
+        params = self.model.get_parameter_values()
+        parameters = {
+            self.ids.name(k): evaluate_value(v, params, st.x, self.ids)
+            for k, v in op.parameters.items()
+        }
+        x = dict(st.x)
+        s = st.s
+        if op.initialise:
+            self._set_parameters(parameters)
+            x = dict(self.model.get_initial_conditions())
+            if self.sens is not None:
+                _, chain, s0 = _chain_factors(
+                    self.model,
+                    self.sens.wrt,
+                    y0_from_model=True,
+                    displacement=1e-3,
+                )
+                self.sens.setup = replace(self.sens.setup, chain=chain)
+                s = s0
+        else:
+            self._set_parameters(parameters)
+        new = {
+            self.ids.name(k): evaluate_value(v, params, st.x, self.ids)
+            for k, v in op.variables.items()
+        }
+        if s is not None and new:
+            # `init.` reads the state before the op, through its (for a
+            # root: the initial values') sensitivities
+            before = replace(st, s=s)
+            s = s.copy()
+            for k, v in op.variables.items():
+                s[self.var_names.index(self.ids.name(k))] = self._row(v, params, before)
+        x |= new
+        return replace(st, x=x, s=s)
+
+    def _row(self, value: Any, params: Mapping[str, float], st: _State) -> Array:
+        """D (a scenario value) / d (fitted names), through the state's sensitivities."""
+        assert self.sens is not None  # noqa: S101
+        wrt = self.sens.wrt
+        row = np.zeros(len(wrt))
+        if isinstance(value, (int, float)):
+            return row
+        for ref in _expr.names(value):
+            scope, _, id_ = ref.partition(".")
+            name = self.ids.name(id_)
+            base = (params if scope == "param" else st.x)[name]
+            h = 1e-6 * max(abs(base), 1.0)
+
+            def at(v: float, scope: str = scope, name: str = name) -> float:
+                p = dict(params) | ({name: v} if scope == "param" else {})
+                x = dict(st.x) | ({name: v} if scope == "init" else {})
+                return evaluate_value(value, p, x, self.ids)
+
+            g = (at(base + h) - at(base - h)) / (2 * h)
+            if scope == "init":
+                row += g * st.s[self.var_names.index(name)]  # type: ignore[index]
+            elif name in wrt:
+                row[wrt.index(name)] += g
+        return row
+
+    # Integration ##############################################################
+
+    def _plain(self, st: _State, op: IntegrateTo | ToSteadyState) -> _State:
+        if self.simulator is None:
+            self.simulator = Simulator(
+                self.model, y0=dict(st.x), integrator=self.integrator
+            )
+        sim = self.simulator
+        match op:
+            case IntegrateTo(t_eval=None, t_end=t_end, steps=steps):
+                sim.simulate(t_end, steps=steps)
+            case IntegrateTo(t_eval=t_eval):
+                sim.simulate_time_course(np.asarray(t_eval, dtype=float))
+            case ToSteadyState(tolerance=tol):
+                sim.simulate_to_steady_state(
+                    self.tolerance if tol is None else float(tol),
+                    rel_norm=self.rel_norm,
+                )
+        if sim._errors or sim.variables is None:  # noqa: SLF001
+            raise _Failed(sim._errors[0] if sim._errors else None)  # noqa: SLF001
+        last = sim.variables[-1].iloc[-1]
+        end = st.t if isinstance(op, ToSteadyState) else float(op.t_end)
+        return replace(st, t=end, x={k: float(v) for k, v in last.items()})
+
+    def _augmented(self, st: _State, op: IntegrateTo | ToSteadyState) -> _State:
+        assert self.sens is not None  # noqa: S101
+        assert st.s is not None  # noqa: S101
+        setup = self.sens.setup
+        x0 = np.array([st.x[k] for k in self.var_names], dtype=float)
+        if isinstance(op, ToSteadyState):
+            res = (
+                Simulator(self.model, y0=dict(st.x), integrator=self.integrator)
+                .simulate_to_steady_state(
+                    self.tolerance if op.tolerance is None else float(op.tolerance),
+                    rel_norm=self.rel_norm,
+                )
+                .get_result()
+            )
+            if isinstance(sim := res.value, Exception):
+                raise _Failed(sim)
+            last = sim.get_new_y0()
+            x = np.array([last[k] for k in self.var_names], dtype=float)
+            s = _steady_state_sensitivities(setup, x, st.s, st.t)
+            if self.recording:
+                self._record(np.array([st.t]), x[None, :], s[None, :, :], st)
+            return replace(st, x=dict(zip(self.var_names, x, strict=True)), s=s)
+        if op.t_eval is not None:
+            times = np.asarray(op.t_eval, dtype=float)
+        elif op.steps is not None:
+            times = np.linspace(st.t, op.t_end, op.steps)
+        else:
+            times = np.array([op.t_end])
+        out = _resume(
+            self.model,
+            setup,
+            self.integrator,
+            x0=x0,
+            s0=st.s,
+            t0=st.t,
+            time_points=times,
+        )
+        if isinstance(out, Exception):
+            raise _Failed(out)
+        time, x, s = out
+        if self.recording:
+            self._record(time, x, s, st)
+        return replace(
+            st,
+            t=float(op.t_end),
+            x=dict(zip(self.var_names, x[-1], strict=True)),
+            s=s[-1],
+        )
+
+    def _record(self, time: Array, x: Array, s: Array, st: _State) -> None:
+        """One segment's values and sensitivities, at the segment's parameters."""
+        assert self.sens is not None  # noqa: S101
+        setup = self.sens.setup
+        values = _values(
+            self.model, pd.DataFrame(x, index=time, columns=self.var_names)
+        )
+        derivatives = _assemble(setup, self.sens.wrt, values, x, s)
+        values.index = values.index + st.offset
+        for d in derivatives.values():
+            d.index = d.index + st.offset
+        self.recorded.append((values, derivatives))
+
+    # Ops ######################################################################
+
+    def run(self, ops: Sequence[Op], st: _State, *, record: bool) -> _State:
+        self.recording = record
+        for op in ops:
+            match op:
+                case SetValues():
+                    st = self._set(st, op)
+                case Push():
+                    st = replace(
+                        st, stack=(*st.stack, dict(self.model.get_parameter_values()))
+                    )
+                case Pop():
+                    self._set_parameters(st.stack[-1])
+                    st = replace(st, stack=st.stack[:-1])
+                case Restart():
+                    self.simulator = None
+                    self.recorded = []
+                    st = replace(st, t=0.0)
+                case IntegrateTo() | ToSteadyState():
+                    st = (
+                        self._plain(st, op)
+                        if self.sens is None
+                        else self._augmented(st, op)
+                    )
+                case Emit(keep=keep):
+                    st = self._emit(st, keep, record=record)
+                case Discard():
+                    self.simulator = None
+                    self.recorded = []
+                case EmitState() | Edit():
+                    pass
+        return st
+
+    def _emit(
+        self, st: _State, keep: tuple[float, ...] | None, *, record: bool
+    ) -> _State:
+        """End a recorded run; the offset moves on to its last output time."""
+        end = st.offset + (keep[-1] if keep is not None else st.t)
+        if self.sens is not None:
+            if record:
+                self._finish_sensitivities(keep, st.offset)
+            self.recorded = []
+            return replace(st, offset=end)
+        assert self.simulator is not None  # noqa: S101
+        res = self.simulator.get_result()
+        if isinstance(sim := res.value, Exception):
+            raise _Failed(sim)
+        if record:
+            steady = keep is None and st.t == 0.0
+            raw = []
+            for segment in sim.raw_variables:
+                df = segment.copy()
+                if steady:
+                    df.index = pd.Index([0.0] * len(df), dtype=float)
+                df.index = df.index + st.offset
+                raw.append(df)
+            # Its lazy evaluation sets each segment's parameters in its model,
+            # so it mustn't hold the fit's working model
+            self.result = Simulation(
+                model=deepcopy(sim.model),
+                raw_variables=raw,
+                raw_parameters=list(sim.raw_parameters),
+                args_fn=sim.args_fn,
+            )
+        self.simulator = None
+        return replace(st, offset=end)
+
+    def _finish_sensitivities(
+        self, keep: tuple[float, ...] | None, offset: float
+    ) -> None:
+        values = pd.concat([v for v, _ in self.recorded])
+        derivatives = {
+            k: pd.concat([d[k] for _, d in self.recorded]) for k in self.recorded[0][1]
+        }
+        # A step's end, not the next step's start (its outputs read the old
+        # parameters), as `Simulator` records protocols
+        mask = ~values.index.duplicated(keep="first")
+        if keep is not None:
+            mask &= _select_times(
+                values.index.to_numpy(dtype=float), np.asarray(keep) + offset
+            )
+        self.sensitivities = ForwardSensitivities(
+            simulated=values.loc[mask],
+            derivatives={k: v.loc[mask] for k, v in derivatives.items()},
+            method="forward",
+        )
+
+
+class _Failed(Exception):
+    def __init__(self, cause: object) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _key(run: _Run, prefix: Scenario, wrt: list[str] | None) -> tuple[Any, ...]:
+    m = run.model
+    return (
+        id(prefix),
+        m._structure,  # noqa: SLF001
+        tuple(sorted(m.get_parameter_values().items())),
+        tuple(sorted(m.get_initial_conditions().items())),
+        None if wrt is None else tuple(wrt),
+        repr(run.integrator),
+        run.tolerance,
+        run.rel_norm,
+    )
+
+
+def _execute(
+    model: DynamicModel,
+    scenario: Scenario,
+    times: Array | None,
+    runner: Any,
+    wrt: list[str] | None,
+) -> _Run:
+    integrator = getattr(runner, "integrator", None) or DefaultIntegrator
+    sens = None
+    if wrt is not None:
+        setup = _setup(
+            model,
+            list(wrt),
+            _output_names(model),
+            y0_from_model=True,
+            displacement=1e-3,
+        )
+        sens = _Sens(setup=setup, wrt=list(wrt))
+    run = _Run(
+        model=model,
+        integrator=integrator,
+        tolerance=float(getattr(runner, "tolerance", 1e-6)),
+        rel_norm=bool(getattr(runner, "rel_norm", False)),
+        ids=Ids.of(model),
+        sens=sens,
+        var_names=model.get_variable_names(),
+    )
+    restore = dict(model.get_parameter_values())
+    try:
+        chain = scenario.chain()
+        st = _State(offset=0.0, t=0.0, x=dict(model.get_initial_conditions()), s=None)
+        if len(chain) > 1:
+            prefix = chain[-2]
+            key = _key(run, prefix, wrt)
+            if (hit := _PREFIXES.get(key)) is not None and hit[0] is prefix:
+                _PREFIXES.move_to_end(key)
+                _, st, setup = hit
+                if sens is not None:
+                    sens.setup = replace(sens.setup, chain=setup[1])
+                run._set_parameters(setup[2])  # noqa: SLF001
+            else:
+                for s in chain[:-1]:
+                    st = run.run(_ops(s), st, record=False)
+                _PREFIXES[key] = (
+                    prefix,
+                    st,
+                    (
+                        None if sens is None else sens.setup.compiled_wrt,
+                        None if sens is None else sens.setup.chain,
+                        dict(model.get_parameter_values()),
+                    ),
+                )
+                if len(_PREFIXES) > _CACHE_SIZE:
+                    _PREFIXES.popitem(last=False)
+        run.run(_ops(_retimed(scenario, times)), st, record=True)
+    finally:
+        model.update_parameters(
+            {k: v for k, v in restore.items() if model.get_parameter_values()[k] != v}
+        )
+    return run
+
+
+def simulate(
+    model: DynamicModel, scenario: Scenario, times: Array | None, runner: Any
+) -> Result[Simulation]:
+    """The condition's recorded run at the data's `times` (None: steady-state data).
+
+    Times are output times of the analysis, counting on from the scenario's
+    `from` chain (mxl-schemas ADR 0016).
+    """
+    try:
+        run = _execute(model, scenario, times, runner, None)
+    except _Failed as e:
+        cause = e.cause if isinstance(e.cause, Exception) else e
+        return Result(cause)
+    assert run.result is not None  # noqa: S101
+    return Result(run.result)
+
+
+def sensitivities(
+    model: DynamicModel,
+    scenario: Scenario,
+    times: Array | None,
+    wrt: list[str],
+    runner: Any,
+) -> Result[ForwardSensitivities]:
+    """Values and forward sensitivities of the condition's recorded run.
+
+    Raises if they can't be carried (e.g. Native can't compile the augmented
+    system); fits then fall back to finite differences.
+    """
+    if getattr(model, "_events", None):
+        msg = "the model has events"
+        raise ValueError(msg)
+    try:
+        run = _execute(model, scenario, times, runner, wrt)
+    except _Failed as e:
+        cause = e.cause if isinstance(e.cause, Exception) else e
+        return Result(cause)
+    return Result(run.sensitivities)  # type: ignore[attr-defined]
