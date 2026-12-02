@@ -65,6 +65,25 @@ restored = mxlpy.load("model.mxl.json")
 - Terms and hidden-state blocks are saved too (spec_version 0.5, written only when used): `terms`, and `nn_blocks` with `hidden_states` / `input_scales` / `output_scales`, their weights (incl. readout `W` and `h0`) in `<block>.weights.json`. Every `nn_blocks` entry — also one exported from a torch surrogate or authored in mxlweb, with any mechanism — loads as a symbolic block (`get_raw_hidden_states`). SBML export and mxlweb codegen reject terms.
 - To persist a single trained surrogate in its backend's native format (any architecture, not just dense networks), use `surrogate.save(path)` / `mxlpy.surrogates.load(path)` — see [mechanistic learning](llms-mxl.txt).
 
+## Analysis files (`mxlpy.analysis`)
+
+An mxl-schemas analysis file (`kind: "analysis"`, ADR 0012) describes what to run with a model; the same file runs in mxlweb-core (green-sloth), and `mxlpy.analysis` executes it in Python. Scenarios set `parameters` / `initial` (numbers or expressions over `param.<id>` / `init.<id>`), structural `edits`, unrecorded `pre` runs, then record one `simulate` (`timeCourse` with `tEval`, `protocol`, `steadyState`) or a chain of `stages`. `scans` and response coefficients expand into scenarios plus `collect` tables; `mca` elasticities and `stability` are computed at a point. Per-scenario `deriveEach` / `ops`, analysis-level `collect` / `derive` and `golden` checks run as in green-sloth.
+
+`from: "<scenario>"` continues from another scenario's final state (ADR 0016): a shared pre-equilibration runs once for every scenario continuing from it. A child can't have `edits` (it inherits the parent's structure) and cycles are errors. Each recorded run's clock starts at 0 and its output times continue from the parent's last output time; `param.` / `init.` refer to the parent's final values. A scenario without `simulate` / `stages` is a pure prefix and records one row at its final state.
+
+```python
+from mxlpy import analysis
+
+[a] = analysis.from_file("light.analysis.json")     # or the parsed JSON
+res = analysis.execute(model, a)                     # integrator=None: Scipy(method, rtol, atol) from the file (Radau, 1e-8)
+res.scenarios["light"]                               # DataFrame indexed by time: variables, derived, deriveEach columns
+res.tables["ppfd"]                                   # scans / response coefficients / elasticities / stability / collect, each with an `x` column
+res.value({"type": "Name", "value": "light.x"})      # evaluate an expression over scenarios, tables and derived columns
+checked = analysis.check(res, "validation.golden.json")  # per golden series: error (max |sim - ref| / range(ref)), tolerance (default 0.01), passed
+```
+
+Ids are model names or their canonical identifiers (mxl-schemas `identifiers.json`, as MxlPy's exporters write them); result columns use the analysis ids. A failing scenario raises, or gives an all-NaN table with `allowFailure: true`. The model passed in is never changed. A `SteadyStateModelBuilder` takes only `steadyState` scenarios without `pre` / `from` / `initial` (division by zero gives inf / NaN, as in JS). Scenarios are also fit conditions: `fit.Condition(data, scenario=a.scenarios["light"])`, see [fitting](llms-fitting.txt#several-data-sets-fitcondition).
+
 ## Code & LaTeX generation (`mxlpy.meta`)
 
 Inspect the Python source of model functions (parsed via `ast`) and re-emit the model as code or LaTeX. Requires **pure Python** functions (no `numpy`, no closures). Use cases: hand a model to collaborators in another language, generate a methods section, or diff two model versions.
