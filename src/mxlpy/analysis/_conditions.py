@@ -21,6 +21,7 @@ run it once per objective evaluation.
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -62,19 +63,22 @@ from mxlpy.simulator import Simulator
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from mxlpy.analysis._ops import Op
-    from mxlpy.analysis._spec import Scenario
+    from mxlpy.analysis._spec import Scenario, Value
     from mxlpy.integrators.abstract import IntegratorType
     from mxlpy.types import Array, DynamicModel
 
 __all__ = [
     "check_condition",
+    "check_parameters",
+    "output_window",
     "overridden",
     "sensitivities",
     "simulate",
     "start_offset",
+    "unfittable",
 ]
 
 _CACHE_SIZE = 64
@@ -141,14 +145,43 @@ def _edit_names(s: Scenario) -> set[str]:
     return out
 
 
-def _parameter_refs(s: Scenario) -> set[str]:
-    """Parameters the chain's parameter values are computed from."""
+def _refs(values: Iterable[Value]) -> set[str]:
+    """Parameters (`param.<id>`) the expressions among `values` read."""
     out: set[str] = set()
-    for c in s.chain():
-        for v in c.parameters.values():
-            if not isinstance(v, (int, float)):
-                out |= {n.removeprefix("param.") for n in _expr.names(v)}
+    for v in values:
+        if not isinstance(v, (int, float)):
+            out |= {
+                n.removeprefix("param.")
+                for n in _expr.names(v)
+                if n.startswith("param.")
+            }
     return out
+
+
+def _parameter_values(s: Scenario) -> list[Value]:
+    """Every parameter value the chain sets: its own, `pre` runs' and protocol steps'."""
+    out: list[Value] = []
+    for c in s.chain():
+        out += list(c.parameters.values())
+        for pre in c.pre:
+            out += list(pre.get("set", {}).values())
+            out += [v for step in pre.get("steps", []) for v in step["set"].values()]
+        if c.simulate is not None and c.simulate.get("kind") == "protocol":
+            out += [v for step in c.simulate["steps"] for v in step["set"].values()]
+    return out
+
+
+def _parameter_refs(s: Scenario) -> set[str]:
+    """Parameters the chain's parameter values are computed from.
+
+    Their derivatives aren't carried through a parameter set from them.
+    """
+    return _refs(_parameter_values(s))
+
+
+def _value_refs(s: Scenario) -> set[str]:
+    """Parameters any value of the chain (parameter or initial) is computed from."""
+    return _parameter_refs(s) | _refs(v for c in s.chain() for v in c.initial.values())
 
 
 def overridden(s: Scenario) -> set[str]:
@@ -156,24 +189,74 @@ def overridden(s: Scenario) -> set[str]:
     return _set_names(s) | _edit_names(s)
 
 
+def unfittable(s: Scenario, model: DynamicModel) -> set[str]:
+    """Model names a condition with scenario `s` can't fit (see `check_condition`)."""
+    ids = Ids.of(model)
+    return {ids.name(k) for k in _set_names(s) | _edit_names(s) | _parameter_refs(s)}
+
+
+def output_window(s: Scenario) -> tuple[float, float]:
+    """First and last output time `s`'s recorded run can be simulated at.
+
+    A time course goes on indefinitely, a protocol ends with its last step.
+    """
+    start = start_offset(s)
+    if (steps := s.protocol) is not None:
+        return start, start + float(sum(float(step["duration"]) for step in steps))
+    return start, math.inf
+
+
 def check_condition(
-    name: str, s: Scenario, model: DynamicModel, fitted: set[str]
+    name: str,
+    s: Scenario,
+    model: DynamicModel,
+    fitted: set[str],
+    *,
+    label: str | None = None,
 ) -> None:
     """Raise if a scenario condition sets, edits or reads a fitted name.
 
     Fitted values are the same in every condition, so a scenario can't
     override them (`Condition` itself rejects stages and pure prefixes).
+    `label` names the owner in messages (default: the condition `name`).
     """
+    who = f"Condition {name!r}" if label is None else label
     ids = Ids.of(model)
     fitted_ids = {ids.id(k) for k in fitted} | set(fitted)
     if both := sorted(fitted_ids & {ids.id(k) for k in _set_names(s)}):
-        msg = f"Condition {name!r}: its scenario sets the fitted names {both}"
+        msg = f"{who}: its scenario sets the fitted names {both}"
         raise ValueError(msg)
     if both := sorted(fitted_ids & {ids.id(k) for k in _edit_names(s)}):
-        msg = f"Condition {name!r}: its scenario's edits change the fitted names {both}"
+        msg = f"{who}: its scenario's edits change the fitted names {both}"
         raise ValueError(msg)
     if both := sorted(fitted_ids & {ids.id(k) for k in _parameter_refs(s)}):
-        msg = f"Condition {name!r}: its scenario computes parameter values from the fitted names {both}"
+        msg = f"{who}: its scenario computes parameter values from the fitted names {both}"
+        raise ValueError(msg)
+
+
+def check_parameters(
+    name: str, s: Scenario, model: DynamicModel, parameters: Iterable[str]
+) -> None:
+    """Raise if a scenario sets, edits or reads a parameter its condition sets.
+
+    The condition's parameters are set in the model before the scenario's
+    root edits and values, so a scenario using them would silently override
+    them or depend on the order.
+    """
+    ids = Ids.of(model)
+    given = {ids.id(k) for k in parameters} | set(parameters)
+    if not given:
+        return
+    if both := sorted(given & {ids.id(k) for k in _set_names(s)}):
+        msg = f"{name}: its scenario sets the parameters {both} it sets itself"
+        raise ValueError(msg)
+    if both := sorted(given & {ids.id(k) for k in _edit_names(s)}):
+        msg = (
+            f"{name}: its scenario's edits change the parameters {both} it sets itself"
+        )
+        raise ValueError(msg)
+    if both := sorted(given & {ids.id(k) for k in _value_refs(s)}):
+        msg = f"{name}: its scenario computes values from the parameters {both} it sets itself"
         raise ValueError(msg)
 
 

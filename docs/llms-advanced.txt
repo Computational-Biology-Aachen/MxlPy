@@ -37,7 +37,7 @@ print(res.summary())
 
 ## Numerical (practical) identifiability (`mxlpy.identify`)
 
-All `identify` functions take `data` as one data set or several (`fit.Data`: `{name: DataFrame | fit.Condition}`, fitted jointly, see [fitting](llms-fitting.txt)); `loss_fn` may be omitted if every `fit.Condition` has a `noise`; `callback=` reports refits (`fit.FitEvent`). With several data sets a `Prediction` only uses its own `parameters`/`y0`/`protocol`/`local` (with one, it defaults to that data set's condition); `Prediction(local={"k1": "k1_mut"})` predicts in a condition with condition-specific estimates, including their uncertainty.
+All `identify` functions take `data` as one data set or several (`fit.Data`: `{name: DataFrame | fit.Condition}`, fitted jointly, see [fitting](llms-fitting.txt)); `loss_fn` may be omitted if every `fit.Condition` has a `noise`; `callback=` reports refits (`fit.FitEvent`). With several data sets a `Prediction` only uses its own `parameters`/`y0`/`protocol`/`local`/`scenario` (with one, it defaults to that data set's condition, its scenario included unless the prediction has its own `y0`/`protocol`); `Prediction(local={"k1": "k1_mut"})` predicts in a condition with condition-specific estimates, including their uncertainty.
 
 `profile_likelihood` gives likelihood-ratio confidence intervals and classifies identifiability. For each parameter it steps away from the optimum in both directions, fixing the parameter and refitting all others (warm-started), with steps adapting to the profile; a side stops when the objective has increased by the threshold, at the end of the profiled range or after `max_steps` fits; without bounds the range is a factor 1000 either way for log10 steps, else ±1000·max(|value|, 1). Both sides of all parameters run in parallel.
 
@@ -111,6 +111,7 @@ Likelihood-based confidence intervals of *predictions* (D2D's PPL/VPL): `min obj
 ```python
 pred_spec = identify.Prediction("x", time=30.0)       # time=None: steady state; target = variable/flux/derived/postprocess column
 # other condition: Prediction("x", 30.0, parameters={"k": 2.0}, y0={...}, protocol=df)   (protocol needs a time; predictions at a time default to the fit's protocol)
+# in an analysis scenario: Prediction("x", 30.0, scenario=a.scenarios["light"], parameters={...})   (time on the scenario's output clock; steadyState scenario: time=None; no y0/protocol)
 pred = identify.prediction_profile(model, data, res, prediction=pred_spec, loss_fn=nll,
                                    # alpha, threshold, minimizer, y0, protocol, runner, bounds, prior, penalty,
                                    # transform, postprocess_fn, standard_scale, max_steps=100, parallel, max_workers

@@ -22,6 +22,7 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
 from mxlpy import fit, identify, select
+from mxlpy.analysis import Scenario
 from mxlpy.distributions import Prior
 from mxlpy.fit import NoiseLike
 from mxlpy.fit.abstract import Transform
@@ -29,6 +30,9 @@ from mxlpy.types import AnyModel, Array
 
 class Setting:
     """Experimental condition without data; base of `fit.Condition` and `design.Candidate`.
+
+    Its scenario is checked against the other settings by `fit.abstract._check_scenario`,
+    the validator `fit.Condition` and `identify.Prediction` share.
 
     Module: mxlpy.fit
     Provides: multi_condition_fit
@@ -39,6 +43,7 @@ class Setting:
     parameters: dict[str, float] | None
     local: dict[str, str] | None
     noise: NoiseLike | None
+    scenario: Scenario | None
 
 class Condition(Setting):
     """Gains `Setting` as its base (data + setting).

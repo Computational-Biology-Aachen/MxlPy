@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import KW_ONLY, dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Generic, Protocol
 
+import numpy as np
 import pandas as pd
 from typing_extensions import TypeVar
 from wadler_lindig import pformat
@@ -130,13 +132,16 @@ class Condition:
         `GaussianNll(noise)`, regardless of the function's `loss_fn`
     scenario
         An analysis scenario (`mxlpy.analysis`) the data was measured in,
-        instead of `y0` / `protocol` / `parameters`: its edits, values, `pre`
-        runs and `from` chain set up the condition, and its recorded run is
-        simulated at the data's time points (output times, counting on from
-        its `from` chain), or to its steady state for a Series. Conditions
-        continuing from the same scenario share its run. It integrates with
-        the fit's runner, not the file's method / tolerance hints. The
-        scenario may not set, edit or compute values from fitted names
+        instead of `y0` / `protocol`: its edits, values, `pre` runs and
+        `from` chain set up the condition, and its recorded run is simulated
+        at the data's time points (output times, counting on from its `from`
+        chain, within its protocol if it records one), or to its steady state
+        for a Series. Conditions continuing from the same scenario share its
+        run. It integrates with the fit's runner, not the file's method /
+        tolerance hints. The scenario may not set, edit or compute values
+        from fitted names. `parameters` are set in the model before the
+        scenario's root edits and values, and the scenario may not set, edit
+        or read them either
 
     Examples
     --------
@@ -157,24 +162,16 @@ class Condition:
 
     def __post_init__(self) -> None:
         """Check a scenario against the other settings and the data."""
-        if (s := self.scenario) is None:
-            return
-        if self.y0 is not None or self.protocol is not None or self.parameters:
-            msg = "A condition with a scenario takes its y0, protocol and parameters from it"
-            raise ValueError(msg)
-        if s.stages is not None:
-            msg = f"Scenario {s.name!r}: a chain of `stages` can't be a fit condition"
-            raise ValueError(msg)
-        if s.simulate is None:
-            msg = f"Scenario {s.name!r} records nothing (a pure prefix)"
-            raise ValueError(msg)
-        steady = s.simulate.get("kind") == "steadyState"
-        if steady != isinstance(self.data, pd.Series):
-            msg = (
-                f"Scenario {s.name!r}: steady-state data (a Series) needs a steadyState "
-                "simulation, a time course (DataFrame) one of timeCourse / protocol"
+        if self.scenario is not None:
+            steady = isinstance(self.data, pd.Series)
+            _check_scenario(
+                self.scenario,
+                y0=self.y0,
+                protocol=self.protocol,
+                steady=steady,
+                times=() if steady else self.data.index,
+                owner="condition",
             )
-            raise TypeError(msg)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore a pickle, also of conditions from before `sigma` became `noise`."""
@@ -201,6 +198,82 @@ class Condition:
 
             out |= overridden(self.scenario)
         return out
+
+
+def _check_scenario(
+    scenario: Scenario,
+    *,
+    y0: Mapping[str, float] | None,
+    protocol: pd.DataFrame | None,
+    steady: bool | None,
+    times: Iterable[float],
+    owner: str,
+) -> str:
+    """Raise for settings a scenario can't be combined with; its run's kind.
+
+    The one place the rules for a scenario of a condition (data) or a
+    prediction (a time) live: no y0 or protocol besides it, a single
+    recorded run (no `stages`, no pure prefix), a steady state for steady
+    data / no time (`steady`, None: either) and a time course or protocol
+    otherwise, at `times` within its output clock (`output_window`).
+
+    Parameters
+    ----------
+    scenario
+        The scenario
+    y0, protocol
+        Settings given besides it
+    steady
+        Whether its owner is a steady state (Series data, no time), None if
+        it can be either (a prediction whose time is set later)
+    times
+        Output times it is simulated at
+    owner
+        What has the scenario, for messages (e.g. `condition`)
+
+    Returns
+    -------
+        `steadyState`, `timeCourse` or `protocol`
+
+    """
+    from mxlpy.analysis._conditions import output_window  # noqa: PLC0415
+
+    s = scenario
+    if y0 is not None or protocol is not None:
+        msg = f"A {owner} with a scenario takes its y0 and protocol from it"
+        raise ValueError(msg)
+    if s.stages is not None:
+        msg = f"Scenario {s.name!r}: a chain of `stages` can't be the scenario of a {owner}"
+        raise ValueError(msg)
+    if s.simulate is None:
+        msg = f"Scenario {s.name!r} records nothing (a pure prefix)"
+        raise ValueError(msg)
+    kind = str(s.simulate.get("kind"))
+    if steady is not None and steady != (kind == "steadyState"):
+        if owner == "condition":
+            msg = (
+                f"Scenario {s.name!r}: steady-state data (a Series) needs a steadyState "
+                "simulation, a time course (DataFrame) one of timeCourse / protocol"
+            )
+            raise TypeError(msg)
+        msg = (
+            f"Scenario {s.name!r} simulates a steady state: a {owner} in it takes no time"
+            if kind == "steadyState"
+            else f"Scenario {s.name!r} records a {kind}: a {owner} in it needs a time"
+        )
+        raise ValueError(msg)
+    if kind != "steadyState":
+        t = np.asarray(list(times), dtype=float)
+        start, end = output_window(s)
+        tol = 1e-9 * max(1.0, abs(start), 0.0 if math.isinf(end) else abs(end))
+        if (bad := t[(t < start - tol) | (t > end + tol)]).size:
+            window = f"from {start:g}" if math.isinf(end) else f"{start:g} to {end:g}"
+            msg = (
+                f"Scenario {s.name!r} records output times {window}, the times "
+                f"{sorted(set(bad.tolist()))} of the {owner} are outside"
+            )
+            raise ValueError(msg)
+    return kind
 
 
 type Data = (

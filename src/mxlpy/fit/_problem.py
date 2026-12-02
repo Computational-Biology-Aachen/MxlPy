@@ -22,13 +22,18 @@ from scipy import stats
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
-from mxlpy.analysis._conditions import check_condition
+from mxlpy.analysis._conditions import (
+    check_condition,
+    check_parameters,
+    start_offset,
+)
 from mxlpy.analysis._model import apply_edits
 from mxlpy.fit import losses
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient, _minimize_joint
 from mxlpy.fit._single import _fit_data, _settings_for
 from mxlpy.fit.abstract import (
+    _check_scenario,
     _split_p0,
     as_conditions,
     with_weight_bounds,
@@ -77,10 +82,13 @@ class Prediction:
         Name of the predicted output: a variable, flux or derived value, or a
         column added by the `postprocess_fn` of the analysis
     time
-        Time of the prediction, None for the steady state
+        Time of the prediction, None for the steady state. In a scenario an
+        output time of the analysis, on the clock its data times use
     parameters
         Parameter values of the condition, overriding the fitted model's
-        (fitted values of these parameters don't apply to the prediction)
+        (fitted values of these parameters don't apply to the prediction).
+        With a scenario, set before its root edits and values, which may not
+        set, edit or read them
     y0
         Initial values of the condition, overriding the fitted model's and
         fitted initial values
@@ -91,16 +99,23 @@ class Prediction:
         Condition-specific estimates of the condition, as for
         `fit.Condition`: the model parameter (key) takes the value of the
         estimated name (value), whose uncertainty enters the prediction
+    scenario
+        An analysis scenario of the condition, as for `fit.Condition`,
+        instead of `y0` / `protocol`: a steadyState scenario predicts without
+        a time, a timeCourse or protocol one at a time. The scenario may not
+        set, edit or compute values from fitted names
 
     Notes
     -----
     Fitted to a single data set, a prediction defaults to its condition
-    (parameters, initial values and protocol of a `fit.Condition`). Fitted to
+    (parameters, initial values, protocol and scenario of a `fit.Condition`;
+    the scenario unless the prediction has its own y0 or protocol). Fitted to
     several, only the prediction's own settings apply on top of the model.
 
     Examples
     --------
         >>> identify.Prediction("ERK_p", time=30.0, parameters={"EGF": 10.0})
+        >>> identify.Prediction("x", time=12.0, scenario=a.scenarios["light"])
 
     """
 
@@ -111,12 +126,23 @@ class Prediction:
     y0: Mapping[str, float] | None = None
     protocol: pd.DataFrame | None = None
     local: Mapping[str, str] | None = None
+    scenario: Scenario | None = None
 
     def __post_init__(self) -> None:
-        """Check the time."""
+        """Check the time and the scenario."""
         if self.time is not None and not (math.isfinite(self.time) and self.time >= 0):
             msg = f"The time of a prediction has to be non-negative, got {self.time}"
             raise ValueError(msg)
+        if self.scenario is not None:
+            # Without a time, it may be a template whose time is set by `at`
+            _check_scenario(
+                self.scenario,
+                y0=self.y0,
+                protocol=self.protocol,
+                steady=None if self.time is None else False,
+                times=() if self.time is None else (self.time,),
+                owner="prediction",
+            )
 
     def at(self, time: float | None) -> Prediction:
         """The same prediction at another time."""
@@ -127,26 +153,38 @@ class Prediction:
             y0=self.y0,
             protocol=self.protocol,
             local=self.local,
+            scenario=self.scenario,
         )
 
     @property
     def overridden(self) -> set[str]:
         """Names whose values the condition sets, so they aren't fitted in it."""
-        return set(self.parameters or {}) | set(self.y0 or {})
+        out = set(self.parameters or {}) | set(self.y0 or {})
+        if self.scenario is not None:
+            from mxlpy.analysis._conditions import overridden  # noqa: PLC0415
+
+            out |= overridden(self.scenario)
+        return out
 
 
 def _prediction_data(
-    prediction: Prediction, values: Sequence[float], times: Sequence[float]
+    prediction: Prediction,
+    values: Sequence[float],
+    times: Sequence[float],
+    start: float = 0.0,
 ) -> pd.Series | pd.DataFrame:
-    """Pseudo data of a prediction: `values` of the target at `times`."""
+    """Pseudo data of a prediction: `values` of the target at `times`.
+
+    `start` is the first time of its simulation (a scenario's output offset).
+    """
     if prediction.time is None:
         return pd.Series({prediction.target: float(values[0])}, dtype=float)
     data = pd.DataFrame(
         {prediction.target: np.asarray(values, dtype=float)},
         index=pd.Index(np.asarray(times, dtype=float), name="time"),
     )
-    if float(np.max(np.asarray(times, dtype=float))) == 0.0:
-        data.loc[_AFTER_START] = np.nan
+    if float(np.max(np.asarray(times, dtype=float))) == start:
+        data.loc[start + _AFTER_START * max(1.0, abs(start))] = np.nan
     return data
 
 
@@ -550,8 +588,39 @@ class _Problem:
     def _single(self) -> Part | None:
         return self.parts[0] if len(self.parts) == 1 else None
 
+    def _scenario(self, prediction: Prediction) -> Scenario | None:
+        """The scenario of a prediction, checked against its time.
+
+        Its own, else the only data set's (unless the prediction sets its
+        own y0 or protocol, which a scenario can't take).
+        """
+        s, owner = prediction.scenario, "prediction"
+        single = self._single
+        if (
+            s is None
+            and single is not None
+            and single.scenario is not None
+            and not prediction.y0
+            and prediction.protocol is None
+        ):
+            s = single.scenario
+            owner = "prediction (in the scenario of the only data set)"
+        if s is not None:
+            _check_scenario(
+                s,
+                y0=prediction.y0,
+                protocol=prediction.protocol,
+                steady=prediction.time is None,
+                times=() if prediction.time is None else (prediction.time,),
+                owner=owner,
+            )
+        return s
+
     def condition(self, prediction: Prediction) -> AnyModel:
-        """A copy of the model with the parameters of the prediction's condition."""
+        """A copy of the model with the parameters (and edits) of the prediction's condition.
+
+        With a scenario, the parameters are set before its root edits.
+        """
         if isinstance(self.model, SteadyStateModelBuilder) and (
             prediction.time is not None or prediction.y0
         ):
@@ -561,15 +630,24 @@ class _Problem:
             msg = "A prediction with a protocol needs a time"
             raise ValueError(msg)
         model = deepcopy(self.model)
-        if (single := self._single) is not None and single.parameters:
-            model.update_addressable(single.parameters)
-        if prediction.parameters:
-            model.update_addressable(dict(prediction.parameters))
+        parameters = dict(self._single.parameters) if self._single is not None else {}
+        parameters |= dict(prediction.parameters or {})
+        if parameters:
+            model.update_addressable(parameters)
+        if (s := self._scenario(prediction)) is not None:
+            check_parameters(
+                f"The prediction of {prediction.target!r}",
+                s,
+                model,  # type: ignore[arg-type]
+                parameters,
+            )
+            root = s.chain()[0]
+            model = apply_edits(model, root.edits, root.data)
         return model
 
     def _protocol(self, prediction: Prediction) -> pd.DataFrame | None:
-        """Protocol of a prediction: its own, else the fit's (not at steady state)."""
-        if prediction.time is None:
+        """Protocol of a prediction: its own, else the fit's (not at steady state or in a scenario)."""
+        if prediction.time is None or self._scenario(prediction) is not None:
             return None
         return self.protocol if prediction.protocol is None else prediction.protocol
 
@@ -583,8 +661,13 @@ class _Problem:
         fixed: Mapping[str, float],
         loss_fn: LossFn,
     ) -> tuple[FitResidual, _Settings[Any], _Sources]:
-        """Residual, settings and sources comparing the prediction to `data`."""
-        overridden = prediction.overridden
+        """Residual, settings and sources comparing the prediction to `data`.
+
+        `model` is the prediction's `condition`.
+        """
+        scenario = self._scenario(prediction)
+        # A scenario's names stay in the sources, so setting one of them raises
+        overridden = set(prediction.parameters or {}) | set(prediction.y0 or {})
         single = self._single
         fixed_p, fixed_v = _split_p0(model, dict(fixed))
         model.update_addressable({k: fixed[k] for k in fixed_p if k not in overridden})
@@ -599,7 +682,7 @@ class _Problem:
         y0 = None
         if not isinstance(model, SteadyStateModelBuilder):
             y0 = {
-                **(self.y0 or {}),
+                **({} if scenario is not None else self.y0 or {}),
                 **{k: fixed[k] for k in fixed_v},
                 **(prediction.y0 or {}),
             } or None
@@ -609,10 +692,19 @@ class _Problem:
                 model.update_addressable(local_fixed)
             sources = {k: v for k, v in sources.items() if k not in local}
             sources |= {k: v for k, v in local.items() if v in names}
+        if scenario is not None:
+            check_condition(
+                "",
+                scenario,
+                model,  # type: ignore[arg-type]
+                set(sources),
+                label=f"The prediction of {prediction.target!r}",
+            )
         fn, settings = _settings_for(
             model,
             data,
             self._protocol(prediction),
+            scenario=scenario,
             y0=y0,
             runner=self.runner,
             loss_fn=loss_fn,
@@ -621,6 +713,11 @@ class _Problem:
             names=list(sources),
         )
         return fn, settings, sources
+
+    def _start(self, prediction: Prediction) -> float:
+        """First time of the prediction's simulation."""
+        s = self._scenario(prediction)
+        return 0.0 if s is None else start_offset(s)
 
     def _prediction_residual(
         self,
@@ -633,7 +730,12 @@ class _Problem:
         fn, settings, sources = self._prediction_part(
             prediction,
             model=model,
-            data=_prediction_data(prediction, [0.0] * max(len(times), 1), times),
+            data=_prediction_data(
+                prediction,
+                [0.0] * max(len(times), 1),
+                times,
+                self._start(prediction),
+            ),
             names=list(pars),
             fixed={},
             loss_fn=GaussianNll(1.0),
@@ -699,7 +801,7 @@ class _Problem:
         of the data, else None and the prediction is simulated separately.
         """
         prediction, target = constraint.prediction, constraint.prediction.target
-        if not self._direct:
+        if not self._direct or self._scenario(prediction) is not None:
             return None
         part = self.parts[0]
         if (
@@ -788,7 +890,9 @@ class _Problem:
         fn, settings, src = self._prediction_part(
             prediction,
             model=constraint.model,
-            data=_prediction_data(prediction, [constraint.z], times),
+            data=_prediction_data(
+                prediction, [constraint.z], times, self._start(prediction)
+            ),
             names=list(p0),
             fixed=fixed,
             loss_fn=GaussianNll(constraint.sigma),
@@ -920,6 +1024,13 @@ def make_parts(
         if both := sorted(set(part.parameters) & set(part.local)):
             msg = f"Condition {part.name!r} both sets and renames {both}"
             raise ValueError(msg)
+        if part.scenario is not None:
+            check_parameters(
+                f"Condition {part.name!r}",
+                part.scenario,
+                model,  # type: ignore[arg-type]
+                part.parameters,
+            )
     return parts
 
 
