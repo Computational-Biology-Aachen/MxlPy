@@ -14,9 +14,14 @@ devil's-advocate review.
   scaling of the blocks along the mechanistic trajectory don't follow scenario chains); TODO.md stays partial.
 - **A. `Condition(parameters=..., scenario=...)` is allowed** (`y0` / `protocol` stay forbidden). The parameters are
   set in the model the condition is simulated on before the scenario's root edits and values. The scenario may not
-  set, edit or read them anywhere in its `from` chain (its own and every ancestor's values, `pre` runs' `set` and
-  protocol steps, protocol steps of the recorded run, initial expressions, root edits): a `ValueError`, never a silent
-  override. The prefix cache key holds every parameter value of the model, so a cached `from` prefix is never reused
+  set or edit them anywhere in its `from` chain (its own and every ancestor's values, `pre` runs' `set` and protocol
+  steps, protocol steps of the recorded run, root edits): a `ValueError`, never a silent override. It may *read* them
+  (in values or initial expressions): they're set before it runs, so its expressions see the condition's values.
+  (The grill said "sets, edits or reads"; the implementation review showed rejecting reads breaks the lab: fixing a
+  condition-specific estimate that an initial expression reads moves it into `parameters`, and the refit then
+  raised. Reads are well defined, so only sets and edits raise. Same check as for fitted names
+  (`_check_overlap`), which additionally rejects parameter values computed from fitted names, as their derivatives
+  aren't carried.) The prefix cache key holds every parameter value of the model, so a cached `from` prefix is never reused
   across different condition parameters.
 - **B. One validator** (`fit.abstract._check_scenario`) holds the scenario-vs-settings rules for `Condition` and
   `Prediction`, and later the planned `fit.Setting` base (`graph/planned/260_candidate_fim_design.pyi`): no y0 /
@@ -60,3 +65,15 @@ devil's-advocate review.
 7. *Augmented fits.* Deferred; TODO.md stays partial.
 8. *Runner inconsistency.* `analysis.execute` uses Native by default, fits use the fit's runner (ADR 0015 point 3);
    accepted by an earlier user decision.
+
+## Implementation review (2026-12-02), resolved
+
+- Reads of condition parameters are allowed (see A).
+- `analysis.execute`: Native's Radau gets `(10·rtol)^(3/2)` so RADAU5 (which solves at `0.1·rtol^(2/3)`) runs at the
+  file's tolerance; file rtol below ~1e-11 would fall under RADAU5's `rtol > 10·UROUND` limit, so those go straight to
+  Scipy instead of failing every solve first.
+- A prediction's own scenario wins over the single data set's inherited parameters it sets or edits (as the
+  prediction's own parameters do), instead of raising as if the prediction had set them.
+- Every time of a prediction band is checked against the scenario's output window, not only the prediction's own.
+- The diagnose step reports "done" (`passed=None`), not "failed", when hidden states are skipped for scenarios.
+- `Prediction.overridden` keeps its pre-existing meaning (its own parameters and y0) and is used again.

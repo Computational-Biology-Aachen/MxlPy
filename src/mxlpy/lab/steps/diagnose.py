@@ -328,7 +328,12 @@ def run(state: LabState) -> StepResult:
                 )
     return StepResult(
         step="diagnose",
-        passed=bool(chosen is not None and hidden[chosen].get("white")),
+        # None ("done") if hidden states were skipped, which isn't a failure
+        passed=(
+            None
+            if max_hidden == 0
+            else bool(chosen is not None and hidden[chosen].get("white"))
+        ),
         summary=summary,
         proposal=proposal,
         options={

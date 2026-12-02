@@ -710,6 +710,8 @@ def test_diagnose_skips_hidden_states_with_scenarios(tmp_path: Path) -> None:
     res = run.step3_diagnose()
     assert any("Hidden states skipped" in m for m in res.messages)
     assert res.summary["hidden"] == {}
+    # skipping isn't a failure
+    assert res.passed is None
 
 
 def test_structural_variants_use_the_scenario_clock() -> None:

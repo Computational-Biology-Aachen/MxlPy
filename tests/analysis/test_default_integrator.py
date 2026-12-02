@@ -144,6 +144,26 @@ def test_scipy_for_other_methods(method: str) -> None:
     assert chosen.keywords == {"method": method, "rtol": 1e-6, "atol": 1e-7}
 
 
+@pytest.mark.parametrize(
+    ("method", "rtol", "native"),
+    [
+        ("Radau", 1e-10, True),
+        ("Radau", 1e-11, False),
+        ("Radau", 1e-12, False),
+        ("LSODA", 1e-12, True),
+    ],
+)
+def test_scipy_for_radau_tolerances_radau5_rejects(
+    method: str, rtol: float, *, native: bool
+) -> None:
+    """RADAU5 rejects rtol <= 1e-15, i.e. file tolerances below ~1e-11 once mapped."""
+    s = analysis.Scenario(name="s", method=method, rtol=rtol, atol=rtol)
+    chosen: Any = default_integrator(s, Fallbacks())
+    assert (chosen.func is NativeOrScipy) is native
+    if not native:
+        assert chosen.keywords == {"method": method, "rtol": rtol, "atol": rtol}
+
+
 def test_scipy_without_native(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_integrator, "native_available", lambda: False)
     chosen: Any = default_integrator(analysis.Scenario(name="s"), Fallbacks())

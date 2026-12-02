@@ -27,7 +27,10 @@ from mxlpy.analysis._conditions import (
     check_parameters,
     start_offset,
 )
-from mxlpy.analysis._model import apply_edits
+from mxlpy.analysis._conditions import (
+    overridden as scenario_overridden,
+)
+from mxlpy.analysis._model import Ids, apply_edits
 from mxlpy.fit import losses
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient, _minimize_joint
@@ -158,13 +161,12 @@ class Prediction:
 
     @property
     def overridden(self) -> set[str]:
-        """Names whose values the condition sets, so they aren't fitted in it."""
-        out = set(self.parameters or {}) | set(self.y0 or {})
-        if self.scenario is not None:
-            from mxlpy.analysis._conditions import overridden  # noqa: PLC0415
+        """Names whose values the condition sets, so they aren't fitted in it.
 
-            out |= overridden(self.scenario)
-        return out
+        A scenario's names aren't among them: a scenario setting a fitted
+        name raises instead (see `fit.Condition`).
+        """
+        return set(self.parameters or {}) | set(self.y0 or {})
 
 
 def _prediction_data(
@@ -630,11 +632,22 @@ class _Problem:
             msg = "A prediction with a protocol needs a time"
             raise ValueError(msg)
         model = deepcopy(self.model)
-        parameters = dict(self._single.parameters) if self._single is not None else {}
-        parameters |= dict(prediction.parameters or {})
+        s = self._scenario(prediction)
+        inherited = dict(self._single.parameters) if self._single is not None else {}
+        if prediction.scenario is not None and inherited:
+            # The prediction's own scenario wins over the data set's parameters,
+            # as the prediction's own parameters do
+            ids = Ids.of(model)  # type: ignore[arg-type]
+            taken = scenario_overridden(prediction.scenario)
+            inherited = {
+                k: v
+                for k, v in inherited.items()
+                if k not in taken and ids.id(k) not in taken
+            }
+        parameters = inherited | dict(prediction.parameters or {})
         if parameters:
             model.update_addressable(parameters)
-        if (s := self._scenario(prediction)) is not None:
+        if s is not None:
             check_parameters(
                 f"The prediction of {prediction.target!r}",
                 s,
@@ -667,7 +680,7 @@ class _Problem:
         """
         scenario = self._scenario(prediction)
         # A scenario's names stay in the sources, so setting one of them raises
-        overridden = set(prediction.parameters or {}) | set(prediction.y0 or {})
+        overridden = prediction.overridden
         single = self._single
         fixed_p, fixed_v = _split_p0(model, dict(fixed))
         model.update_addressable({k: fixed[k] for k in fixed_p if k not in overridden})
@@ -727,6 +740,16 @@ class _Problem:
         times: Sequence[float],
     ) -> tuple[GradientResidual, _Sources]:
         """Prediction minus zero at `times` and the sources of its fitted names."""
+        if times and (s := self._scenario(prediction)) is not None:
+            # `_scenario` checked the prediction's own time, these are a band's
+            _check_scenario(
+                s,
+                y0=prediction.y0,
+                protocol=prediction.protocol,
+                steady=False,
+                times=times,
+                owner="prediction",
+            )
         fn, settings, sources = self._prediction_part(
             prediction,
             model=model,

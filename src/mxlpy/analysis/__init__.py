@@ -219,9 +219,9 @@ def execute(
         Integrator of every simulation. By default the analysis' method hint
         (`exportMethod`, default Radau) and tolerances (default 1e-8): Radau
         and LSODA run on Native if a backend is installed (`mxlpy[native]`),
-        with Scipy repeating any solve it can't do; other methods, and every
-        method without Native, run on Scipy (as the notebooks exported from
-        analyses do)
+        with Scipy repeating any solve it can't do; other methods, Radau
+        tolerances below ~1e-11 (RADAU5's limit), and every method without
+        Native, run on Scipy (as the notebooks exported from analyses do)
 
     Returns
     -------

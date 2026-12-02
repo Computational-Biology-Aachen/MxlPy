@@ -64,8 +64,15 @@ _COMPILE_ERRORS = (ArithmeticError, ValueError, ImportError)
 _SOLVE_ERRORS = (ArithmeticError, ValueError, RuntimeError)
 
 
+# RADAU5 rejects rtol <= 10 * UROUND (Native leaves UROUND at its 1e-16 default)
+_RADAU5_MIN_RTOL = 1e-15
+
+
 def radau5_tolerances(rtol: float, atol: float) -> tuple[float, float]:
-    """The tolerances that make RADAU5 run at `rtol` and `atol`."""
+    """The tolerances that make RADAU5 run at `rtol` and `atol`.
+
+    RADAU5 solves at 0.1 * rtol^(2/3) (keeping atol / rtol); this is its inverse.
+    """
     r = (10.0 * rtol) ** 1.5
     return r, r * atol / rtol
 
@@ -101,6 +108,17 @@ class Fallbacks:
 def default_integrator(s: Scenario, fallbacks: Fallbacks) -> IntegratorType:
     """Integrator of `s` with its method hint and tolerances."""
     method = _NATIVE_METHODS.get(s.method)
+    if (
+        method == "Radau"
+        and radau5_tolerances(s.rtol, s.atol)[0] <= _RADAU5_MIN_RTOL
+        and native_available()
+    ):
+        # Tighter than RADAU5 can run (file rtol below ~1e-11)
+        reason = "Radau: tolerances below RADAU5's limit"
+        if reason not in fallbacks.logged:
+            fallbacks.logged.add(reason)
+            _LOGGER.debug("Native %s (rtol=%g), Scipy runs instead", reason, s.rtol)
+        method = None
     if method is None or not native_available():
         return partial(Scipy, method=s.method, rtol=s.rtol, atol=s.atol)  # type: ignore[return-value]
     return partial(  # type: ignore[return-value]

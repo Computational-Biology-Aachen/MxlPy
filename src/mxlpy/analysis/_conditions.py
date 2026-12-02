@@ -179,11 +179,6 @@ def _parameter_refs(s: Scenario) -> set[str]:
     return _refs(_parameter_values(s))
 
 
-def _value_refs(s: Scenario) -> set[str]:
-    """Parameters any value of the chain (parameter or initial) is computed from."""
-    return _parameter_refs(s) | _refs(v for c in s.chain() for v in c.initial.values())
-
-
 def overridden(s: Scenario) -> set[str]:
     """Model ids a scenario condition sets, so they aren't fitted in it."""
     return _set_names(s) | _edit_names(s)
@@ -206,6 +201,37 @@ def output_window(s: Scenario) -> tuple[float, float]:
     return start, math.inf
 
 
+def _check_overlap(
+    who: str,
+    s: Scenario,
+    model: DynamicModel,
+    names: Iterable[str],
+    *,
+    what: str,
+    reads: bool,
+) -> None:
+    """Raise if the chain of `s` sets, edits or (with `reads`) computes values from `names`.
+
+    `what` names them in messages, with `{}` for the sorted overlap.
+    """
+    ids = Ids.of(model)
+    given = {ids.id(k) for k in names} | set(names)
+    if not given:
+        return
+    checks = [
+        (_set_names(s), "its scenario sets"),
+        (_edit_names(s), "its scenario's edits change"),
+    ]
+    if reads:
+        checks.append(
+            (_parameter_refs(s), "its scenario computes parameter values from")
+        )
+    for found, verb in checks:
+        if both := sorted(given & {ids.id(k) for k in found}):
+            msg = f"{who}: {verb} {what.format(both)}"
+            raise ValueError(msg)
+
+
 def check_condition(
     name: str,
     s: Scenario,
@@ -217,47 +243,27 @@ def check_condition(
     """Raise if a scenario condition sets, edits or reads a fitted name.
 
     Fitted values are the same in every condition, so a scenario can't
-    override them (`Condition` itself rejects stages and pure prefixes).
+    override them, and parameter values computed from them don't carry their
+    derivatives (`Condition` itself rejects stages and pure prefixes).
+    Initial expressions may read them: their derivatives are carried.
     `label` names the owner in messages (default: the condition `name`).
     """
     who = f"Condition {name!r}" if label is None else label
-    ids = Ids.of(model)
-    fitted_ids = {ids.id(k) for k in fitted} | set(fitted)
-    if both := sorted(fitted_ids & {ids.id(k) for k in _set_names(s)}):
-        msg = f"{who}: its scenario sets the fitted names {both}"
-        raise ValueError(msg)
-    if both := sorted(fitted_ids & {ids.id(k) for k in _edit_names(s)}):
-        msg = f"{who}: its scenario's edits change the fitted names {both}"
-        raise ValueError(msg)
-    if both := sorted(fitted_ids & {ids.id(k) for k in _parameter_refs(s)}):
-        msg = f"{who}: its scenario computes parameter values from the fitted names {both}"
-        raise ValueError(msg)
+    _check_overlap(who, s, model, fitted, what="the fitted names {}", reads=True)
 
 
 def check_parameters(
     name: str, s: Scenario, model: DynamicModel, parameters: Iterable[str]
 ) -> None:
-    """Raise if a scenario sets, edits or reads a parameter its condition sets.
+    """Raise if a scenario sets or edits a parameter its condition sets.
 
-    The condition's parameters are set in the model before the scenario's
-    root edits and values, so a scenario using them would silently override
-    them or depend on the order.
+    The condition's parameters are set in the model before the scenario
+    runs, so a scenario setting or editing them would silently override
+    them. Reading them is fine: its expressions see the condition's values.
     """
-    ids = Ids.of(model)
-    given = {ids.id(k) for k in parameters} | set(parameters)
-    if not given:
-        return
-    if both := sorted(given & {ids.id(k) for k in _set_names(s)}):
-        msg = f"{name}: its scenario sets the parameters {both} it sets itself"
-        raise ValueError(msg)
-    if both := sorted(given & {ids.id(k) for k in _edit_names(s)}):
-        msg = (
-            f"{name}: its scenario's edits change the parameters {both} it sets itself"
-        )
-        raise ValueError(msg)
-    if both := sorted(given & {ids.id(k) for k in _value_refs(s)}):
-        msg = f"{name}: its scenario computes values from the parameters {both} it sets itself"
-        raise ValueError(msg)
+    _check_overlap(
+        name, s, model, parameters, what="the parameters {} it sets itself", reads=False
+    )
 
 
 ###############################################################################

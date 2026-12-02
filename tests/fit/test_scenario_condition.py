@@ -345,52 +345,75 @@ def test_condition_parameters_apply_with_a_scenario() -> None:
             {"k_new": 2.0},
             "unknown parameters",
         ),
-        (
-            {
-                "reads": {
-                    "from": "dark",
-                    "initial": {"x": {"type": "Name", "value": "param.k_out"}},
-                    "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
-                }
-            },
-            {"k_out": 0.7},
-            "computes values from the parameters",
-        ),
-        (
-            {
-                "pre_reads": {
-                    "pre": [
-                        {
-                            "kind": "steadyState",
-                            "set": {
-                                "s_in": {
-                                    "type": "Mul",
-                                    "children": [
-                                        {"type": "Name", "value": "param.k_out"},
-                                        {"type": "Num", "value": 2},
-                                    ],
-                                }
-                            },
-                        }
-                    ],
-                    "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
-                }
-            },
-            {"k_out": 0.7},
-            "computes values from the parameters",
-        ),
     ],
 )
 def test_scenario_using_condition_parameters_is_rejected(
     extra: dict[str, Any], parameters: dict[str, float], match: str
 ) -> None:
-    """The whole chain is checked: values, `pre` runs, initial expressions."""
+    """The whole chain is checked: values, `pre` runs, protocol steps, edits."""
     scenarios = _with(**extra)
     name = next(iter(extra), "light")
     sc = scenarios[name]
     cond = fit.Condition(_values(sc, TIMES), parameters=parameters, scenario=sc)
     with pytest.raises(ValueError, match=match):
         _problem({"c": cond}, {"k_in": 1.0})
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {
+            "reads": {
+                "from": "dark",
+                "initial": {"x": {"type": "Name", "value": "param.k_out"}},
+                "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+            }
+        },
+        {
+            "pre_reads": {
+                "pre": [
+                    {
+                        "kind": "steadyState",
+                        "set": {
+                            "s_in": {
+                                "type": "Mul",
+                                "children": [
+                                    {"type": "Name", "value": "param.k_out"},
+                                    {"type": "Num", "value": 2},
+                                ],
+                            }
+                        },
+                    }
+                ],
+                "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+            }
+        },
+    ],
+)
+def test_scenario_reading_condition_parameters_sees_their_values(
+    extra: dict[str, Any],
+) -> None:
+    """Condition parameters are set before the scenario runs, so it may read them.
+
+    (The lab moves a fixed condition-specific estimate into `parameters`; a
+    scenario reading that name must stay a valid condition.)
+    """
+    scenarios = _with(**extra)
+    sc = scenarios[next(iter(extra))]
+    m = _model()
+    m.update_parameters({"k_out": 0.7})
+    expected = _conditions.simulate(m, sc, TIMES, default_runner(m)).unwrap_or_err()
+    cond = fit.Condition(
+        expected.get_variables().loc[TIMES, ["x", "y"]],
+        parameters={"k_out": 0.7},
+        scenario=sc,
+        noise=0.01,
+    )
+    problem = _problem({"c": cond}, {"k_in": 0.8})
+    res = problem.fit(problem.model, {}, {"k_in": 0.8})
+    assert res is not None
+    # recovers k_in only if the scenario read k_out = 0.7, not the model's 0.5
+    assert abs(res[1]["k_in"] - 1.0) < 1e-4
 
 
 def test_scenario_edits_of_condition_parameters_are_rejected() -> None:
@@ -561,6 +584,47 @@ def test_prediction_in_its_own_scenario_with_parameters() -> None:
     model = problem.condition(bad)
     with pytest.raises(ValueError, match="sets the fitted names"):
         _problem(data, fitted).predict(bad, model, fitted)
+
+
+def test_prediction_scenario_wins_over_the_data_sets_parameters() -> None:
+    """A prediction's own scenario setting s_in replaces the data set's s_in.
+
+    (It used to raise that the prediction's scenario sets a parameter the
+    prediction sets itself, though only the data set did.)
+    """
+    scenarios = _with(
+        plain={
+            "from": "dark",
+            "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+        }
+    )
+    plain, light = scenarios["plain"], scenarios["light"]
+    data = fit.Condition(
+        _values(plain, TIMES, s_in=2.0),
+        scenario=plain,
+        parameters={"s_in": 2.0},
+        noise=0.01,
+    )
+    problem = _problem(data, dict(TRUE))
+    t = float(TIMES[-1])
+    pred = identify.Prediction("x", time=t, scenario=light)
+    value = problem.predict(pred, problem.condition(pred), TRUE)
+    assert value is not None
+    assert _rel(value, [_values(light, [t])["x"].loc[t]]) < 1e-6
+
+
+def test_prediction_times_outside_the_scenario_raise() -> None:
+    """Every time of a band is checked, not only the prediction's own."""
+    steps = _scenarios()["steps"]  # protocol, output times 0 to 3
+    light = _scenarios()["light"]
+    problem = _problem(
+        fit.Condition(_values(light, TIMES), scenario=light, noise=0.01), dict(TRUE)
+    )
+    pred = identify.Prediction("x", time=1.0, scenario=steps)
+    model = problem.condition(pred)
+    assert problem.predict(pred, model, TRUE, [1.0, 2.0]) is not None
+    with pytest.raises(ValueError, match="outside"):
+        problem.predict(pred, model, TRUE, [1.0, 4.0])
 
 
 def test_prediction_jacobian_in_a_scenario_matches_finite_differences() -> None:

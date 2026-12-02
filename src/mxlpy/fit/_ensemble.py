@@ -48,6 +48,16 @@ __all__ = [
 ]
 
 
+def _check_single(data: Condition, p0: Mapping[str, float]) -> None:
+    """Raise for what a single condition of a multi-model fit can't do."""
+    if data.local:
+        msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
+        raise ValueError(msg)
+    if fixed := sorted(set(data.parameters or {}) & set(p0)):
+        msg = f"Parameters set by the condition can't be fitted: {fixed}"
+        raise ValueError(msg)
+
+
 def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     ensemble: Sequence[M],
     data: D | Condition,
@@ -65,12 +75,7 @@ def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     """
     if not isinstance(data, Condition):
         return list(ensemble), data, y0, loss_fn, protocol
-    if data.local:
-        msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
-        raise ValueError(msg)
-    if fixed := sorted(set(data.parameters or {}) & set(p0)):
-        msg = f"Parameters set by the condition can't be fitted: {fixed}"
-        raise ValueError(msg)
+    _check_single(data, p0)
     members = list(ensemble)
     if data.parameters:
         members = [deepcopy(m) if as_deepcopy else m for m in members]
@@ -158,12 +163,7 @@ def _scenario_condition(
     if y0 is not None or protocol is not None:
         msg = "A condition with a scenario takes its y0 and protocol from it, pass neither"
         raise ValueError(msg)
-    if data.local:
-        msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
-        raise ValueError(msg)
-    if fixed := sorted(set(data.parameters or {}) & set(p0)):
-        msg = f"Parameters set by the condition can't be fitted: {fixed}"
-        raise ValueError(msg)
+    _check_single(data, p0)
     return data
 
 

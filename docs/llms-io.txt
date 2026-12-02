@@ -75,7 +75,7 @@ An mxl-schemas analysis file (`kind: "analysis"`, ADR 0012) describes what to ru
 from mxlpy import analysis
 
 [a] = analysis.from_file("light.analysis.json")     # or the parsed JSON
-res = analysis.execute(model, a)                     # integrator=None: Scipy(method, rtol, atol) from the file (Radau, 1e-8)
+res = analysis.execute(model, a)                     # integrator=None: the file's method + tolerances (Radau, 1e-8); Radau/LSODA on Native if installed (Scipy if it fails), others on Scipy
 res.scenarios["light"]                               # DataFrame indexed by time: variables, derived, deriveEach columns
 res.tables["ppfd"]                                   # scans / response coefficients / elasticities / stability / collect, each with an `x` column
 res.value({"type": "Name", "value": "light.x"})      # evaluate an expression over scenarios, tables and derived columns
