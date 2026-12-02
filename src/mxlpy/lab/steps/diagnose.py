@@ -12,6 +12,7 @@ import numpy as np
 
 from mxlpy import fit, fns, select
 from mxlpy._kinetic_builder import KineticModelBuilder
+from mxlpy.analysis._conditions import start_offset
 from mxlpy.fit.callbacks import tagged
 from mxlpy.fit.diagnostics import check_residuals
 from mxlpy.lab._core import Current, LabState, Option, StepResult, safe_name
@@ -37,8 +38,18 @@ def _negative_mass_action(x: float, k: float) -> float:
 
 
 def _time_span(current: Current) -> tuple[float, float]:
+    """Time span of the data on the model's clock.
+
+    A scenario's recorded run integrates on its own clock from 0, its output
+    is shifted by `start_offset` (mxl-schemas ADR 0016), so time-dependent
+    edits like spline inputs see the data times minus that offset.
+    """
     times = np.concatenate(
-        [np.asarray(c.data.index, dtype=float) for c in current.conditions.values()]
+        [
+            np.asarray(c.data.index, dtype=float)
+            - (0.0 if c.scenario is None else start_offset(c.scenario))
+            for c in current.conditions.values()
+        ]
     )
     return float(times.min()), float(times.max())
 
@@ -170,7 +181,13 @@ def run(state: LabState) -> StepResult:
     hidden: dict[int, dict[str, Any]] = {}
     augmented: dict[int, fit.AugmentedFit] = {}
     chosen: int | None = None
-    for n in range(1, config.max_hidden + 1):
+    max_hidden = config.max_hidden
+    if any(c.scenario is not None for c in conditions.values()):
+        messages = [
+            "Hidden states skipped: augmented fits don't take scenario conditions yet"
+        ]
+        max_hidden = 0
+    for n in range(1, max_hidden + 1):
         model = deepcopy(current.model)
         model.add_hidden_states(
             _BLOCK,

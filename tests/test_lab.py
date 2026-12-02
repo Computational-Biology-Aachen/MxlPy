@@ -582,3 +582,155 @@ def test_mcmc_samples_all_data_sets(tmp_path: Path) -> None:
     assert set(res.artifacts["mcmc"].parameter_names) >= {"k1", "k2"}
     assert res.artifacts["mcmc"].data_set_names == ["a", "b"]
     assert res.artifacts["mcmc"].log_likelihood.shape[-1] == 2
+
+
+###############################################################################
+# Scenario conditions
+###############################################################################
+
+
+def _scenario_data() -> tuple[dict[str, fit.Condition], dict[str, Any]]:
+    """Two data sets as scenarios: a time course, and a bolus continuing from it."""
+    from mxlpy import analysis  # noqa: PLC0415
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+    from mxlpy.runners import default_runner  # noqa: PLC0415
+
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "start": {
+                            "initial": {"x": 2.0},
+                            "simulate": {"kind": "timeCourse", "tEval": list(T)},
+                        },
+                        "bolus": {
+                            "from": "start",
+                            "initial": {
+                                "x": {
+                                    "type": "Add",
+                                    "children": [
+                                        {"type": "Name", "value": "init.x"},
+                                        {"type": "Num", "value": 1.0},
+                                    ],
+                                }
+                            },
+                            "simulate": {"kind": "timeCourse", "tEval": list(T)},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    sc = a.scenarios
+    rng = np.random.default_rng(21)
+    conditions = {}
+    for name, times, local in [
+        ("wt", T, None),
+        ("bolus", T + T[-1], {"k1": "k1_mut"}),
+    ]:
+        m = _decay()
+        sim = _conditions.simulate(
+            m, sc[name if name != "wt" else "start"], times, default_runner(m)
+        )
+        d = sim.unwrap_or_err().get_variables().loc[times, ["x", "y"]]
+        d = d + rng.normal(0, SIGMA, d.shape)
+        conditions[name] = fit.Condition(
+            d, scenario=sc[name if name != "wt" else "start"], local=local
+        )
+    return conditions, sc
+
+
+@pytest.mark.timeout(300)
+def test_lab_with_scenario_conditions(tmp_path: Path) -> None:
+    """Setup, fit, identifiability (fixing a local name) and uncertainty in scenarios."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+    from mxlpy.runners import default_runner  # noqa: PLC0415
+
+    conditions, sc = _scenario_data()
+    run = lab.FittingLab(_decay(), conditions, tmp_path / "run", **FAST)
+    setup = run.step0_setup()
+    assert set(setup.summary["candidates"]) == {"k1", "k2", "k1_mut"}
+    run.step1_select_parameters()
+    run.decide("parameters", parameters=["k1", "k2", "k1_mut"])
+
+    res = run.step2_fit()
+    assert res.passed
+    for k in ("k1", "k1_mut"):
+        assert res.summary["estimates"][k] == pytest.approx(0.5, rel=0.05)
+    assert res.summary["estimates"]["k2"] == pytest.approx(2.0, rel=0.05)
+    ev = res.artifacts["evaluation"]
+    # the scenario's run at exactly the data's (output) times
+    for name, cond in conditions.items():
+        assert list(ev.predictions[name].index) == list(cond.data.index)
+        assert list(ev.residuals[name].index) == list(cond.data.index)
+    m = _decay().update_parameters(
+        {k: v for k, v in res.summary["estimates"].items() if k != "k1_mut"}
+    )
+    m.update_parameter("k1", res.summary["estimates"]["k1_mut"])
+    times = np.asarray(conditions["bolus"].data.index)
+    expected = _conditions.simulate(m, sc["bolus"], times, default_runner(m))
+    expected = expected.unwrap_or_err().get_variables().loc[times, ["x", "y"]]
+    rel = np.abs(ev.predictions["bolus"].to_numpy() - expected.to_numpy()).max()
+    assert rel / np.abs(expected.to_numpy()).max() < 1e-4
+
+    run.step4_identifiability()
+    run.decide("identifiability", fix=["k1_mut"], refit=True)
+    result = run.step5_uncertainty()
+    current = run._state().current("uncertainty")
+    bolus = current.conditions["bolus"]
+    # the fixed local name became a parameter of the scenario condition
+    assert bolus.scenario is sc["bolus"]
+    assert not bolus.local
+    assert set(bolus.parameters or {}) == {"k1"}
+    assert "k1_mut" in current.fixed
+    assert set(result.summary["bands"]) == {"wt/x", "wt/y", "bolus/x", "bolus/y"}
+    band = result.artifacts["bands"]["bolus"]["x"]
+    assert band.value.index.min() >= T[-1]
+    assert (band.lower <= band.value).all()
+    assert (band.value <= band.upper).all()
+    # the band predicts the scenario, in the data set's condition
+    m = _decay().update_parameters(dict(current.estimates))
+    m.update_parameters(dict(bolus.parameters or {}))
+    grid = np.asarray(band.value.index)
+    expected = _conditions.simulate(m, sc["bolus"], grid, default_runner(m))
+    expected_x = expected.unwrap_or_err().get_variables().loc[grid, "x"].to_numpy()
+    assert np.abs(band.value.to_numpy() - expected_x).max() / expected_x.max() < 1e-4
+
+    resumed = lab.FittingLab.resume(tmp_path / "run")
+    assert resumed.is_current("uncertainty")
+    assert resumed.conditions["bolus"].scenario is not None
+
+
+def test_diagnose_skips_hidden_states_with_scenarios(tmp_path: Path) -> None:
+    conditions, _ = _scenario_data()
+    run = lab.FittingLab(_decay(), {"wt": conditions["wt"]}, tmp_path / "run", **FAST)
+    res = run.step3_diagnose()
+    assert any("Hidden states skipped" in m for m in res.messages)
+    assert res.summary["hidden"] == {}
+
+
+def test_structural_variants_use_the_scenario_clock() -> None:
+    """Spline knots span the data on the run's own clock, not the output clock."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from mxlpy.lab.steps.diagnose import _time_span  # noqa: PLC0415
+
+    conditions, _ = _scenario_data()
+    bolus = conditions["bolus"]
+    # its output starts after the `start` prefix
+    assert float(bolus.data.index.min()) > T[-1] - 1e-12
+    span = _time_span(SimpleNamespace(conditions={"bolus": bolus}))  # type: ignore[arg-type]
+    assert span == pytest.approx((float(T.min()), float(T.max())))
+
+
+def test_names_a_scenario_sets_are_no_candidates(tmp_path: Path) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    conditions, sc = _scenario_data()
+    sets_k2 = replace(sc["start"], parameters={"k2": 2.0})
+    data = {"wt": fit.Condition(conditions["wt"].data, scenario=sets_k2)}
+    run = lab.FittingLab(_decay(), data, tmp_path / "run", **FAST)
+    assert run.step0_setup().summary["candidates"] == ["k1"]

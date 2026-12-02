@@ -15,16 +15,20 @@ import pandas as pd
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.analysis import _conditions
+from mxlpy.analysis._model import apply_edits
 from mxlpy.fit._problem import _Problem, setup_problem
 from mxlpy.fit.callbacks import JsonlCallback
 from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
 from mxlpy.fit.losses import NoiseLike, as_noise
 from mxlpy.fit.residuals import predicted
+from mxlpy.simulation import _align_time, _simulation_times
 from mxlpy.simulator import Simulator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from mxlpy.analysis import Scenario
     from mxlpy.fit._gradient import Transform
     from mxlpy.lab.runtime import RuntimeModel
     from mxlpy.lab.store import RunStore
@@ -592,6 +596,11 @@ def simulate_conditions(
     for name, cond in current.conditions.items():
         model = condition_model(current.model, cond, values)
         data = cast(pd.DataFrame, cond.data)
+        if cond.scenario is not None:
+            out[name] = _scenario_outputs(
+                name, model, cond.scenario, data, current.runner
+            )
+            continue
         times = np.unique(np.asarray(data.index, dtype=float))
         integrator = getattr(current.runner, "integrator", None)
         sim = Simulator(model, integrator=integrator)
@@ -608,10 +617,42 @@ def simulate_conditions(
     return out
 
 
+def _scenario_outputs(
+    name: str,
+    model: DynamicModel,
+    scenario: Scenario,
+    data: pd.DataFrame,
+    runner: Any,
+) -> pd.DataFrame | None:
+    """Outputs of a scenario's run at exactly the data's (output) times, None if it fails.
+
+    Simulated and aligned as the fit's scenario residual does: no
+    interpolation, and a data time the run doesn't record raises.
+    """
+    times = _simulation_times(data.index)
+    res = _conditions.simulate(model, scenario, times, runner).value
+    if isinstance(res, Exception):
+        return None
+    combined = predicted(res, list(data.columns))
+    found = _align_time(
+        pd.DataFrame({"found": np.ones(len(combined))}, index=combined.index), times
+    )["found"].to_numpy(dtype=float)
+    if np.isnan(found).any():
+        missing = sorted(set(np.asarray(times)[np.isnan(found)].tolist()))
+        msg = f"Data set {name!r}: the run of its scenario has no output at the times {missing}"
+        raise ValueError(msg)
+    return _align_time(combined, times).loc[:, list(data.columns)]
+
+
 def condition_model(
     model: DynamicModel, cond: fit.Condition, values: Mapping[str, float]
 ) -> DynamicModel:
-    """A copy of `model` with `values` and the settings of a data set."""
+    """A copy of `model` with `values` and the settings of a data set.
+
+    With a scenario, also with its root edits (it can't edit estimated
+    names or the condition's parameters, so they commute with them); its
+    values and `from` chain are applied when it runs.
+    """
     out = deepcopy(model)
     variables = (
         set()
@@ -629,6 +670,9 @@ def condition_model(
         out.update_variables(dict(cond.y0))
     if init := {k: v for k, v in values.items() if k in variables}:
         out.update_variables(init)
+    if cond.scenario is not None:
+        root = cond.scenario.chain()[0]
+        out = apply_edits(out, root.edits, root.data)
     return out
 
 

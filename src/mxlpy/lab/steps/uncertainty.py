@@ -31,6 +31,7 @@ def _prediction(current: Current, condition: str, target: str) -> identify.Predi
         y0=cond.y0,
         protocol=cond.protocol,
         local=dict(cond.local) if cond.local else None,
+        scenario=cond.scenario,
     )
 
 

@@ -234,7 +234,9 @@ class FittingLab:
         The model to fit (kinetic or ODE builder)
     data
         Time courses: one DataFrame, a `fit.Condition`, or a mapping of names
-        to either
+        to either. Conditions may have a timeCourse or protocol scenario
+        (`fit.Condition(scenario=...)`), simulated at exactly their data's
+        output times; names a scenario sets, edits or reads aren't candidates
     run_dir
         Directory of the run (created if needed)
     parameters
@@ -277,9 +279,6 @@ class FittingLab:
         **settings: Any,
     ) -> None:
         conditions = as_conditions(data)
-        if any(c.scenario is not None for c in conditions.values()):
-            msg = "The fitting lab doesn't take analysis scenarios as conditions yet"
-            raise NotImplementedError(msg)
         if noise and (unknown := sorted(set(noise) - set(conditions))):
             msg = f"noise of unknown data sets {unknown}"
             raise KeyError(msg)

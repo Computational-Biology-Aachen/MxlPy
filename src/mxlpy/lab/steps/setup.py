@@ -17,6 +17,7 @@ import pandas as pd
 
 from mxlpy import fns, mca
 from mxlpy._kinetic_builder import KineticModelBuilder
+from mxlpy.analysis._conditions import unfittable
 from mxlpy.fit.diagnostics import estimate_sigma
 from mxlpy.fit.losses import Noise
 from mxlpy.lab._core import (
@@ -299,10 +300,19 @@ def run(state: LabState) -> StepResult:
         set_everywhere = set.intersection(
             *(set(c.parameters or {}) for c in conditions.values())
         )
+        # A scenario can't override an estimate in its data set
+        by_scenarios = set().union(
+            *(
+                unfittable(c.scenario, model)
+                for c in conditions.values()
+                if c.scenario is not None
+            )
+        )
         candidates = [
             k
             for k in model.get_parameter_names()
-            if k not in set_everywhere and k not in model.get_weight_names()
+            if k not in set_everywhere | by_scenarios
+            and k not in model.get_weight_names()
         ]
     candidates += [k for k in renamed if k not in candidates]
     values = model.get_parameter_values() | model.get_initial_conditions()
