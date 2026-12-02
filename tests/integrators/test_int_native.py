@@ -21,8 +21,10 @@ from scipy.integrate import simpson
 import mxlpy
 from mxlpy import InitialAssignment, Model, OdeModelBuilder, Scipy, Simulator, scan
 from mxlpy.fns import constant, mass_action_1s, mass_action_2s, twice
+from mxlpy.integrators import int_native
 from mxlpy.integrators._native import differentiate
 from mxlpy.integrators._native.lower import content_key, lower
+from mxlpy.integrators.int_native import NativeLoweringError
 from mxlpy.parallel import parallelise
 from mxlpy.runners import KineticRunner, precompile
 from mxlpy.types import IntegrationFailure, NoSteadyState, Result
@@ -298,8 +300,19 @@ def abs_at_zero() -> Model:
 
 
 def sqrt_at_zero() -> Model:
-    """d sqrt(a) / da is inf at y0 (a = 0), and central differences take sqrt(-h)."""
+    """d sqrt(a) / da is inf at y0 (a = 0), central differences take sqrt(-h), forward ones don't."""
     return _ramped(_sqrt_drive)
+
+
+def _reflected_sqrt_drive(a: float) -> float:
+    return np.sqrt(-a)
+
+
+def reflected_sqrt_at_zero() -> Model:
+    """`a` ramps down from 0, d sqrt(-a) / da is -inf at y0, only backward differences are finite."""
+    return _ramped(_reflected_sqrt_drive).update_reaction(
+        "ramp", stoichiometry={"a": -1}
+    )
 
 
 def _cubed_sqrt_drive(a: float) -> float:
@@ -334,32 +347,30 @@ def sqrt_off_trajectory() -> Model:
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("method", ["Radau", "LSODA"])
 @pytest.mark.parametrize(
-    ("factory", "accepted", "non_finite_at_y0"),
+    ("factory", "non_finite_at_y0"),
     [
-        (abs_at_zero, True, True),
-        (sqrt_off_trajectory, True, False),
-        (sqrt_at_zero, False, True),
-        (mixed_column_at_zero, False, True),
+        (abs_at_zero, True),
+        (sqrt_off_trajectory, False),
+        (sqrt_at_zero, True),
+        (mixed_column_at_zero, True),
     ],
 )
 def test_analytic_jacobian_with_non_finite_entries(
     backend: Any,
     method: str,
     factory,  # noqa: ANN001
-    accepted: bool,  # noqa: FBT001
     non_finite_at_y0: bool,  # noqa: FBT001
 ) -> None:
-    """Non-finite Jacobian entries are used unless the solvers can't difference them at y0.
+    """Non-finite Jacobian entries are used where the solvers can difference them at y0.
 
-    NaN off the trajectory doesn't reject the Jacobian either.
+    Centrally, or one-sided where central differences aren't finite, as the
+    solvers do. NaN off the trajectory doesn't reject the Jacobian either.
     """
-    from mxlpy.integrators import int_native
-
     model = factory()
     y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
     rhs = int_native._compile(model, backend, 0.0, y0)
     jac = int_native._compile_jacobian(model, backend, 0.0, y0, rhs)
-    assert (jac is not None) == accepted
+    assert jac is not None
     lowered = int_native._backend_module(backend).compile_model(
         differentiate.jacobian(lower(model))
     )
@@ -378,6 +389,64 @@ def test_analytic_jacobian_with_non_finite_entries(
         )
         _, got = _values(Simulator(factory(), integrator=integrator).simulate(5))
         assert got[-1] == pytest.approx(expected[-1], rel=1e-5, abs=1e-6)
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered in sqrt:RuntimeWarning")
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("method", ["Radau", "LSODA"])
+def test_analytic_jacobian_with_backward_differences_at_y0(
+    backend: Any, method: str
+) -> None:
+    """Only the solvers' backward differences of column a are finite at y0.
+
+    Without the compiled Jacobian, Radau would use RADAU5's own forward
+    differences, which take sqrt(-h) at y0 and fail.
+    """
+    model = reflected_sqrt_at_zero()
+    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
+    rhs = int_native._compile(model, backend, 0.0, y0)
+    assert int_native._compile_jacobian(model, backend, 0.0, y0, rhs) is not None
+
+    _, expected = _values(
+        Simulator(reflected_sqrt_at_zero(), integrator=_tight_scipy()).simulate(5)
+    )
+    integrator = _native(
+        backend, method=method, jacobian_method="analytic", rtol=1e-10, atol=1e-10
+    )
+    _, got = _values(
+        Simulator(reflected_sqrt_at_zero(), integrator=integrator).simulate(5)
+    )
+    assert got[-1] == pytest.approx(expected[-1], rel=1e-5, abs=1e-6)
+
+
+def _two_sided_sqrt_drive(a: float) -> float:
+    return np.sqrt(a) + np.sqrt(-a)
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered in sqrt:RuntimeWarning")
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_jacobian_rejected_if_no_difference_is_finite_at_y0(backend: Any) -> None:
+    """d (sqrt(a) + sqrt(-a)) / da at a = 0: central, forward and backward differences are all NaN."""
+    model = _ramped(_two_sided_sqrt_drive)
+    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
+    rhs = int_native._compile(model, backend, 0.0, y0)
+    assert int_native._compile_jacobian(model, backend, 0.0, y0, rhs) is None
+    low = differentiate.jacobian(lower(model))
+    jac = int_native._backend_module(backend).compile_model(low)
+    with pytest.raises(NativeLoweringError, match="aren't finite at y0"):
+        int_native._check_jacobian(
+            jac, rhs.compiled, model, low.par_names, t=0.0, y0=y0
+        )
+
+
+def test_one_sided_jacobian_step() -> None:
+    """sqrt(eps) * max(|y|, 1e-5), as mxl-solvers' finite_jacobian."""
+    assert int_native.one_sided_jacobian_step(0.0) == pytest.approx(
+        1.490116e-13, rel=1e-6
+    )
+    assert int_native.one_sided_jacobian_step(-10.0) == pytest.approx(
+        1.490116e-7, rel=1e-6
+    )
 
 
 def _sqrt_loss(x: float, k: float) -> float:

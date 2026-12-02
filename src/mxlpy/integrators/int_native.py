@@ -80,6 +80,8 @@ _CHECK_STATES = 3
 _EPS = float(np.finfo(float).eps)
 # Relative difference step of the solvers' finite Jacobian (mxl-solvers c/finite_jacobian.h)
 _JAC_STEP_REL = float(np.cbrt(_EPS))
+# Relative step of its one-sided fallback differences (error-optimal for them)
+_JAC_ONE_SIDED_STEP_REL = float(np.sqrt(_EPS))
 # Allowance for the check's own rounding error, in units of eps * |f| / h
 _JAC_ROUNDING = 10.0
 # The solver keeps global state, so only one solve can run at a time in a process.
@@ -325,6 +327,15 @@ def jacobian_step(value: float) -> float:
     return _JAC_STEP_REL * max(abs(value), 1e-5)
 
 
+def one_sided_jacobian_step(value: float) -> float:
+    """The solvers' one-sided difference step for a state, h = sqrt(eps) * max(|y|, 1e-5).
+
+    Mirrors mxl-solvers c/finite_jacobian.h, which falls back to forward, then
+    backward differences with this step where central ones aren't finite.
+    """
+    return _JAC_ONE_SIDED_STEP_REL * max(abs(value), 1e-5)
+
+
 def checked_entries(got: Array, expected: Array, *, strict: bool) -> NDArray[np.bool_]:
     """Mask of the entries a derivative check compares.
 
@@ -384,10 +395,11 @@ def _check_jacobian(
     """Compare a compiled Jacobian with central differences of the compiled model.
 
     Its finite entries must agree, at y0 and at random states. Non-finite
-    entries are allowed: the solvers replace columns holding them by finite
+    entries are allowed: the solvers replace columns holding them by central
+    differences, or where those aren't finite by forward, then backward
     differences (mxl-solvers' finite_jacobian). Not at y0, where the solvers
-    start, if such a column's differences are non-finite too (d sqrt(x) / dx
-    at x = 0), even in another entry.
+    start, if such a column's central, forward and backward differences all
+    have a non-finite entry (d (sqrt(x) + sqrt(-x)) / dx at x = 0).
     """
     pars = _parameters(model, names)
     n = len(y0)
@@ -409,8 +421,7 @@ def _check_jacobian(
             rounding[:, j] = _EPS * np.maximum(np.abs(f_up), np.abs(f_down)) / h
         broken = ~np.isfinite(got).all(axis=0) & ~np.isfinite(expected).all(axis=0)
         if i == 0 and broken.any():
-            msg = "Compiled Jacobian and its finite differences aren't finite at y0"
-            raise NativeLoweringError(msg)
+            _check_one_sided(rhs, t, y, pars, np.flatnonzero(broken))
         mask = checked_entries(got, expected, strict=False)
         if not mask.any():
             continue
@@ -425,6 +436,31 @@ def _check_jacobian(
     if n and not checked:
         msg = "Compiled Jacobian can't be checked, the model isn't finite"
         raise NativeLoweringError(msg)
+
+
+def _check_one_sided(
+    rhs: _Compiled, t: float, y: Array, pars: Array, columns: NDArray[np.intp]
+) -> None:
+    """Raise unless the solvers' one-sided differences of each column are finite.
+
+    The forward difference (f(y + h) - f(y)) / h, else the backward one
+    (f(y) - f(y - h)) / h, with h = `one_sided_jacobian_step`, as mxl-solvers'
+    finite_jacobian tries them for columns whose central differences aren't
+    finite.
+    """
+    f0 = rhs.rhs(t, y, pars)
+    for j in columns:
+        h = one_sided_jacobian_step(float(y[j]))
+        up, down = y.copy(), y.copy()
+        up[j] += h
+        down[j] -= h
+        forward = (rhs.rhs(t, up, pars) - f0) / h
+        if np.isfinite(forward).all():
+            continue
+        backward = (f0 - rhs.rhs(t, down, pars)) / h
+        if not np.isfinite(backward).all():
+            msg = "Compiled Jacobian and its finite differences aren't finite at y0"
+            raise NativeLoweringError(msg)
 
 
 def _compile_jacobian(
