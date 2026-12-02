@@ -87,7 +87,8 @@ class Scenario:
     rtol, atol
         Tolerances of the default integrator
     method
-        Scipy method of the default integrator
+        Scipy method of the default integrator, which runs Radau and LSODA
+        on Native if it is installed (see `execute`)
     return_rhs
         Also record `ddt.<variable>`
     data

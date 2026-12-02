@@ -35,8 +35,8 @@ import pandas as pd
 
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis import _expr, _frame, _model, _ops
+from mxlpy.analysis._integrator import Fallbacks, default_integrator
 from mxlpy.analysis._spec import Analysis, Scenario, from_file
-from mxlpy.integrators.int_scipy import Scipy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -85,10 +85,6 @@ class AnalysisResult:
     def value(self, node: Mapping[str, Any]) -> float | np.ndarray:
         """Evaluate an expression node over scenarios, tables and derived columns."""
         return self._value(node)
-
-
-def _default_integrator(s: Scenario) -> IntegratorType:
-    return partial(Scipy, method=s.method, rtol=s.rtol, atol=s.atol)  # type: ignore[return-value]
 
 
 def _point_model(
@@ -220,9 +216,12 @@ def execute(
     analysis
         The analysis, see `from_file`
     integrator
-        Integrator of every simulation. By default Scipy with the analysis'
-        method hint (`exportMethod`, default Radau) and tolerances (default
-        1e-8), as the notebooks exported from analyses use
+        Integrator of every simulation. By default the analysis' method hint
+        (`exportMethod`, default Radau) and tolerances (default 1e-8): Radau
+        and LSODA run on Native if a backend is installed (`mxlpy[native]`),
+        with Scipy repeating any solve it can't do; other methods, and every
+        method without Native, run on Scipy (as the notebooks exported from
+        analyses do)
 
     Returns
     -------
@@ -233,13 +232,14 @@ def execute(
     ids = _model.Ids.of(model)
     base = _model.ieee_copy(model)
     defaults = _model.parameter_values(base)
+    default = partial(default_integrator, fallbacks=Fallbacks())
     if isinstance(model, SteadyStateModelBuilder):
         if analysis.elasticities or analysis.stability:
             msg = "MCA elasticities and stability need a model with variables"
             raise TypeError(msg)
         raw = _evaluated(model, analysis)
     else:
-        choose = _default_integrator if integrator is None else (lambda _: integrator)
+        choose = default if integrator is None else (lambda _: integrator)
         executor = _ops.Executor(model, choose)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             raw = executor.execute(
@@ -257,9 +257,7 @@ def execute(
     if not isinstance(model, SteadyStateModelBuilder):
         some = next(iter(analysis.scenarios.values()), None)
         settings = some if some is not None else Scenario(name="")
-        point_integrator = (
-            _default_integrator(settings) if integrator is None else integrator
-        )
+        point_integrator = default(settings) if integrator is None else integrator
         data = settings.data
         for name, spec in analysis.elasticities.items():
             df = _elasticities(model, spec, point_integrator, data)
