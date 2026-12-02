@@ -117,6 +117,10 @@ def _build(
 
     s = residual.settings
     model = s.model
+    if residual.kind == "scenario":
+        # Phase 1 of #288 runs op trees in the compiled loop
+        msg = "analysis scenarios run on the Python executor"
+        raise NativeUnsupported(msg)
     if not isinstance(model, (KineticModelBuilder, OdeModelBuilder)):
         msg = "the model has no dynamics"
         raise NativeUnsupported(msg)

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
+    from mxlpy.analysis import Scenario
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
     from mxlpy.minimizers.abstract import Bounds, LossFn
@@ -127,11 +128,21 @@ class Condition:
         Measurement noise: a `fit.Noise` or a standard deviation (scalar,
         per observable or per data point). If set, the condition's loss is
         `GaussianNll(noise)`, regardless of the function's `loss_fn`
+    scenario
+        An analysis scenario (`mxlpy.analysis`) the data was measured in,
+        instead of `y0` / `protocol` / `parameters`: its edits, values, `pre`
+        runs and `from` chain set up the condition, and its recorded run is
+        simulated at the data's time points (output times, counting on from
+        its `from` chain), or to its steady state for a Series. Conditions
+        continuing from the same scenario share its run. It integrates with
+        the fit's runner, not the file's method / tolerance hints. The
+        scenario may not set, edit or compute values from fitted names
 
     Examples
     --------
         >>> fit.Condition(df_inhibited, parameters={"I": 10.0}, noise=0.05)
         >>> fit.Condition(df_mutant, local={"k1": "k1_mut"})
+        >>> fit.Condition(df_high, scenario=a.scenarios["high"])
 
     """
 
@@ -142,6 +153,28 @@ class Condition:
     parameters: Mapping[str, float] | None = None
     local: Mapping[str, str] | None = None
     noise: NoiseLike | None = None
+    scenario: Scenario | None = None
+
+    def __post_init__(self) -> None:
+        """Check a scenario against the other settings and the data."""
+        if (s := self.scenario) is None:
+            return
+        if self.y0 is not None or self.protocol is not None or self.parameters:
+            msg = "A condition with a scenario takes its y0, protocol and parameters from it"
+            raise ValueError(msg)
+        if s.stages is not None:
+            msg = f"Scenario {s.name!r}: a chain of `stages` can't be a fit condition"
+            raise ValueError(msg)
+        if s.simulate is None:
+            msg = f"Scenario {s.name!r} records nothing (a pure prefix)"
+            raise ValueError(msg)
+        steady = s.simulate.get("kind") == "steadyState"
+        if steady != isinstance(self.data, pd.Series):
+            msg = (
+                f"Scenario {s.name!r}: steady-state data (a Series) needs a steadyState "
+                "simulation, a time course (DataFrame) one of timeCourse / protocol"
+            )
+            raise TypeError(msg)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore a pickle, also of conditions from before `sigma` became `noise`."""
@@ -162,7 +195,12 @@ class Condition:
     @property
     def overridden(self) -> set[str]:
         """Model names whose values the condition sets or renames."""
-        return set(self.parameters or {}) | set(self.local or {})
+        out = set(self.parameters or {}) | set(self.local or {})
+        if self.scenario is not None:
+            from mxlpy.analysis._conditions import overridden  # noqa: PLC0415
+
+            out |= overridden(self.scenario)
+        return out
 
 
 type Data = (
@@ -195,8 +233,9 @@ def as_conditions(
     out = {}
     for name, item in items.items():
         cond = item if isinstance(item, Condition) else Condition(item)
-        if (y0 is not None and cond.y0 is None) or (
-            protocol is not None and cond.protocol is None
+        if cond.scenario is None and (
+            (y0 is not None and cond.y0 is None)
+            or (protocol is not None and cond.protocol is None)
         ):
             cond = replace(
                 cond,
@@ -367,6 +406,7 @@ class _Settings[M: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuild
     protocol: pd.DataFrame | None = None
     residual_fn: FitResidual | None = None
     postprocess_fn: PostprocessFn | None = None
+    scenario: Scenario | None = None
 
     @property
     def scaled(self) -> bool:

@@ -155,12 +155,14 @@ def time_course(
     s0: Array,
     integrator: IntegratorType,
     capped: bool = False,
+    t0: float | None = None,
 ) -> tuple[Array, Array, Array] | Exception:
     """States and sensitivities to the requested names at `time_points`.
 
     `compiled_wrt` are parameters (including those set by initial
     assignments), `chain` is d (compiled_wrt) / d (requested), `s0` the
-    initial sensitivities (states x requested), at the integrator's `t0`.
+    initial sensitivities (states x requested), at `t0` (default: the
+    integrator's).
     Returns the time points (`t0` prepended if missing), the states
     (time x states) and the sensitivities (time x states x requested), or the
     solver's failure. Raises `NativeUnsupported` for problems it can't run,
@@ -177,7 +179,8 @@ def time_course(
         native: Any = integrator(model, tuple(x0), None)  # type: ignore[arg-type]
     except NativeLoweringError as e:
         raise NativeUnsupported(str(e)) from e
-    backend, method, t0 = str(native.backend), str(native.method), float(native.t0)
+    backend, method = str(native.backend), str(native.method)
+    t0 = float(native.t0) if t0 is None else float(t0)
     t_out = np.asarray(time_points, dtype=float)
     if len(t_out) == 0 or t_out[0] != t0:
         t_out = np.insert(t_out, 0, t0)

@@ -26,6 +26,7 @@ from mxlpy.fit.residuals import (
     _apply_updates,
     predicted,
     protocol_time_course_residual,
+    scenario_residual,
     steady_state_residual,
     time_course_residual,
 )
@@ -109,6 +110,7 @@ _KINDS = {
     steady_state_residual: "steady_state",
     time_course_residual: "time_course",
     protocol_time_course_residual: "protocol_time_course",
+    scenario_residual: "scenario",
 }
 
 
@@ -187,6 +189,17 @@ class GradientResidual:
         self._pred_jac: Array | None = None
         self._adjoint_failed = False
 
+    @property
+    def _steady(self) -> bool:
+        """Whether the data is a steady state (a Series)."""
+        return isinstance(self.settings.data, pd.Series)
+
+    def _times(self) -> Array | None:
+        """Time points to simulate the data at, None for a steady state."""
+        if self._steady:
+            return None
+        return _simulation_times(self.settings.data.index)
+
     @staticmethod
     def supports(residual_fn: FitResidual) -> bool:
         """Whether `residual_fn` is one of the residuals derivatives exist for."""
@@ -206,6 +219,8 @@ class GradientResidual:
             return "the runner uses finite differences"
         if self.kind == "protocol_time_course":
             return "protocol fits don't support forward sensitivities yet"
+        if self.kind == "scenario" and getattr(s.model, "_events", None):
+            return "the model has events"
         if s.postprocess_fn is not None:
             return "a postprocess_fn can't be differentiated"
         return None
@@ -257,7 +272,13 @@ class GradientResidual:
                 return None
         _apply_updates(updates, s)
         runner = cast(Any, s.runner)
-        if self.kind == "steady_state":
+        if self.kind == "scenario":
+            from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+            res = _conditions.simulate(
+                s.model, cast(Any, s.scenario), self._times(), runner
+            )
+        elif self.kind == "steady_state":
             res = runner.steady_state(s.model)
         else:
             times = _simulation_times(s.data.index)
@@ -270,7 +291,7 @@ class GradientResidual:
         prediction = predicted(val, self.names)
         if s.postprocess_fn is not None:
             prediction = s.postprocess_fn(prediction)
-        if self.kind == "steady_state":
+        if self._steady:
             return prediction.iloc[-1].loc[self.names]
         return _align_time(prediction, s.data.index).loc[:, self.names]
 
@@ -579,7 +600,13 @@ class GradientResidual:
         runner = cast(Any, s.runner)
         wrt = list(updates)
         try:
-            if self.kind == "steady_state":
+            if self.kind == "scenario":
+                from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+                res = _conditions.sensitivities(
+                    s.model, cast(Any, s.scenario), self._times(), wrt, runner
+                )
+            elif self.kind == "steady_state":
                 res = runner.steady_state_sensitivities(s.model, wrt)
             else:
                 res = runner.time_course_sensitivities(
@@ -597,11 +624,7 @@ class GradientResidual:
         columns = []
         for name in wrt:
             d = sens.derivatives[name].loc[:, self.names]
-            d = (
-                d.iloc[-1]
-                if self.kind == "steady_state"
-                else _align_time(d, s.data.index)
-            )
+            d = d.iloc[-1] if self._steady else _align_time(d, s.data.index)
             if self.scaled:
                 d = d / s.scale
             columns.append(np.asarray(d, dtype=float).ravel()[self.mask])

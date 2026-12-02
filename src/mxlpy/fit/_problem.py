@@ -7,6 +7,7 @@ Used by `mxlpy.identify`, `mxlpy.select` and `mxlpy.lab`.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -21,6 +22,8 @@ from scipy import stats
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.analysis._conditions import check_condition
+from mxlpy.analysis._model import apply_edits
 from mxlpy.fit import losses
 from mxlpy.fit._gradient import GradientResidual, transformed
 from mxlpy.fit._joint import _JointGradient, _minimize_joint
@@ -46,6 +49,7 @@ from mxlpy.runners import default_runner, precompile
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from mxlpy.analysis import Scenario
     from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.abstract import Data, FitResidual, PostprocessFn, _Settings
@@ -188,6 +192,27 @@ class Part:
     protocol: pd.DataFrame | None
     parameters: dict[str, float]
     local: dict[str, str]
+    scenario: Scenario | None = None
+
+
+def _edited(
+    model: AnyModel,
+    base: AnyModel,
+    scenario: Scenario,
+    edited: dict[str, AnyModel],
+) -> AnyModel:
+    """`base` (a part's copy of `model`), or a copy of `model` with the scenario's root edits.
+
+    Copies of one edited model share its structure, so conditions with the
+    same edits share compiled derivatives and their `from` prefix's cache.
+    """
+    root = scenario.chain()[0]
+    if not root.edits:
+        return base
+    key = json.dumps(root.edits, sort_keys=True)
+    if key not in edited:
+        edited[key] = apply_edits(model, root.edits, root.data)
+    return deepcopy(edited[key])
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -294,7 +319,8 @@ class _Problem:
     @property
     def _direct(self) -> bool:
         """Whether the only data set is fitted directly, without renames."""
-        return len(self.parts) == 1 and not self.parts[0].local
+        p = self.parts[0]
+        return len(self.parts) == 1 and not p.local and p.scenario is None
 
     @cached_property
     def _model_names(self) -> set[str]:
@@ -352,7 +378,11 @@ class _Problem:
         fixed_v = {k: v for k, v in fixed.items() if k in variables}
         models = [model, *(deepcopy(model) for _ in self.parts[1:])]
         out, sources = [], []
-        for part, m in zip(self.parts, models, strict=True):
+        edited: dict[str, AnyModel] = {}
+        for part, base in zip(self.parts, models, strict=True):
+            m = base
+            if part.scenario is not None:
+                m = _edited(model, base, part.scenario, edited)
             if part.parameters:
                 m.update_addressable(part.parameters)
             if local_fixed := {
@@ -360,12 +390,15 @@ class _Problem:
             }:
                 m.update_addressable(local_fixed)
             src = self._sources(part, names)
+            if part.scenario is not None:
+                check_condition(part.name, part.scenario, m, set(src))  # type: ignore[arg-type]
             sources.append(src)
             out.append(
                 _settings_for(
                     m,
                     part.data,
                     part.protocol,
+                    scenario=part.scenario,
                     y0=self._y0(part, fixed_v),
                     runner=self.runner,
                     loss_fn=part.loss_fn,
@@ -870,6 +903,7 @@ def make_parts(
             protocol=c.protocol,
             parameters=dict(c.parameters or {}),
             local=dict(c.local or {}),
+            scenario=c.scenario,
         )
         for name, c in as_conditions(data, y0=y0, protocol=protocol).items()
     ]

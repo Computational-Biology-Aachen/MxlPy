@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "protocol_time_course_residual",
+    "scenario_residual",
     "steady_state_residual",
     "time_course_residual",
 ]
@@ -153,4 +154,38 @@ def protocol_time_course_residual(
             settings.model, protocol, _simulation_times(settings.data.index)
         ),
         cast(list, settings.data.columns),
+    )
+
+
+def scenario_residual(
+    updates: dict[str, float],
+    settings: _Settings[Any],
+) -> float:
+    """Residual error between a condition's scenario run and its data.
+
+    Parameters
+    ----------
+    updates
+        Parameter and variable updates as {name: value}.
+    settings
+        Internal fit settings with the condition's scenario.
+
+    Returns
+    -------
+    float
+        Residual error, or inf if simulation fails.
+
+    """
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    if (scenario := settings.scenario) is None:
+        msg = "scenario_residual requires settings.scenario"
+        raise ValueError(msg)
+    _apply_updates(updates, settings)
+    data = settings.data
+    times = None if isinstance(data, pd.Series) else _simulation_times(data.index)
+    return _loss(
+        settings,
+        _conditions.simulate(settings.model, scenario, times, settings.runner),
+        cast(list, data.index if isinstance(data, pd.Series) else data.columns),
     )
