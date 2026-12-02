@@ -10,8 +10,10 @@ theorem), for any number of cotangents. So a loss evaluated on the forward
 predictions and its gradient belong to the same computed solution.
 
 The model, its Jacobian, its adjoint function and derived targets with their
-gradients are compiled by Native's backend (see `_native`). Problems that
-can't be compiled raise `NativeUnsupported`.
+gradients are compiled by Native's backend (see `_native`); the Jacobian is the
+one Native compiles for `jacobian_method="analytic"`, where it passes this
+module's check.
+Problems that can't be compiled raise `NativeUnsupported`.
 """
 
 from __future__ import annotations
@@ -30,9 +32,9 @@ from mxlpy.integrators._native.compiled import (
     backend_module,
     cached,
     initial_values,
-    lower_checked,
     native_options,
     shared,
+    shared_plain,
 )
 from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure
@@ -132,6 +134,37 @@ class _Functions:
         return self.adjoint.pointers[3]
 
 
+def _native_jacobian(
+    model: DynamicModel, backend: str, compiled: _Compiled, y0: Array
+) -> Any:
+    """Native's compiled Jacobian, if it reads the same parameters and passes the check.
+
+    None otherwise: Native caches a Jacobian failing at its own y0 as None.
+    """
+    from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
+    from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        _check_jacobian,
+        _compile_jacobian,
+    )
+
+    plain = shared_plain(model, backend, compiled.par_names)
+    entry = _compile_jacobian(model, backend, 0.0, y0, plain)
+    if entry is None or entry.par_names != compiled.par_names:
+        return None
+    try:
+        _check_jacobian(
+            entry.compiled,
+            compiled.functions[0],
+            model,
+            entry.par_names,
+            t=0.0,
+            y0=y0,
+        )
+    except (NativeLoweringError, ArithmeticError, ValueError):
+        return None
+    return entry.compiled
+
+
 def _compile(
     model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
 ) -> _Functions:
@@ -140,14 +173,14 @@ def _compile(
 
     # Looked up on the module, so patching the adjoint's compile reaches it
     compiled = _native._compile(model, wrt, outputs, backend)  # noqa: SLF001
-    plain = compiled.functions[0]
     y0 = initial_values(model)
+    if (jacobian := _native_jacobian(model, backend, compiled, y0)) is not None:
+        return _Functions(adjoint=compiled, jacobian=jacobian)
+    plain = compiled.functions[0]
 
     def build() -> tuple[list[str], list[Any]]:
         low = compiled.low
         try:
-            if low is None:
-                low, _ = lower_checked(model, [])
             jacobian = backend_module(backend).compile_model(
                 differentiate.jacobian(low)
             )

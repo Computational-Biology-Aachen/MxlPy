@@ -899,6 +899,50 @@ def test_shared_code_loads_from_its_blob(backend: Any) -> None:
     )
 
 
+def _blob_entry(size: int) -> Any:
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    return int_native._Entry("llvm", b"x" * size, ["k"])
+
+
+def test_shared_version_counts_new_code_not_evictions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", OrderedDict())
+    monkeypatch.setattr(int_native, "_SHARED_SIZE", 2)
+    with int_native._LOCK:
+        int_native._share("a", _blob_entry(1))
+        int_native._share("b", None)
+        v = int_native._version()
+        # The same code again, and hits, don't restart pools
+        int_native._share("a", _blob_entry(1))
+        int_native._SHARED.move_to_end("a")
+        assert int_native._version() == v
+        # Changed values and new keys do, evictions alone don't
+        int_native._share("b", _blob_entry(1))
+        assert int_native._version() == v + 1
+        int_native._share("c", _blob_entry(1))
+        assert list(int_native._SHARED) == ["b", "c"]
+        assert int_native._version() == v + 2
+        # Evicted code added again is new to the workers
+        int_native._share("a", _blob_entry(1))
+        assert int_native._version() == v + 3
+
+
+def test_shared_code_is_bounded_in_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", OrderedDict())
+    monkeypatch.setattr(int_native, "_SHARED_BYTES", 10)
+    with int_native._LOCK:
+        int_native._share("a", _blob_entry(4))
+        int_native._share("b", _blob_entry(4))
+        int_native._share("c", _blob_entry(4))
+        assert list(int_native._SHARED) == ["b", "c"]
+        # Code larger than the bound alone still serves this process
+        int_native._share("d", _blob_entry(20))
+        assert list(int_native._SHARED) == ["d"]
+
+
 def _shared_keys(model: Model) -> tuple[set, str | None]:
     from mxlpy.integrators import int_native
 

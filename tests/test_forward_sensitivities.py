@@ -468,17 +468,19 @@ def test_native_integration_failure_is_a_result() -> None:
 
 
 def test_native_compiles_once_per_structure(monkeypatch: pytest.MonkeyPatch) -> None:
-    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
 
     integrator = _native()
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
     calls: list[int] = []
-    original = native_forward._compile
+    original = compiled.compile_augmented
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(1)
         return original(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(native_forward, "_compile", counting)
+    monkeypatch.setattr(compiled, "compile_augmented", counting)
     model = _chain()
     forward_sensitivities.time_course(model, T, ["k1"], integrator=integrator)
     model.update_parameter("k1", 0.7).update_variable("x", 3.0)
@@ -494,17 +496,19 @@ def test_native_compiles_once_per_structure(monkeypatch: pytest.MonkeyPatch) -> 
 def test_native_compile_failures_fall_back(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
 
     integrator = _native()
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
     calls: list[int] = []
 
     def fail(*_: object, **__: object) -> None:
         calls.append(1)
         msg = "boom"
-        raise native_forward.NativeUnsupported(msg)
+        raise compiled.NativeUnsupported(msg)
 
-    monkeypatch.setattr(native_forward, "_compile", fail)
+    monkeypatch.setattr(compiled, "compile_augmented", fail)
     monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
     model = _chain()
     with caplog.at_level(logging.WARNING):
@@ -529,7 +533,7 @@ def test_native_models_with_equal_content_share_the_code(
     monkeypatch: pytest.MonkeyPatch, backend: str
 ) -> None:
     """A model's copy in a parallel worker reuses the code Native sends it."""
-    from mxlpy.forward_sensitivities import _native as native_forward  # noqa: PLC0415
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
 
     integrator = _native(backend=backend)
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
@@ -544,23 +548,26 @@ def test_native_models_with_equal_content_share_the_code(
     expected = run()
     assert any(k[0] == "native_forward" for k, _ in int_native._export() or [])
     calls: list[int] = []
-    original = native_forward.compile_augmented  # pyright: ignore[reportPrivateImportUsage]
+    original = compiled.compile_augmented
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(1)
         return original(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(native_forward, "compile_augmented", counting)
+    monkeypatch.setattr(compiled, "compile_augmented", counting)
     sens = run()
     assert calls == []
     np.testing.assert_allclose(sens.derivatives["k1"], expected.derivatives["k1"])
 
-    # Shared code failing its check is compiled again
-    def failing(*_: object, **__: object) -> None:
-        msg = "disagrees"
-        raise native_forward.NativeUnsupported(msg)
+    # Shared code failing its check is compiled again (and checked by the original)
+    check = compiled.check_tangents
 
-    monkeypatch.setattr(native_forward, "check_tangents", failing)
+    def failing(*_: object, **__: object) -> None:
+        monkeypatch.setattr(compiled, "check_tangents", check)
+        msg = "disagrees"
+        raise compiled.NativeUnsupported(msg)
+
+    monkeypatch.setattr(compiled, "check_tangents", failing)
     sens = run()
     assert calls == [1]
     np.testing.assert_allclose(sens.derivatives["k1"], expected.derivatives["k1"])

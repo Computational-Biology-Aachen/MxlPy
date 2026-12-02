@@ -67,6 +67,11 @@ METHODS: tuple[str, ...] = get_args(Method)
 
 _LOGGER = logging.getLogger(__name__)
 _CACHE_SIZE = 32
+# `_SHARED` holds the code of every compiled caller (simulation, Jacobian,
+# outputs, sensitivities, adjoints, fits) and is sent to parallel workers, so
+# it's larger, but bounded in bytes too
+_SHARED_SIZE = 128
+_SHARED_BYTES = 256 * 2**20
 # Central differences of the compiled model agree with an exact Jacobian to ~1e-8
 _JAC_CHECK_RTOL = 1e-5
 # Outputs and Jacobian checks (the rhs check uses utils.RHS_CHECK_*)
@@ -142,11 +147,47 @@ def _backend_module(backend: str) -> Any:
 
 
 def _store(
-    cache: OrderedDict[Hashable, _Cached], key: Hashable, entry: _Cached
+    cache: OrderedDict[Hashable, _Cached],
+    key: Hashable,
+    entry: _Cached,
+    *,
+    size: int = _CACHE_SIZE,
+    max_bytes: float = float("inf"),
 ) -> None:
+    """Store `entry`, evicting the oldest ones beyond `size` entries or `max_bytes` of blobs.
+
+    The newest entry stays, even if it alone exceeds `max_bytes`.
+    """
     cache[key] = entry
-    while len(cache) > _CACHE_SIZE:
-        cache.popitem(last=False)
+    cache.move_to_end(key)
+    total = sum(len(e.blob) for e in cache.values() if e is not None)
+    while len(cache) > 1 and (len(cache) > size or total > max_bytes):
+        _, old = cache.popitem(last=False)
+        total -= 0 if old is None else len(old.blob)
+
+
+# Bumped whenever `_SHARED` gains code parallel workers started before lack
+_VERSION = 0
+
+
+def _exported(entry: _Cached) -> tuple[str, bytes, list[str], list[str]] | None:
+    return (
+        None
+        if entry is None
+        else (entry.backend, entry.blob, entry.par_names, entry.names)
+    )
+
+
+def _share(key: Hashable, entry: _Cached) -> None:
+    """Store `entry` in `_SHARED`. Call it holding `_LOCK`.
+
+    New keys and changed values (e.g. None to compiled code) bump the version
+    that restarts reused pools, evictions don't: their workers keep the code.
+    """
+    global _VERSION  # noqa: PLW0603
+    if key not in _SHARED or _exported(_SHARED[key]) != _exported(entry):
+        _VERSION += 1
+    _store(_SHARED, key, entry, size=_SHARED_SIZE, max_bytes=_SHARED_BYTES)
 
 
 def _shared_hit(
@@ -174,19 +215,16 @@ def _export() -> (
 ):
     """The shared compiled code, for parallel workers."""
     with _LOCK:
-        return [
-            (k, None if e is None else (e.backend, e.blob, e.par_names, e.names))
-            for k, e in _SHARED.items()
-        ] or None
+        return [(k, _exported(e)) for k, e in _SHARED.items()] or None
 
 
-def _version() -> frozenset[Hashable]:
-    """Keys of the shared compiled code (cheap fingerprint of `_export`).
+def _version() -> int:
+    """Version of the shared compiled code (cheap fingerprint of `_export`).
 
-    A set: cache hits reorder `_SHARED`, which mustn't restart pools.
+    Cache hits reorder `_SHARED` and evictions shrink it, neither of which
+    restarts pools.
     """
-    with _LOCK:
-        return frozenset(_SHARED)
+    return _VERSION
 
 
 def _install(
@@ -194,7 +232,7 @@ def _install(
 ) -> None:
     with _LOCK:
         for key, entry in entries:
-            _store(_SHARED, key, None if entry is None else _Entry(*entry))
+            _share(key, None if entry is None else _Entry(*entry))
 
 
 register_worker_state(_export, _install, version=_version)
@@ -264,7 +302,7 @@ def _compile(model: Any, backend: str, t: float, y0: Array) -> _Entry:
             _check_rhs(compiled, model, low.par_names, t, y0)
             entry = _Entry(backend, compiled.blob, low.par_names, _compiled=compiled)
             if shared is not None:
-                _store(_SHARED, shared, entry)
+                _share(shared, entry)
         _store(_CACHE, key, entry)
         return entry
 
@@ -419,11 +457,11 @@ def _compile_jacobian(
             _check_jacobian(compiled, rhs.compiled, model, low.par_names, t=t, y0=y0)
             entry = _Entry(backend, compiled.blob, low.par_names, _compiled=compiled)
             if shared is not None:
-                _store(_SHARED, shared, entry)
+                _share(shared, entry)
     except (NativeLoweringError, ArithmeticError, ValueError) as e:
         _LOGGER.debug("Native uses finite-difference Jacobians: %s", e)
         if shared is not None:
-            _store(_SHARED, shared, None)
+            _share(shared, None)
     _store(_CACHE, key, entry)
     return entry
 
@@ -489,11 +527,11 @@ def _compile_outputs(
             _check_outputs(compiled, model, low.par_names, variables, python)
             entry = _Entry(backend, compiled.blob, low.par_names, names, compiled)
             if shared is not None:
-                _store(_SHARED, shared, entry)
+                _share(shared, entry)
     except (NativeLoweringError, ArithmeticError, ValueError) as e:
         _LOGGER.debug("Native falls back to Python for simulation outputs: %s", e)
         if shared is not None:
-            _store(_SHARED, shared, None)
+            _share(shared, None)
     _store(_CACHE, key, entry)
     return entry
 

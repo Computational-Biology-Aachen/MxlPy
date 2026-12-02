@@ -20,17 +20,19 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mxlpy.symbolic.jacobian import _generated, all_parameter_values
+from mxlpy.symbolic.jacobian import _GENERATED, all_parameter_values
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mxlpy.integrators import IntegratorType
     from mxlpy.integrators._native.lower import Lowered
+    from mxlpy.integrators.int_native import _Entry
     from mxlpy.types import Array, DynamicModel
 
 __all__ = [
     "CHECK_RTOL",
+    "CheckFailed",
     "NativeUnsupported",
     "backend_module",
     "cached",
@@ -43,6 +45,9 @@ __all__ = [
     "native_options",
     "parameters",
     "shared",
+    "shared_augmented",
+    "shared_derived",
+    "shared_plain",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,6 +58,13 @@ CHECK_RTOL = 1e-5
 
 class NativeUnsupported(Exception):
     """Compiled code can't run this problem."""
+
+
+class CheckFailed(NativeUnsupported):
+    """Compiled derivatives failed their check at the model's current values.
+
+    Other values (e.g. another start of a fit) may pass it.
+    """
 
 
 def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any]]:
@@ -137,12 +149,19 @@ def initial_values(model: DynamicModel) -> Array:
     return np.array([x0[k] for k in model.get_variable_names()], dtype=float)
 
 
-def cached[T](model: DynamicModel, key: tuple, build: Callable[[], T]) -> T:
+def cached[T](
+    model: DynamicModel,
+    key: tuple,
+    build: Callable[[], T],
+    *,
+    retry_checks: bool = False,
+) -> T:
     """`build()` once per model structure, raising its cached `NativeUnsupported`.
 
     Failures are cached too, so a fit doesn't retry them for every gradient.
-    Compiling for wasm uses the process-wide store, like Native's own calls,
-    so this holds Native's lock.
+    With `retry_checks`, a cached `CheckFailed` is built again: it depends on
+    the values it was checked at. Compiling for wasm uses the process-wide
+    store, like Native's own calls, so this holds Native's lock.
     """
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
@@ -153,7 +172,12 @@ def cached[T](model: DynamicModel, key: tuple, build: Callable[[], T]) -> T:
             return e
 
     with _LOCK:
-        result = _generated(model, key, attempt)
+        entries = _GENERATED.setdefault(model._structure, {})  # noqa: SLF001
+        if key not in entries or (
+            retry_checks and isinstance(entries[key], CheckFailed)
+        ):
+            entries[key] = attempt()
+        result = entries[key]
     if isinstance(result, NativeUnsupported):
         raise result
     return result
@@ -177,7 +201,7 @@ def shared(
     them per structure. Call it holding Native's lock, as `cached` does.
     """
     from mxlpy.integrators._native.lower import content_key  # noqa: PLC0415
-    from mxlpy.integrators.int_native import _SHARED, _Entry, _store  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _SHARED, _Entry, _share  # noqa: PLC0415
 
     c = content_key(model)
     keys = [] if c is None else [(*key, backend, c, role) for role in roles]
@@ -195,7 +219,7 @@ def shared(
             return par_names, functions
     par_names, functions = build()
     for k, f in zip(keys, functions, strict=True):
-        _store(_SHARED, k, _Entry(backend, f.blob, par_names, _compiled=f))
+        _share(k, _Entry(backend, f.blob, par_names, _compiled=f))
     return par_names, functions
 
 
@@ -247,11 +271,11 @@ def check_tangents(
         if agree is None:
             if i == 0:
                 msg = "compiled sensitivities can't be checked, the model isn't finite at y0"
-                raise NativeUnsupported(msg)
+                raise CheckFailed(msg)
             continue
         if not agree:
             msg = "compiled sensitivities disagree with the model"
-            raise NativeUnsupported(msg)
+            raise CheckFailed(msg)
 
 
 def compile_augmented(
@@ -259,19 +283,15 @@ def compile_augmented(
     theta: list[int],
     *,
     backend: Any,
+    plain: Any,
     pars: Array,
     y0: Array,
     n_free: int = 0,
-    plain: Any = None,
-) -> tuple[Any, Any]:
-    """Compile the model (unless given) and its augmented system, checked.
-
-    The augmented system is `differentiate.augmented`'s.
-    """
+) -> Any:
+    """Compile the augmented system (`differentiate.augmented`'s), checked against `plain`."""
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
 
     try:
-        plain = backend.compile_model(low) if plain is None else plain
         augmented = backend.compile_model(
             differentiate.augmented(low, theta, n_free=n_free)
         )
@@ -279,7 +299,7 @@ def compile_augmented(
         msg = f"the sensitivities can't be compiled ({e})"
         raise NativeUnsupported(msg) from e
     check_tangents(augmented, plain, theta=theta, pars=pars, y0=y0, n_free=n_free)
-    return plain, augmented
+    return augmented
 
 
 def check_gradients(
@@ -323,7 +343,7 @@ def check_gradients(
                 is False
             ):
                 msg = "compiled derived-target gradients disagree with the model"
-                raise NativeUnsupported(msg)
+                raise CheckFailed(msg)
 
 
 def compile_derived(
@@ -366,3 +386,148 @@ def compile_derived(
         y0=y0,
     )
     return derived_fn, gradient_fn
+
+
+def shared_plain(model: DynamicModel, backend: str, par_names: list[str]) -> _Entry:
+    """Native's compiled model (its own cached entry), checked to read `par_names`.
+
+    Call it after `lower_checked`: Native also compiles models with arrays or
+    data, which the compiled fits and sensitivities reject.
+    """
+    from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _compile  # noqa: PLC0415
+
+    try:
+        entry = _compile(model, backend, 0.0, initial_values(model))
+    except (NativeLoweringError, ArithmeticError, ValueError) as e:
+        raise NativeUnsupported(str(e)) from e
+    if entry.par_names != par_names:
+        msg = "the compiled model reads other parameters"
+        raise NativeUnsupported(msg)
+    return entry
+
+
+def shared_augmented(
+    model: DynamicModel,
+    wrt: list[str],
+    n_free: int,
+    *,
+    backend: str,
+    plain: _Entry,
+    retry_checks: bool = False,
+) -> Any:
+    """The checked augmented system, cached per structure and shared by content.
+
+    One unit for the forward sensitivities and the fit (`n_free=0`), keyed by
+    `wrt` in order: its sensitivities are parameter-major in that order.
+    `plain` is Native's compiled model, which the check differences.
+    """
+    y0 = initial_values(model)
+
+    def build() -> tuple[list[str], list[Any]]:
+        low, theta = lower_checked(model, wrt)
+        if low.par_names != plain.par_names:
+            msg = "the compiled model reads other parameters"
+            raise NativeUnsupported(msg)
+        augmented = compile_augmented(
+            low,
+            theta,
+            backend=backend_module(backend),
+            plain=plain.compiled,
+            pars=parameters(model, low.par_names),
+            y0=y0,
+            n_free=n_free,
+        )
+        return low.par_names, [augmented]
+
+    def check(par_names: list[str], functions: list[Any]) -> None:
+        if par_names != plain.par_names:
+            msg = "the compiled model reads other parameters"
+            raise NativeUnsupported(msg)
+        check_tangents(
+            functions[0],
+            plain.compiled,
+            theta=[par_names.index(k) for k in wrt],
+            pars=parameters(model, par_names),
+            y0=y0,
+            n_free=n_free,
+        )
+
+    def unit() -> Any:
+        _, (augmented,) = shared(
+            model,
+            ("native_forward", tuple(wrt), n_free),
+            backend,
+            ("augmented",),
+            build=build,
+            check=check,
+        )
+        return augmented
+
+    return cached(
+        model,
+        ("native_forward", backend, tuple(wrt), n_free),
+        unit,
+        retry_checks=retry_checks,
+    )
+
+
+def shared_derived(
+    model: DynamicModel,
+    wrt: list[str],
+    derived: list[str],
+    *,
+    backend: str,
+    par_names: list[str],
+    retry_checks: bool = False,
+) -> list[Any]:
+    """The checked derived targets and their gradients, cached and shared.
+
+    One unit for the fit and the adjoint. `par_names` is the parameter order
+    of Native's compiled model, which the functions must read too.
+    """
+    y0 = initial_values(model)
+    theta = [par_names.index(k) for k in wrt]
+
+    def build() -> tuple[list[str], list[Any]]:
+        functions = compile_derived(
+            model,
+            derived,
+            theta,
+            n=len(y0),
+            pars=parameters(model, par_names),
+            y0=y0,
+            backend=backend_module(backend),
+        )
+        return par_names, list(functions)
+
+    def check(names: list[str], functions: list[Any]) -> None:
+        if names != par_names:
+            msg = "the derived targets read other parameters"
+            raise NativeUnsupported(msg)
+        check_gradients(
+            functions[1],
+            functions[0],
+            n=len(y0),
+            n_derived=len(derived),
+            theta=theta,
+            pars=parameters(model, par_names),
+            y0=y0,
+        )
+
+    def unit() -> list[Any]:
+        return shared(
+            model,
+            ("native_derived", tuple(wrt), tuple(derived)),
+            backend,
+            ("derived", "gradient"),
+            build=build,
+            check=check,
+        )[1]
+
+    return cached(
+        model,
+        ("native_derived", backend, tuple(wrt), tuple(derived)),
+        unit,
+        retry_checks=retry_checks,
+    )

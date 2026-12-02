@@ -12,33 +12,26 @@ compiled parameter with S(0) = 0, and one state-seeded direction per requested
 name with non-zero initial sensitivities. The requested sensitivities are their
 linear combination with the (numeric) chain-rule factors. It's checked
 against Native's compiled model and shared with parallel workers by content
-(`integrators._native.compiled.shared`).
+(`integrators._native.compiled.shared_augmented`, which the compiled fit uses
+too).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
-    backend_module,
-    cached,
-    check_tangents,
-    compile_augmented,
-    initial_values,
-    lower_checked,
     native_options,
     parameters,
-    shared,
+    shared_augmented,
 )
 from mxlpy.types import IntegrationFailure
 
 if TYPE_CHECKING:
     from mxlpy.integrators import IntegratorType
-    from mxlpy.integrators.int_native import _Entry
     from mxlpy.types import Array, DynamicModel
 
 __all__ = [
@@ -61,14 +54,6 @@ RADAU_MAX_SIZE = 300
 
 class TooLarge(NativeUnsupported):
     """Finite differences are faster than this augmented system."""
-
-
-@dataclass
-class _Compiled:
-    """The compiled augmented system, with the parameter order it reads."""
-
-    par_names: list[str]
-    function: Any
 
 
 def supports(integrator: IntegratorType) -> bool:
@@ -94,55 +79,6 @@ def too_large(method: str, n: int, n_directions: int) -> str | None:
             " states and sensitivities (use LSODA or method='forward')"
         )
     return None
-
-
-def _compile(
-    model: DynamicModel, wrt: list[str], n_free: int, backend: str, plain: _Entry
-) -> _Compiled:
-    """The checked augmented system, shared with parallel workers.
-
-    `plain` is Native's compiled model, which the check differences.
-    """
-    y0 = initial_values(model)
-
-    def build() -> tuple[list[str], list[Any]]:
-        low, theta = lower_checked(model, wrt)
-        if low.par_names != plain.par_names:
-            msg = "the compiled model reads other parameters"
-            raise NativeUnsupported(msg)
-        _, augmented = compile_augmented(
-            low,
-            theta,
-            backend=backend_module(backend),
-            pars=parameters(model, low.par_names),
-            y0=y0,
-            n_free=n_free,
-            plain=plain.compiled,
-        )
-        return low.par_names, [augmented]
-
-    def check(par_names: list[str], functions: list[Any]) -> None:
-        if par_names != plain.par_names:
-            msg = "the compiled model reads other parameters"
-            raise NativeUnsupported(msg)
-        check_tangents(
-            functions[0],
-            plain.compiled,
-            theta=[par_names.index(k) for k in wrt],
-            pars=parameters(model, par_names),
-            y0=y0,
-            n_free=n_free,
-        )
-
-    par_names, (augmented,) = shared(
-        model,
-        ("native_forward", tuple(wrt), n_free),
-        backend,
-        ("augmented",),
-        build=build,
-        check=check,
-    )
-    return _Compiled(par_names=par_names, function=augmented)
 
 
 def time_course(
@@ -192,19 +128,12 @@ def time_course(
     free = free_directions(s0)
     if capped and (reason := too_large(method, n, m_c + len(free))) is not None:
         raise TooLarge(reason)
-    c = cached(
-        model,
-        ("native_forward", backend, tuple(compiled_wrt), len(free)),
-        lambda: _compile(
-            model,
-            compiled_wrt,
-            len(free),
-            backend,
-            # Cached, Native compiled it when it was created
-            _compile_plain(model, backend, t0, np.asarray(x0, dtype=float)),
-        ),
+    # Cached, Native compiled it when it was created
+    plain = _compile_plain(model, backend, t0, np.asarray(x0, dtype=float))
+    augmented = shared_augmented(
+        model, compiled_wrt, len(free), backend=backend, plain=plain
     )
-    pars = parameters(model, c.par_names)
+    pars = parameters(model, plain.par_names)
     z0 = np.concatenate([x0, np.zeros(n * m_c), *(s0[:, r] for r in free)]).astype(
         float
     )
@@ -212,7 +141,7 @@ def time_course(
         z = np.tile(z0, (len(t_out), 1))
     else:
         with _LOCK:
-            idid, z = c.function.solve(
+            idid, z = augmented.solve(
                 z0,
                 pars,
                 t_out,

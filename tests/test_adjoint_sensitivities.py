@@ -705,7 +705,9 @@ def test_native_models_with_equal_content_share_the_code(
 
     expected = run()
     kinds = {k[0] for k, _ in int_native._export() or []}
-    assert {"native_adjoint", "native_discrete_jacobian"} <= kinds
+    # Native's own model and Jacobian, the adjoint and the derived targets
+    assert {"rhs", "jac", "native_adjoint", "native_derived"} <= kinds
+    assert "native_discrete_jacobian" not in kinds
     calls: list[int] = []
     module = compiled.backend_module(backend)
     original = module.compile_model
@@ -717,6 +719,42 @@ def test_native_models_with_equal_content_share_the_code(
     monkeypatch.setattr(module, "compile_model", counting)
     assert run() == pytest.approx(expected, rel=1e-12)
     assert calls == []
+
+
+@pytest.mark.parametrize("backend", ["llvm", "wasm"])
+def test_native_adjoint_reuses_natives_model(backend: str) -> None:
+    _native(backend=backend)
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+
+    model = _chain().add_derived("d", fns.mul, args=["x", "k2"])
+    y0 = np.array([2.0, 0.0])
+    plain = int_native._compile(model, backend, 0.0, y0)
+    with int_native._LOCK:
+        c = native_adjoint._compile(model, ["k1"], ["x", "d"], backend)
+    assert c.functions[0] is plain.compiled
+    keys = cast("list[tuple]", list(int_native._SHARED))
+    assert not any(k[-1] == "plain" for k in keys)
+
+
+def test_discrete_adjoint_survives_natives_failed_jacobian(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Native caches a Jacobian failing at its own y0 as None."""
+    integrator = _native()
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    monkeypatch.setattr(int_native, "_compile_jacobian", lambda *_: None)
+    w = _cotangents(["x"], T)
+    adj = adjoint_sensitivities.time_course(
+        _chain(), w, ["k1"], method="discrete_adjoint", integrator=integrator
+    ).unwrap_or_err()
+    fwd = adjoint_sensitivities.time_course(
+        _chain(), w, ["k1"], method="forward"
+    ).unwrap_or_err()
+    assert adj.method == "discrete_adjoint"
+    np.testing.assert_allclose(adj.gradient, fwd.gradient, rtol=1e-5)
+    keys = cast("list[tuple]", list(int_native._SHARED))
+    assert any(k[0] == "native_discrete_jacobian" for k in keys)
 
 
 def _kinked(x: float, y: float, k: float, k2: float) -> float:

@@ -8,7 +8,8 @@ LLVM or wasm backend. `mxn_adjoint_vjp` (mxlpy-native or solvers.wasm) then
 runs the forward and the backward solve, with the parameter quadrature, in C.
 Problems it can't express raise `NativeUnsupported`, and the caller falls back
 to the Python adjoint. The compiled functions are shared with parallel workers
-by content (`integrators._native.compiled.shared`).
+by content (`integrators._native.compiled.shared`): the model is Native's own,
+the derived targets the unit the compiled fit uses too.
 """
 
 from __future__ import annotations
@@ -25,13 +26,13 @@ from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     backend_module,
     cached,
-    check_gradients,
-    compile_derived,
     initial_values,
     lower_checked,
     native_options,
     parameters,
     shared,
+    shared_derived,
+    shared_plain,
 )
 from mxlpy.types import IntegrationFailure
 
@@ -57,12 +58,9 @@ _SETUP_ERRORS = {
 
 @dataclass
 class _Compiled:
-    """The compiled functions of a model, kept alive while their addresses are used.
+    """The compiled functions of a model, kept alive while their addresses are used."""
 
-    `low` is the lowered model if it was compiled here, None if shared.
-    """
-
-    low: Lowered | None
+    low: Lowered
     par_names: list[str]
     theta: list[int]
     target_kind: list[int]
@@ -124,9 +122,9 @@ def _check_adjoint(
     """
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
         central_differences,
-        check_states,
         derivatives_agree,
     )
+    from mxlpy.integrators.utils import check_states  # noqa: PLC0415
 
     rng = np.random.default_rng(0)
     n = len(y0)
@@ -153,7 +151,6 @@ def _compile(
 ) -> _Compiled:
     """The checked model, adjoint and derived functions, shared with parallel workers."""
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
-    from mxlpy.integrators.int_native import _check_rhs  # noqa: PLC0415
 
     if getattr(model, "_events", None):
         msg = "the model has events"
@@ -161,60 +158,44 @@ def _compile(
     var_names = list(model.get_variable_names())
     derived = [c for c in outputs if c not in var_names]
     y0 = initial_values(model)
-    lowered: list[Lowered] = []
+    low, theta = lower_checked(model, wrt)
+    plain = shared_plain(model, backend_name, low.par_names).compiled
+    pars = parameters(model, low.par_names)
 
     def build() -> tuple[list[str], list[Any]]:
-        low, theta = lower_checked(model, wrt)
-        backend = backend_module(backend_name)
         try:
-            plain = backend.compile_model(low)
-            adjoint = backend.compile_model(
+            adjoint = backend_module(backend_name).compile_model(
                 differentiate.adjoint(low, theta), adjoint=low.n
             )
         except Exception as e:
             msg = f"the adjoint can't be compiled ({e})"
             raise NativeUnsupported(msg) from e
-        pars = parameters(model, low.par_names)
         _check_adjoint(adjoint, plain, theta, pars=pars, y0=y0)
-        functions = [plain, adjoint]
-        if derived:
-            functions += compile_derived(
-                model, derived, theta, n=low.n, pars=pars, y0=y0, backend=backend
-            )
-        lowered.append(low)
-        return low.par_names, functions
+        return low.par_names, [adjoint]
 
     def check(par_names: list[str], functions: list[Any]) -> None:
-        theta = [par_names.index(k) for k in wrt]
-        pars = parameters(model, par_names)
-        plain, adjoint = functions[:2]
-        # Equal content keys make equal code very likely, not certain
-        _check_rhs(plain, model, par_names, 0.0, y0)
-        _check_adjoint(adjoint, plain, theta, pars=pars, y0=y0)
-        if derived:
-            check_gradients(
-                functions[3],
-                functions[2],
-                n=len(y0),
-                n_derived=len(derived),
-                theta=theta,
-                pars=pars,
-                y0=y0,
-            )
+        if par_names != low.par_names:
+            msg = "the compiled adjoint reads other parameters"
+            raise NativeUnsupported(msg)
+        _check_adjoint(functions[0], plain, theta, pars=pars, y0=y0)
 
-    par_names, functions = shared(
+    _, (adjoint,) = shared(
         model,
-        ("native_adjoint", tuple(wrt), tuple(derived)),
+        ("native_adjoint", tuple(wrt)),
         backend_name,
-        ("plain", "adjoint", *(("derived", "gradient") if derived else ())),
+        ("adjoint",),
         build=build,
         check=check,
     )
-    pointers = [f.address for f in functions]
+    functions = [plain, adjoint]
+    if derived:
+        functions += shared_derived(
+            model, wrt, derived, backend=backend_name, par_names=low.par_names
+        )
     return _Compiled(
-        low=lowered[0] if lowered else None,
-        par_names=par_names,
-        theta=[par_names.index(k) for k in wrt],
+        low=low,
+        par_names=low.par_names,
+        theta=theta,
         target_kind=[
             _TARGET_STATE if c in var_names else _TARGET_DERIVED for c in outputs
         ],
@@ -223,7 +204,7 @@ def _compile(
         ],
         n_derived=len(derived),
         functions=functions,
-        pointers=pointers + [0] * (4 - len(pointers)),
+        pointers=[f.address for f in functions] + [0] * (4 - len(functions)),
     )
 
 

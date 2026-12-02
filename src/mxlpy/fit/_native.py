@@ -31,12 +31,12 @@ from mxlpy.fit.penalties import _Penalised
 from mxlpy.fit.residuals import _apply_updates
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
-    backend_module,
-    compile_augmented,
-    compile_derived,
     initial_values,
     lower_checked,
     parameters,
+    shared_augmented,
+    shared_derived,
+    shared_plain,
 )
 from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
@@ -76,7 +76,11 @@ def _warn_once(msg: str) -> None:
 
 @dataclass
 class _Problem:
-    """Everything mxn_fit_init needs, plus the compiled functions to keep alive."""
+    """Everything mxn_fit_init needs, plus the compiled functions to keep alive.
+
+    `compiled` holds the loaded functions themselves, so evicting their cache
+    entries can't free code whose addresses the compiled loop runs.
+    """
 
     y0: Array
     pars: Array
@@ -230,16 +234,24 @@ def _build(
             keep = data_t <= seg_t_end[-1] + 1e-9 * max(1.0, seg_t_end[-1])
             data_t, values_y = data_t[keep], values_y[keep]
 
-    llvm = backend_module("llvm")
-    plain, augmented = compile_augmented(low, theta, backend=llvm, pars=pars, y0=y0)
-    compiled = [plain, augmented]
-    pointers = [plain.address, augmented.address, 0, 0]
+    # Cached per structure and shared with parallel workers. The checks run at
+    # the start values, so their failures are retried by the next fit.
+    wrt = list(values)
+    plain = shared_plain(model, "llvm", low.par_names)
+    augmented = shared_augmented(
+        model, wrt, 0, backend="llvm", plain=plain, retry_checks=True
+    )
+    compiled = [plain.compiled, augmented]
     if derived:
-        derived_fn, gradient_fn = compile_derived(
-            model, derived, theta, n=low.n, pars=pars, y0=y0, backend=llvm
+        compiled += shared_derived(
+            model,
+            wrt,
+            derived,
+            backend="llvm",
+            par_names=low.par_names,
+            retry_checks=True,
         )
-        compiled += [derived_fn, gradient_fn]
-        pointers[2:] = [derived_fn.address, gradient_fn.address]
+    pointers = [f.address for f in compiled] + [0] * (4 - len(compiled))
 
     return _Problem(
         y0=y0,

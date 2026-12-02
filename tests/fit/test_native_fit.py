@@ -3,6 +3,7 @@
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -462,3 +463,83 @@ def _native_lock_is_free() -> bool:
         return False
     _LOCK.release()
     return True
+
+
+def _count_compiles(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
+
+    calls: list[object] = []
+    original = llvm_backend.compile_model
+
+    def counting(*args: object, **kwargs: object) -> object:
+        calls.append(args[0])
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(llvm_backend, "compile_model", counting)
+    return calls
+
+
+def test_second_fit_reuses_the_compiled_code(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model, data = _model(), _data()
+    with caplog.at_level(logging.WARNING):
+        fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+        calls = _count_compiles(monkeypatch)
+        res = fit.time_course(model, p0=P0, data=data, minimizer=NATIVE)
+        # A copy of the model: shared by content, as parallel workers do
+        fit.time_course(_model(), p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+    _assert_native(caplog)
+    assert calls == []
+    for k, v in TRUE.items():
+        assert res.unwrap_or_err().best_pars[k] == pytest.approx(v, rel=1e-6)
+
+
+def test_fit_and_forward_sensitivities_share_the_sensitivity_system(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same fitted names in the same order are the same compiled code."""
+    from mxlpy import forward_sensitivities  # noqa: PLC0415
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    model = _model()
+    _fit(caplog, data=_data(["x", "y"]))
+    _assert_native(caplog)
+    calls = _count_compiles(monkeypatch)
+    forward_sensitivities.time_course(
+        model, T, list(P0), integrator=Native, method="forward"
+    ).unwrap_or_err()
+    assert calls == []
+    keys = cast("list[tuple]", list(int_native._SHARED))
+    assert [k[:3] for k in keys if k[0] == "native_forward"] == [
+        ("native_forward", tuple(P0), 0)
+    ]
+
+
+def test_check_failures_are_retried_by_the_next_fit(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks run at a fit's start values, which another fit may change."""
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
+
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    check = compiled.check_tangents
+
+    def failing(*_: object, **__: object) -> None:
+        monkeypatch.setattr(compiled, "check_tangents", check)
+        msg = "not finite at y0"
+        raise compiled.CheckFailed(msg)
+
+    monkeypatch.setattr(compiled, "check_tangents", failing)
+    model, data = _model(), _data()
+    with caplog.at_level(logging.WARNING):
+        fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+    assert "not finite at y0" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res = fit.time_course(model, p0=P0, data=data, minimizer=NATIVE)
+    _assert_native(caplog)
+    for k, v in TRUE.items():
+        assert res.unwrap_or_err().best_pars[k] == pytest.approx(v, rel=1e-6)
