@@ -474,13 +474,13 @@ def test_native_compiles_once_per_structure(monkeypatch: pytest.MonkeyPatch) -> 
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
     monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
     calls: list[int] = []
-    original = compiled.compile_augmented
+    original = compiled._compile_augmented
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(1)
         return original(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(compiled, "compile_augmented", counting)
+    monkeypatch.setattr(compiled, "_compile_augmented", counting)
     model = _chain()
     forward_sensitivities.time_course(model, T, ["k1"], integrator=integrator)
     model.update_parameter("k1", 0.7).update_variable("x", 3.0)
@@ -508,7 +508,7 @@ def test_native_compile_failures_fall_back(
         msg = "boom"
         raise compiled.NativeUnsupported(msg)
 
-    monkeypatch.setattr(compiled, "compile_augmented", fail)
+    monkeypatch.setattr(compiled, "_compile_augmented", fail)
     monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
     model = _chain()
     with caplog.at_level(logging.WARNING):
@@ -548,13 +548,13 @@ def test_native_models_with_equal_content_share_the_code(
     expected = run()
     assert any(k[0] == "native_forward" for k, _ in int_native._export() or [])
     calls: list[int] = []
-    original = compiled.compile_augmented
+    original = compiled._compile_augmented
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(1)
         return original(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(compiled, "compile_augmented", counting)
+    monkeypatch.setattr(compiled, "_compile_augmented", counting)
     sens = run()
     assert calls == []
     np.testing.assert_allclose(sens.derivatives["k1"], expected.derivatives["k1"])

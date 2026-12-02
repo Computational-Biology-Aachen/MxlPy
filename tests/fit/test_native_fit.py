@@ -517,7 +517,7 @@ def test_fit_and_forward_sensitivities_share_the_sensitivity_system(
     ]
 
 
-def test_check_failures_are_retried_by_the_next_fit(
+def test_check_failures_are_retried_at_other_start_values(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The checks run at a fit's start values, which another fit may change."""
@@ -526,20 +526,28 @@ def test_check_failures_are_retried_by_the_next_fit(
 
     monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
     check = compiled.check_tangents
+    calls: list[int] = []
 
-    def failing(*_: object, **__: object) -> None:
-        monkeypatch.setattr(compiled, "check_tangents", check)
-        msg = "not finite at y0"
-        raise compiled.CheckFailed(msg)
+    def failing(*args: object, **kwargs: object) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            msg = "not finite at y0"
+            raise compiled.CheckFailed(msg)
+        check(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(compiled, "check_tangents", failing)
     model, data = _model(), _data()
     with caplog.at_level(logging.WARNING):
         fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
     assert "not finite at y0" in caplog.text
+    # Same start values, same check: its failure is cached
+    fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+    assert len(calls) == 1
     caplog.clear()
+    p0 = {k: v * 1.1 for k, v in P0.items()}
     with caplog.at_level(logging.WARNING):
-        res = fit.time_course(model, p0=P0, data=data, minimizer=NATIVE)
+        res = fit.time_course(model, p0=p0, data=data, minimizer=NATIVE)
+    assert len(calls) == 2
     _assert_native(caplog)
     for k, v in TRUE.items():
         assert res.unwrap_or_err().best_pars[k] == pytest.approx(v, rel=1e-6)

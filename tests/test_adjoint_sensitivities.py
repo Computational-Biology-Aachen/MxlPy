@@ -705,9 +705,10 @@ def test_native_models_with_equal_content_share_the_code(
 
     expected = run()
     kinds = {k[0] for k, _ in int_native._export() or []}
-    # Native's own model and Jacobian, the adjoint and the derived targets
-    assert {"rhs", "jac", "native_adjoint", "native_derived"} <= kinds
-    assert "native_discrete_jacobian" not in kinds
+    # Native's own model, the adjoint and the derived targets. Native's
+    # Jacobian is only reused, never compiled for the adjoint.
+    assert {"rhs", "native_adjoint", "native_derived"} <= kinds
+    assert "jac" not in kinds
     calls: list[int] = []
     module = compiled.backend_module(backend)
     original = module.compile_model
@@ -740,13 +741,16 @@ def test_discrete_adjoint_survives_natives_failed_jacobian(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Native caches a Jacobian failing at its own y0 as None."""
+    from mxlpy.integrators._native.lower import content_key  # noqa: PLC0415
+
     integrator = _native()
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
     monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
-    monkeypatch.setattr(int_native, "_compile_jacobian", lambda *_: None)
+    model = _chain()
+    int_native._store(int_native._SHARED, ("jac", "llvm", content_key(model)), None)
     w = _cotangents(["x"], T)
     adj = adjoint_sensitivities.time_course(
-        _chain(), w, ["k1"], method="discrete_adjoint", integrator=integrator
+        model, w, ["k1"], method="discrete_adjoint", integrator=integrator
     ).unwrap_or_err()
     fwd = adjoint_sensitivities.time_course(
         _chain(), w, ["k1"], method="forward"
@@ -755,6 +759,25 @@ def test_discrete_adjoint_survives_natives_failed_jacobian(
     np.testing.assert_allclose(adj.gradient, fwd.gradient, rtol=1e-5)
     keys = cast("list[tuple]", list(int_native._SHARED))
     assert any(k[0] == "native_discrete_jacobian" for k in keys)
+
+
+def test_discrete_adjoint_reuses_natives_jacobian(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    integrator = _native()
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    model = _chain()
+    y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
+    rhs = int_native._compile(model, "llvm", 0.0, y0)
+    assert int_native._compile_jacobian(model, "llvm", 0.0, y0, rhs) is not None
+    w = _cotangents(["x"], T)
+    adj = adjoint_sensitivities.time_course(
+        model, w, ["k1"], method="discrete_adjoint", integrator=integrator
+    ).unwrap_or_err()
+    assert adj.method == "discrete_adjoint"
+    keys = cast("list[tuple]", list(int_native._SHARED))
+    assert not any(k[0] == "native_discrete_jacobian" for k in keys)
 
 
 def _kinked(x: float, y: float, k: float, k2: float) -> float:

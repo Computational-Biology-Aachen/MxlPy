@@ -34,7 +34,6 @@ from mxlpy.integrators._native.compiled import (
     initial_values,
     native_options,
     shared,
-    shared_plain,
 )
 from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure
@@ -137,19 +136,28 @@ class _Functions:
 def _native_jacobian(
     model: DynamicModel, backend: str, compiled: _Compiled, y0: Array
 ) -> Any:
-    """Native's compiled Jacobian, if it reads the same parameters and passes the check.
+    """Native's compiled Jacobian, if Native has one that fits and passes the check.
 
-    None otherwise: Native caches a Jacobian failing at its own y0 as None.
+    Only looked up, never compiled: Native caches a Jacobian failing at its
+    own y0 as None, and checks its entries at its own t0 and y0.
     """
-    from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
+    from mxlpy.integrators._native.lower import (  # noqa: PLC0415
+        content_key,
+        fingerprint,
+    )
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        _CACHE,
+        _LOCK,
+        _SHARED,
         _check_jacobian,
-        _compile_jacobian,
+        _Entry,
     )
 
-    plain = shared_plain(model, backend, compiled.par_names)
-    entry = _compile_jacobian(model, backend, 0.0, y0, plain)
-    if entry is None or entry.par_names != compiled.par_names:
+    with _LOCK:
+        entry = _CACHE.get(("jac", backend, fingerprint(model)))
+        if not isinstance(entry, _Entry) and (c := content_key(model)) is not None:
+            entry = _SHARED.get(("jac", backend, c))
+    if not isinstance(entry, _Entry) or entry.par_names != compiled.par_names:
         return None
     try:
         _check_jacobian(
@@ -160,7 +168,7 @@ def _native_jacobian(
             t=0.0,
             y0=y0,
         )
-    except (NativeLoweringError, ArithmeticError, ValueError):
+    except Exception:  # noqa: BLE001  code another process compiled
         return None
     return entry.compiled
 

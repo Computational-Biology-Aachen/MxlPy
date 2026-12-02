@@ -235,22 +235,13 @@ def _build(
             data_t, values_y = data_t[keep], values_y[keep]
 
     # Cached per structure and shared with parallel workers. The checks run at
-    # the start values, so their failures are retried by the next fit.
+    # the start values, so another start retries their failures.
     wrt = list(values)
-    plain = shared_plain(model, "llvm", low.par_names)
-    augmented = shared_augmented(
-        model, wrt, 0, backend="llvm", plain=plain, retry_checks=True
-    )
+    plain = shared_plain(model, backend="llvm", par_names=low.par_names)
+    augmented = shared_augmented(model, wrt, 0, backend="llvm", plain=plain, low=low)
     compiled = [plain.compiled, augmented]
     if derived:
-        compiled += shared_derived(
-            model,
-            wrt,
-            derived,
-            backend="llvm",
-            par_names=low.par_names,
-            retry_checks=True,
-        )
+        compiled += shared_derived(model, wrt, derived, backend="llvm", plain=plain)
     pointers = [f.address for f in compiled] + [0] * (4 - len(compiled))
 
     return _Problem(

@@ -159,7 +159,8 @@ def _compile(
     derived = [c for c in outputs if c not in var_names]
     y0 = initial_values(model)
     low, theta = lower_checked(model, wrt)
-    plain = shared_plain(model, backend_name, low.par_names).compiled
+    plain_entry = shared_plain(model, backend=backend_name, par_names=low.par_names)
+    plain = plain_entry.compiled
     pars = parameters(model, low.par_names)
 
     def build() -> tuple[list[str], list[Any]]:
@@ -190,7 +191,7 @@ def _compile(
     functions = [plain, adjoint]
     if derived:
         functions += shared_derived(
-            model, wrt, derived, backend=backend_name, par_names=low.par_names
+            model, wrt, derived, backend=backend_name, plain=plain_entry
         )
     return _Compiled(
         low=low,
