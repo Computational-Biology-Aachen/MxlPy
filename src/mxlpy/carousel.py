@@ -16,7 +16,7 @@ from wadler_lindig import pformat
 import mxlpy.fit.abstract
 from mxlpy import fit, parallel, scan
 from mxlpy.fit import losses
-from mxlpy.fit._ensemble import _no_protocol
+from mxlpy.fit._ensemble import _check_kind
 from mxlpy.fit.residuals import (
     protocol_time_course_residual,
     steady_state_residual,
@@ -345,7 +345,11 @@ def carousel_steady_state(
     data
         Experimental data, or a `fit.Condition` whose y0, protocol,
         parameters (set in every variant) and noise (`GaussianNll(noise)`
-        loss) apply
+        loss) apply. With a scenario, each variant is fitted to the
+        scenario's run (its root edits on a copy), with the scenario's own
+        residual (no `residual_fn`, `y0` or `protocol`); the fit's model is
+        the unedited variant with the condition's parameters and the
+        fitted values
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -391,7 +395,7 @@ def carousel_steady_state(
         Ensemble fit object
 
     """
-    _no_protocol(data, prefix="carousel", steady_state=True)
+    _check_kind(data, prefix="carousel", kind="steadyState")
     return fit.ensemble_steady_state(
         carousel.variants,
         p0=p0,
@@ -456,7 +460,11 @@ def carousel_time_course(
     data
         Experimental data, or a `fit.Condition` whose y0, protocol,
         parameters (set in every variant) and noise (`GaussianNll(noise)`
-        loss) apply
+        loss) apply. With a scenario, each variant is fitted to the
+        scenario's run (its root edits on a copy), with the scenario's own
+        residual (no `residual_fn`, `y0` or `protocol`); the fit's model is
+        the unedited variant with the condition's parameters and the
+        fitted values
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -502,7 +510,7 @@ def carousel_time_course(
         Ensemble fit object
 
     """
-    _no_protocol(data, prefix="carousel", steady_state=False)
+    _check_kind(data, prefix="carousel", kind="timeCourse")
     return fit.ensemble_time_course(
         carousel.variants,
         p0=p0,
@@ -568,9 +576,9 @@ def carousel_protocol_time_course(
         Initial parameter guesses as {parameter_name: value}
     data
         Experimental time course data, or a `fit.Condition`, see
-        `carousel_steady_state`
+        `carousel_steady_state` (a scenario has to record a protocol)
     protocol
-        Experimental protocol, unless the condition has one
+        Experimental protocol, unless the condition has one (or a scenario)
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -616,6 +624,7 @@ def carousel_protocol_time_course(
         Ensemble fit object
 
     """
+    _check_kind(data, prefix="carousel", kind="protocol")
     return fit.ensemble_protocol_time_course(
         carousel.variants,
         p0=p0,

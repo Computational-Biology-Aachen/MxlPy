@@ -19,7 +19,15 @@ from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.distributions import Prior
 from mxlpy.fit import losses
 from mxlpy.fit._single import _steady_state, protocol_time_course, time_course
-from mxlpy.fit.abstract import Condition, EnsembleFit, FitResidual, PostprocessFn
+from mxlpy.fit.abstract import (
+    Condition,
+    EnsembleFit,
+    Fit,
+    FitResidual,
+    PostprocessFn,
+    _check_scenario,
+    _split_p0,
+)
 from mxlpy.fit.callbacks import Callback, failed, tagged
 from mxlpy.fit.penalties import Penalty
 from mxlpy.fit.residuals import (
@@ -57,11 +65,6 @@ def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     """
     if not isinstance(data, Condition):
         return list(ensemble), data, y0, loss_fn, protocol
-    if data.scenario is not None:
-        msg = (
-            "Ensemble and carousel fits don't take analysis scenarios as conditions yet"
-        )
-        raise NotImplementedError(msg)
     if data.local:
         msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
         raise ValueError(msg)
@@ -82,14 +85,49 @@ def _resolve[M: AnyModel, D: pd.Series | pd.DataFrame](
     )
 
 
-def _no_protocol(
-    data: object, *, prefix: Literal["ensemble", "carousel"], steady_state: bool
+_FUNCTIONS = {
+    "steadyState": "steady_state",
+    "timeCourse": "time_course",
+    "protocol": "protocol_time_course",
+}
+_RESIDUALS: dict[str, FitResidual] = {
+    "steadyState": steady_state_residual,
+    "timeCourse": time_course_residual,
+    "protocol": protocol_time_course_residual,
+}
+
+type _Kind = Literal["steadyState", "timeCourse", "protocol"]
+
+
+def _check_kind(
+    data: object, *, prefix: Literal["ensemble", "carousel"], kind: _Kind
 ) -> None:
-    """Raise for a condition with a protocol, naming the protocol variant."""
-    if not isinstance(data, Condition) or data.protocol is None:
+    """Raise for a condition another function fits, naming that function.
+
+    A condition with a protocol needs the protocol function, one with a
+    scenario the function of its run's kind (`fit.abstract._check_scenario`).
+    """
+    if not isinstance(data, Condition):
+        return
+    if data.scenario is not None:
+        steady = isinstance(data.data, pd.Series)
+        actual = _check_scenario(
+            data.scenario,
+            y0=data.y0,
+            protocol=data.protocol,
+            steady=steady,
+            times=() if steady else data.data.index,
+            owner="condition",
+        )
+        if actual != kind:
+            fn = f"{prefix}_{_FUNCTIONS[actual]}"
+            msg = f"The condition's scenario {data.scenario.name!r} records a {actual}, fit it with {fn}"
+            raise ValueError(msg)
+        return
+    if data.protocol is None or kind == "protocol":
         return
     fn = f"{prefix}_protocol_time_course"
-    if steady_state:
+    if kind == "steadyState":
         msg = (
             "The condition has a protocol, which steady-state fits don't take: "
             f"fit its time course with {fn}"
@@ -97,6 +135,96 @@ def _no_protocol(
     else:
         msg = f"The condition has a protocol, fit it with {fn}"
     raise ValueError(msg)
+
+
+def _scenario_condition(
+    data: object,
+    *,
+    kind: _Kind,
+    p0: Mapping[str, float],
+    residual_fn: FitResidual,
+    y0: dict[str, float] | None,
+    protocol: pd.DataFrame | None,
+) -> Condition | None:
+    """The condition if it has a scenario (checked against the other arguments), else None."""
+    if not isinstance(data, Condition) or data.scenario is None:
+        return None
+    if residual_fn is not _RESIDUALS[kind]:
+        msg = (
+            "A condition with a scenario is fitted with the scenario's own residual, "
+            "pass no residual_fn"
+        )
+        raise ValueError(msg)
+    if y0 is not None or protocol is not None:
+        msg = "A condition with a scenario takes its y0 and protocol from it, pass neither"
+        raise ValueError(msg)
+    if data.local:
+        msg = "Condition-specific names (local) need several data sets, fit the parameters themselves"
+        raise ValueError(msg)
+    if fixed := sorted(set(data.parameters or {}) & set(p0)):
+        msg = f"Parameters set by the condition can't be fitted: {fixed}"
+        raise ValueError(msg)
+    return data
+
+
+def _scenario_fit[M: AnyModel](
+    model: M,
+    *,
+    condition: Condition,
+    p0: dict[str, float],
+    minimizer: MinimizerProtocol,
+    runner: Any,
+    loss_fn: LossFn,
+    postprocess_fn: PostprocessFn | None,
+    bounds: Bounds | None,
+    prior: Mapping[str, Prior] | None,
+    penalty: Penalty | Sequence[Penalty] | None,
+    as_deepcopy: bool,
+    callback: Callback | None,
+) -> Result[Fit[M]]:
+    """Fit of one member to a scenario condition, as identify / mcmc / select fit it.
+
+    One problem part simulates the scenario (its edits on a copy). The
+    fit's model is the unedited member with the condition's parameters and
+    the fitted values.
+    """
+    from mxlpy.fit._problem import setup_problem  # noqa: PLC0415 (cycle)
+
+    problem = setup_problem(
+        model,
+        {"data": condition},
+        dict(p0),
+        loss_fn=loss_fn,
+        minimizer=minimizer,
+        y0=None,
+        protocol=None,
+        runner=runner,
+        bounds=bounds,
+        prior=prior,
+        penalty=penalty,
+        transform=None,
+        postprocess_fn=postprocess_fn,
+        standard_scale=True,
+        callback=callback,
+    )
+    res = problem.fit_result(deepcopy(problem.model), {}, dict(p0))
+    if res is None:
+        return Result(ValueError("Fitting the scenario condition failed"))
+    out = deepcopy(model) if as_deepcopy else model
+    if condition.parameters:
+        out.update_addressable(dict(condition.parameters))
+    p_names, v_names = _split_p0(out, res.parameters)
+    out.update_addressable({k: res.parameters[k] for k in p_names})
+    if v_names:
+        cast(Any, out).update_variables({k: res.parameters[k] for k in v_names})
+    return Result(
+        Fit(
+            model=out,
+            best_pars=dict(res.parameters),
+            loss=res.loss,
+            penalty=res.penalty,
+        )
+    )
 
 
 def _member[M: AnyModel](
@@ -226,7 +354,11 @@ def ensemble_steady_state[M: AnyModel](
     data
         Experimental data, or a `fit.Condition` whose y0, protocol,
         parameters (set in every member) and noise (`GaussianNll(noise)`
-        loss) apply
+        loss) apply. With a scenario, each member is fitted to the
+        scenario's run (its root edits on a copy), with the scenario's own
+        residual (no `residual_fn`, `y0` or `protocol`); the fit's model is
+        the unedited member with the condition's parameters and the
+        fitted values
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -271,7 +403,34 @@ def ensemble_steady_state[M: AnyModel](
         Ensemble fit object
 
     """
-    _no_protocol(data, prefix="ensemble", steady_state=True)
+    _check_kind(data, prefix="ensemble", kind="steadyState")
+    if (
+        condition := _scenario_condition(
+            data,
+            kind="steadyState",
+            p0=p0,
+            residual_fn=residual_fn,
+            y0=y0,
+            protocol=None,
+        )
+    ) is not None:
+        return _fit_ensemble(
+            _scenario_fit,
+            ensemble,
+            condition=condition,
+            p0=p0,
+            minimizer=minimizer,
+            runner=runner,
+            loss_fn=loss_fn,
+            postprocess_fn=postprocess_fn,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            as_deepcopy=as_deepcopy,
+            callback=callback,
+            parallel=parallel,
+            timeout=timeout,
+        )
     ensemble, data, y0, loss_fn, _ = _resolve(
         ensemble,
         data,
@@ -346,7 +505,11 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
     data
         Experimental data, or a `fit.Condition` whose y0, protocol,
         parameters (set in every member) and noise (`GaussianNll(noise)`
-        loss) apply
+        loss) apply. With a scenario, each member is fitted to the
+        scenario's run (its root edits on a copy), with the scenario's own
+        residual (no `residual_fn`, `y0` or `protocol`); the fit's model is
+        the unedited member with the condition's parameters and the
+        fitted values
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -391,7 +554,34 @@ def ensemble_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Ensemble fit object
 
     """
-    _no_protocol(data, prefix="ensemble", steady_state=False)
+    _check_kind(data, prefix="ensemble", kind="timeCourse")
+    if (
+        condition := _scenario_condition(
+            data,
+            kind="timeCourse",
+            p0=p0,
+            residual_fn=residual_fn,
+            y0=y0,
+            protocol=None,
+        )
+    ) is not None:
+        return _fit_ensemble(
+            _scenario_fit,
+            ensemble,
+            condition=condition,
+            p0=p0,
+            minimizer=minimizer,
+            runner=runner,
+            loss_fn=loss_fn,
+            postprocess_fn=postprocess_fn,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            as_deepcopy=as_deepcopy,
+            callback=callback,
+            parallel=parallel,
+            timeout=timeout,
+        )
     ensemble, data, y0, loss_fn, _ = _resolve(
         ensemble,
         data,
@@ -467,9 +657,9 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
         initial parameter guess
     data
         Experimental time course data, or a `fit.Condition`, see
-        `ensemble_steady_state`
+        `ensemble_steady_state` (a scenario has to record a protocol)
     protocol
-        Experimental protocol, unless the condition has one
+        Experimental protocol, unless the condition has one (or a scenario)
     y0
         Initial conditions as {species_name: value}
     minimizer
@@ -514,6 +704,34 @@ def ensemble_protocol_time_course[M: KineticModelBuilder | OdeModelBuilder](
         Ensemble fit object
 
     """
+    _check_kind(data, prefix="ensemble", kind="protocol")
+    if (
+        condition := _scenario_condition(
+            data,
+            kind="protocol",
+            p0=p0,
+            residual_fn=residual_fn,
+            y0=y0,
+            protocol=protocol,
+        )
+    ) is not None:
+        return _fit_ensemble(
+            _scenario_fit,
+            ensemble,
+            condition=condition,
+            p0=p0,
+            minimizer=minimizer,
+            runner=runner,
+            loss_fn=loss_fn,
+            postprocess_fn=postprocess_fn,
+            bounds=bounds,
+            prior=prior,
+            penalty=penalty,
+            as_deepcopy=as_deepcopy,
+            callback=callback,
+            parallel=parallel,
+            timeout=timeout,
+        )
     ensemble, data, y0, loss_fn, protocol = _resolve(
         ensemble,
         data,

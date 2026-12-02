@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pytest
 
-from mxlpy import Model, Simulator, analysis, fit, identify
+from mxlpy import Model, Simulator, analysis, fit, fns, identify
 from mxlpy.analysis import _conditions
 from mxlpy.fit._problem import setup_problem
 from mxlpy.runners import default_runner
@@ -626,3 +626,202 @@ def test_prediction_band_in_a_scenario() -> None:
     assert _rel(band.value, expected) < 0.05
     assert (band.lower.to_numpy() < band.value.to_numpy()).all()
     assert (band.value.to_numpy() < band.upper.to_numpy()).all()
+
+
+###############################################################################
+# Ensemble and carousel fits
+###############################################################################
+
+
+def _picklable_model() -> Model:
+    """`_model()` with module-level rate functions, for parallel fits."""
+    m = Model()
+    m.add_parameters({"k_in": 1.0, "k_out": 0.5, "s_in": 1.0, "k_y": 0.3})
+    m.add_variables({"x": 0.0, "y": 0.0})
+    m.add_reaction("v_in", fns.mul, args=["k_in", "s_in"], stoichiometry={"x": 1})
+    m.add_reaction(
+        "v_xy", fns.mass_action_1s, args=["x", "k_out"], stoichiometry={"x": -1, "y": 1}
+    )
+    m.add_reaction(
+        "v_y", fns.mass_action_1s, args=["y", "k_y"], stoichiometry={"y": -1}
+    )
+    return m
+
+
+def _edited_scenarios() -> dict[str, analysis.Scenario]:
+    """A root with edits and values, a time course and a steady state continuing from it."""
+    return _with(
+        edited_root={
+            "edits": [{"addParameter": "extra", "value": 1.0}],
+            "parameters": {"s_in": 2.0},
+            "pre": [{"kind": "steadyState"}],
+        },
+        edited_light={
+            "from": "edited_root",
+            "parameters": {"s_in": 3.0},
+            "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+        },
+        edited_steady={
+            "from": "edited_root",
+            "parameters": {"s_in": 3.0},
+            "simulate": {"kind": "steadyState"},
+        },
+    )
+
+
+START = {"k_in": 2.0, "k_out": 0.9}
+
+
+def test_ensemble_time_course_recovers_parameters_from_a_scenario() -> None:
+    sc = _edited_scenarios()["edited_light"]
+    events: list[fit.FitEvent] = []
+    res = fit.ensemble_time_course(
+        [_model(), _model().update_parameter("k_out", 2.0)],
+        p0=dict(START),
+        data=fit.Condition(_values(sc, TIMES), scenario=sc, noise=0.01),
+        minimizer=fit.LocalScipyMinimizer(),
+        parallel=False,
+        callback=events.append,
+    )
+    assert len(res.fits) == 2
+    for f in res.fits:
+        for k, v in TRUE.items():
+            assert abs(f.best_pars[k] - v) / v < 1e-3, k
+        # the unedited member with its fitted values
+        assert "extra" not in f.model.get_parameter_names()
+        assert f.model.get_parameter_values()["s_in"] == 1.0
+        for k, v in f.best_pars.items():
+            assert f.model.get_parameter_values()[k] == v
+        assert f.loss < 1e-6
+    assert [e.start for e in events if e.kind == "finished"] == ["0", "1"]
+
+
+def test_ensemble_steady_state_with_scenario_and_parameters() -> None:
+    sc = _edited_scenarios()["edited_steady"]
+    m = _model()
+    m.update_parameter("k_out", 0.7)
+    res = _conditions.simulate(m, sc, None, default_runner(m)).unwrap_or_err()
+    data = res.get_variables()[["x", "y"]].iloc[-1]
+    fits = fit.ensemble_steady_state(
+        [_model()],
+        p0={"k_in": 2.0},
+        data=fit.Condition(data, scenario=sc, parameters={"k_out": 0.7}),
+        minimizer=fit.LocalScipyMinimizer(),
+        parallel=False,
+    )
+    best = fits.get_best_fit()
+    assert abs(best.best_pars["k_in"] - 1.0) < 1e-3
+    assert best.model.get_parameter_values()["k_out"] == 0.7
+
+
+def test_carousel_protocol_time_course_from_a_scenario_in_parallel() -> None:
+    """Members are fitted in worker processes: conditions with scenarios pickle."""
+    from mxlpy.carousel import (  # noqa: PLC0415
+        Carousel,
+        ReactionTemplate,
+        carousel_protocol_time_course,
+    )
+
+    sc = _scenarios()["steps"]
+    times = np.linspace(0.5, 3, 6)
+    m = _picklable_model()
+    sim = _conditions.simulate(m, sc, times, default_runner(m)).unwrap_or_err()
+    data = sim.get_variables().loc[times, ["x", "y"]]
+    carousel = Carousel(
+        _picklable_model(),
+        {
+            "v_xy": [
+                ReactionTemplate(fns.mass_action_1s, ["x", "k_out"]),
+                ReactionTemplate(fns.mass_action_2s, ["x", "f", "k_out"], {"f": 1.0}),
+            ]
+        },
+    )
+    res = carousel_protocol_time_course(
+        carousel,
+        p0=dict(START),
+        data=fit.Condition(data, scenario=sc, noise=0.01),
+        minimizer=fit.LocalScipyMinimizer(),
+    )
+    assert len(res.fits) == 2
+    best = res.get_best_fit()
+    for k, v in TRUE.items():
+        assert abs(best.best_pars[k] - v) / v < 1e-3, k
+
+
+def test_ensemble_scenario_checks() -> None:
+    scenarios = _steady()
+    light = fit.Condition(
+        _values(scenarios["light"], TIMES), scenario=scenarios["light"]
+    )
+    steps_data = _values(scenarios["steps"], [1.0, 2.0]).loc[[1.0, 2.0]]
+    steps = fit.Condition(steps_data, scenario=scenarios["steps"])
+    steady = fit.Condition(
+        _values(scenarios["light"], TIMES).iloc[-1], scenario=scenarios["high"]
+    )
+    kwargs: dict[str, Any] = {
+        "p0": dict(START),
+        "minimizer": fit.LocalScipyMinimizer(),
+        "parallel": False,
+    }
+    with pytest.raises(
+        ValueError, match="records a steadyState, fit it with ensemble_steady_state"
+    ):
+        fit.ensemble_time_course([_model()], data=steady, **kwargs)
+    with pytest.raises(
+        ValueError, match="records a timeCourse, fit it with ensemble_time_course"
+    ):
+        fit.ensemble_protocol_time_course([_model()], data=light, **kwargs)
+    with pytest.raises(ValueError, match="fit it with ensemble_protocol_time_course"):
+        fit.ensemble_time_course([_model()], data=steps, **kwargs)
+    with pytest.raises(ValueError, match="own residual"):
+        fit.ensemble_time_course(
+            [_model()],
+            data=light,
+            residual_fn=fit.residuals.scenario_residual,
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="takes its y0 and protocol"):
+        fit.ensemble_time_course([_model()], data=light, y0={"x": 1.0}, **kwargs)
+    with pytest.raises(ValueError, match="takes its y0 and protocol"):
+        fit.ensemble_protocol_time_course(
+            [_model()], data=steps, protocol=steps_data, **kwargs
+        )
+    with pytest.raises(ValueError, match="set by the condition"):
+        fit.ensemble_time_course(
+            [_model()],
+            data=fit.Condition(
+                light.data, scenario=light.scenario, parameters={"k_in": 1.0}
+            ),
+            **kwargs,
+        )
+
+
+def test_carousel_names_itself_in_kind_errors() -> None:
+    from mxlpy.carousel import (  # noqa: PLC0415
+        Carousel,
+        ReactionTemplate,
+        carousel_steady_state,
+    )
+
+    sc = _scenarios()["light"]
+    carousel = Carousel(
+        _picklable_model(),
+        {"v_xy": [ReactionTemplate(fns.mass_action_1s, ["x", "k_out"])]},
+    )
+    with pytest.raises(TypeError, match="steady-state data"):
+        carousel_steady_state(
+            carousel,
+            p0=dict(START),
+            data=fit.Condition(_values(sc, TIMES).iloc[-1], scenario=sc),
+            minimizer=fit.LocalScipyMinimizer(),
+        )
+    steady = _steady()["high"]
+    from mxlpy.carousel import carousel_time_course  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="fit it with carousel_steady_state"):
+        carousel_time_course(
+            carousel,
+            p0=dict(START),
+            data=fit.Condition(_values(sc, TIMES).iloc[-1], scenario=steady),
+            minimizer=fit.LocalScipyMinimizer(),
+        )
