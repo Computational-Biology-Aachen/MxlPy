@@ -1,91 +1,78 @@
-"""Simulation plans: backend-neutral operations executed by every integrator.
+"""Executable analyses: mxl-schemas analysis files lowered to one shared op executor.
 
-Module: mxlpy.plan
+Module: mxlpy.analysis
 Issue: 288
 Title: simulation_plans
 
-Design discussion 2026-12-01: a plan is a tree of ops bound to one model structure
-(branches continue from a shared prefix's checkpoint). Executor contract
-`run(ops, checkpoint) -> (results, checkpoint)`; every op starts a fresh IVP from the
-checkpoint, ops are never coalesced and carry snapshotted absolute values, so per-op
-(eager, MxlPy `Simulator`) and whole-plan (lazy, mxlweb-core) execution agree. Plan
-fields are bindable from v1 (`Bound`), differentiated only from Phase 3. Events stay
-inside `IntegrateTo`. Reference executor in C (mxl-solvers) with conformance vectors;
-Python executor for Python-rhs backends lands in the same phase.
+Grill 2026-12-02 (replaces the 2026-12-01 "lazy Simulator + public plan IR" design):
+the mxl-schemas analysis file (ADR 0012) is the one shareable description of what to
+run; `Simulator` stays plain and eager (no plan facade, no `Simulator.plan`). An
+analysis is lowered per model structure (scenario `edits`) to a private op tree
+(`_ops`: SetValues / IntegrateTo / ToSteadyState, branches) executed through one
+contract `run(ops, checkpoint) -> (results, checkpoint)`. Shared prefixes are explicit:
+`scenario.from` continues from another scenario's final checkpoint (same structure, no
+child edits, no cycles). Fits / OED stay host APIs taking scenarios as conditions.
+Python executor first (blocks #260); C executor in mxl-solvers + conformance vectors
+after. Cross-language conformance at the analysis level in mxl-e2e (MxlPy ==
+mxlweb-core interpreter).
 """
 
-from collections.abc import Mapping, Sequence
-from typing import Protocol
+from collections.abc import Mapping
+from os import PathLike
+from typing import Any
 
+import pandas as pd
+
+from mxlpy.fit import Condition
 from mxlpy.integrators.abstract import IntegratorType
 from mxlpy.simulation import Simulation
-from mxlpy.types import AnyModel, Array, Result
+from mxlpy.types import AnyModel, Result
 
-class Bound:
-    """A named plan field (switch time, level, bolus size) that θ can bind to."""
+class Scenario:
+    """One scenario of an analysis file (parameters, initial, edits, pre, stages/simulate, from)."""
 
     name: str
-    value: float
+    from_: str | None
+    parameters: dict[str, float]
+    initial: dict[str, float]
 
-class SetValues:
-    """Set parameters / states / addressable values to absolute values."""
+class Analysis:
+    """One entry of an mxl-schemas analysis file: scenarios, scans, mca, stability."""
 
-    values: Mapping[str, float | Bound]
+    id: str
+    scenarios: dict[str, Scenario]
 
-class IntegrateTo:
-    """Integrate to `t`, saving output at `save_at` (solver-chosen if None)."""
+class AnalysisResult:
+    """Results of one executed analysis: one simulation per scenario, one table per scan / mca / stability."""
 
-    t: float | Bound
-    save_at: Array | None
+    scenarios: dict[str, Result[Simulation]]
+    tables: dict[str, pd.DataFrame]
 
-class ToSteadyState:
-    """Integrate until steady state."""
-
-    tolerance: float
-
-class Reset:
-    """Return to the model's initial conditions and values."""
-
-type Op = SetValues | IntegrateTo | ToSteadyState | Reset
-"""One plan operation."""
-
-class Checkpoint:
-    """Everything that crosses an op boundary; nothing integrator-internal."""
-
-    time: float
-    state: Array
-    values: dict[str, float]
-    fired_events: frozenset[str]
-    structure: int
-
-class PlanNode:
-    """Handle on a node of a plan tree."""
-
-    def add(self, op: Op) -> PlanNode: ...
-    def branch(self, name: str) -> PlanNode: ...
-
-class Plan:
-    """A tree of operations; leaves are named by their branch path."""
-
-    def add(self, op: Op) -> PlanNode: ...
-    def branch(self, name: str) -> PlanNode: ...
-    def leaves(self) -> list[str]: ...
-    def bound(self) -> dict[str, float]: ...
-
-class PlanExecutor(Protocol):
-    """Backend contract: run ops from a checkpoint."""
-
-    def run(
-        self, ops: Sequence[Op], checkpoint: Checkpoint
-    ) -> tuple[Result[Simulation], Checkpoint]: ...
+def from_file(source: str | PathLike[str] | Mapping[str, Any]) -> list[Analysis]:
+    """Read and validate an analysis file (`kind: "analysis"`, ADR 0012) or its parsed JSON."""
 
 def execute(
     model: AnyModel,
-    plan: Plan,
+    analysis: Analysis,
     *,
     integrator: IntegratorType | None = None,
-) -> dict[str, Result[Simulation]]:
-    """Execute every leaf of `plan`; shared prefixes run once.
+) -> AnalysisResult:
+    """Lower `analysis` to op trees (one per model structure) and execute them.
+
+    A scenario with `from` starts from that scenario's final checkpoint, so a shared
+    pre-equilibration runs once.
 
     Calls: simulator.Simulator
+    Provides: shared_prefix_execution
     """
+
+class Condition:
+    """Extends `fit.Condition`: a condition may name an analysis scenario.
+
+    The scenario's settings (and its `from` prefix, run once for all conditions
+    sharing it) replace `y0` / `protocol` / `parameters`.
+
+    Requires: shared_prefix_execution
+    """
+
+    scenario: Scenario | None

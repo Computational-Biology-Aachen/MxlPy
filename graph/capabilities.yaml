@@ -165,6 +165,9 @@ input_functions:
   providers:
     - fns_input.multi_step
 
+shared_prefix_execution:
+  description: Run declarative analyses (mxl-schemas) with explicit shared prefixes (`from`) executed once for all scenarios / conditions continuing from them
+
 # --- Experimental design (planned) ------------------------------------------------------------------
 
 candidate_experiments:
