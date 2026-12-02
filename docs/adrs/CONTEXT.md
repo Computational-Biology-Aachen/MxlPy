@@ -22,6 +22,7 @@ which go through the same `scan`/`fit`/`mc`/`mca` entry points rather than
 builder-specific methods; *how* each model is simulated is configured by a runner:
 
 → [ADR 0014 — Builder-polymorphic routines via runners, direct `evaluate()` for steady-state models](0014-builder-polymorphic-fit-and-scan.md)
+→ [ADR 0015 — Executable analyses through one op executor (`mxlpy.analysis`)](0015-executable-analyses.md)
 
 Two library-wide conventions follow directly from valuing introspectability and
 type-checkable failure modes over convenience:

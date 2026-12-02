@@ -50,6 +50,7 @@ nav:
       - Reaction carousel: carousel.ipynb
   - Metaprogramming: metaprogramming.ipynb
   - Serialization: serialization.ipynb
+  - Analysis files: analyses.ipynb
   - Examples: examples.ipynb
   - Reporting: report.ipynb
   - Other model builders:
