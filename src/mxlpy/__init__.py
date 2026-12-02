@@ -50,6 +50,7 @@ if TYPE_CHECKING:
 
     from . import (
         adjoint_sensitivities,
+        analysis,
         compare,
         databases,
         distributions,
@@ -126,6 +127,7 @@ Model = KineticModelBuilder
 _LAZY_SUBPACKAGES = frozenset(
     {
         "adjoint_sensitivities",
+        "analysis",
         "compare",
         "databases",
         "distributions",
@@ -235,6 +237,7 @@ __all__ = [
     "scan",
     "select",
     "adjoint_sensitivities",
+    "analysis",
     "forward_sensitivities",
     "sensitivity",
     "surrogates",

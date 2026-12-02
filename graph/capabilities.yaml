@@ -167,6 +167,9 @@ input_functions:
 
 shared_prefix_execution:
   description: Run declarative analyses (mxl-schemas) with explicit shared prefixes (`from`) executed once for all scenarios / conditions continuing from them
+  providers:
+    - analysis.execute
+    - fit.Condition
 
 # --- Experimental design (planned) ------------------------------------------------------------------
 

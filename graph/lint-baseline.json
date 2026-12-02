@@ -163,6 +163,10 @@
    "Sequence[str]",
    "list[str]"
   ],
+  "node": [
+   "Base",
+   "Mapping[str,Any]"
+  ],
   "noise": [
    "Mapping[str,Any]|NoiseLike",
    "NoiseLike",
@@ -238,6 +242,7 @@
    "dict[str,DataFrame]"
   ],
   "result": [
+   "AnalysisResult",
    "Any",
    "ConditionSpecific",
    "StepResult"
@@ -444,9 +449,7 @@
   "KineticModelBuilder": [
    "m1",
    "m2",
-   "model",
-   "new",
-   "old"
+   "model"
   ],
   "ProtoGradLossSplitFn": [
    "grad_fn",
