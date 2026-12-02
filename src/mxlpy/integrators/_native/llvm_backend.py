@@ -234,7 +234,9 @@ def _solver() -> ct.CDLL:
 # Instruction selection and register allocation at opt=2 grow superlinearly: the
 # augmented system of a 10-state model with 120 parameters (108k instructions)
 # took 19.5 s at opt=2 and 5.3 s at opt=0, solving 6% slower. Every mxl-models
-# model has < 2k instructions; 29k took 1.3 s (measured 2026-12-01, #279). This
+# model has < 2k instructions; 29k took 1.3 s (measured 2026-12-01, #279). Since
+# partials are shared assignments, that system has 36k instructions: 2.8 s at
+# opt=2 vs 0.45 s at opt=0, same solve time (measured 2026-12-02). This
 # applies to every compiled function: augmented systems, adjoints, Jacobians and
 # very large models alike.
 _OPT_MAX_INSTRUCTIONS = 20_000
