@@ -28,24 +28,54 @@ def _differentiate(
 ) -> tuple[list[tuple[str, Any]], list[list[Any]]]:
     """Directional derivatives of `outputs` along each seed.
 
-    A seed maps input symbols (`y0`, `p0`, ...) to their derivative along that
-    direction. Returns the assignments with their derivatives interleaved and
+    A seed maps input symbols (`y0`, `p0`, ...) to their nonzero derivative along
+    that direction. Returns the assignments with their derivatives interleaved and
     the derivative of every output along every seed.
+
+    Every nonzero partial derivative that isn't an atom is its own assignment,
+    shared by all seeds, so the tangents are sums of products of atoms: cheap to
+    build in sympy, and the compiled code evaluates each partial once, not once
+    per seed.
     """
     assignments: list[tuple[str, Any]] = []
     tangents = [dict(seed) for seed in seeds]
     counter = len(low.assignments)
 
-    # expr -> its partial derivatives, shared by all seeds
+    def assign(expr: Any) -> sympy.Symbol:
+        nonlocal counter
+        new = sympy.Symbol(f"a{counter}")
+        counter += 1
+        assignments.append((new.name, expr))
+        return new
+
+    # expr -> its nonzero partial derivatives, shared by all seeds. All before the
+    # tangents, which would evict the sympy cache that similar expressions share.
     partials: dict[Any, dict[sympy.Symbol, Any]] = {}
+    for expr in [*(e for _, e in low.assignments), *outputs]:
+        if expr in partials:
+            continue
+        symbols = list(getattr(expr, "free_symbols", set()))
+        partials[expr] = {
+            s: sympy.S.One if d == 1 else sympy.S.NegativeOne if d == -1 else d
+            for s, d in zip(symbols, partial_derivatives(expr, symbols), strict=True)
+            if d != 0
+        }
+
+    # (expr, symbol) -> its partial derivative as an atom, assigned on first use
+    atoms: dict[tuple[Any, sympy.Symbol], Any] = {}
+
+    def term(expr: Any, s: sympy.Symbol, ts: Any) -> Any:
+        d = partials[expr][s]
+        if d is sympy.S.One:
+            return ts
+        if d is sympy.S.NegativeOne:
+            return -ts
+        if (expr, s) not in atoms:
+            atoms[expr, s] = d if d.is_Atom else assign(d)
+        return atoms[expr, s] if ts is sympy.S.One else atoms[expr, s] * ts
 
     def tangent(expr: Any, t: _Seed) -> Any:
-        if expr not in partials:
-            symbols = list(getattr(expr, "free_symbols", set()))
-            partials[expr] = dict(
-                zip(symbols, partial_derivatives(expr, symbols), strict=True)
-            )
-        terms = [d * t[s] for s, d in partials[expr].items() if t.get(s, 0) != 0]
+        terms = [term(expr, s, t[s]) for s in partials[expr] if s in t]
         return sympy.Add(*terms) if terms else sympy.Integer(0)
 
     for name, expr in low.assignments:
@@ -53,12 +83,8 @@ def _differentiate(
         symbol = sympy.Symbol(name)
         for t in tangents:
             d = tangent(expr, t)
-            if d == 0:
-                continue
-            new = sympy.Symbol(f"a{counter}")
-            counter += 1
-            assignments.append((new.name, d))
-            t[symbol] = new
+            if d != 0:
+                t[symbol] = assign(d)
     return assignments, [[tangent(out, t) for t in tangents] for out in outputs]
 
 
