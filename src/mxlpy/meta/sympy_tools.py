@@ -9,6 +9,7 @@ import importlib
 import linecache
 import math
 import re
+import types
 import uuid
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,11 +27,10 @@ from sympy.printing.rust import RustCodePrinter
 from mxlpy import fns
 from mxlpy.meta import _mathml as mml
 from mxlpy.meta.array_fns import ARRAY_NODE_TYPES
-from mxlpy.meta.source_tools import fn_to_sympy_expr
+from mxlpy.meta.source_tools import KNOWN_FNS, fn_to_sympy_expr
 from mxlpy.types import Derived
 
 if TYPE_CHECKING:
-    import types
     from collections.abc import Callable, Iterable, Mapping
 
     from mxlpy.types import RateFn
@@ -221,6 +221,82 @@ class _LazyScipy:
 _LAZY_SCIPY = _LazyScipy()
 
 
+def _ieee(fn: Callable[[float], float], edge: Callable[[float], float]) -> Any:
+    """`fn` returning `edge(x)` instead of raising, as numpy and JavaScript do."""
+
+    @functools.wraps(fn)
+    def wrapped(x: float) -> float:
+        try:
+            return fn(x)
+        except (ValueError, OverflowError):
+            return edge(x)
+
+    return wrapped
+
+
+def _log_edge(x: float) -> float:
+    return -math.inf if x == 0 else math.nan
+
+
+def _log(x: float, base: float | None = None) -> float:
+    try:
+        return math.log(x) if base is None else math.log(x, base)
+    except ValueError:
+        return _log_edge(x)
+
+
+_IEEE_WRAPPED = (
+    "log10",
+    "log2",
+    "log1p",
+    "sqrt",
+    "acos",
+    "asin",
+    "acosh",
+    "atanh",
+    "exp",
+    "cosh",
+    "sinh",
+)
+
+
+def _ieee_math() -> types.ModuleType:
+    """`math` for generated functions: domain errors give nan / inf, not exceptions.
+
+    Models loaded from `.mxl.json` then evaluate like their numpy sources and
+    like mxlweb-core, e.g. when an implicit solver tries a negative
+    concentration under a log. Their source still reads `math.log`, and it is
+    a module, so source introspection treats it as `math`.
+    """
+    module = types.ModuleType("math")
+    module.__dict__.update(math.__dict__)
+    module.__dict__.update(
+        log=_log,
+        log10=_ieee(math.log10, _log_edge),
+        log2=_ieee(math.log2, _log_edge),
+        log1p=_ieee(math.log1p, lambda x: -math.inf if x == -1 else math.nan),
+        sqrt=_ieee(math.sqrt, lambda _: math.nan),
+        acos=_ieee(math.acos, lambda _: math.nan),
+        asin=_ieee(math.asin, lambda _: math.nan),
+        acosh=_ieee(math.acosh, lambda _: math.nan),
+        atanh=_ieee(
+            math.atanh,
+            lambda x: math.copysign(math.inf, x) if abs(x) == 1 else math.nan,
+        ),
+        exp=_ieee(math.exp, lambda _: math.inf),
+        cosh=_ieee(math.cosh, lambda _: math.inf),
+        sinh=_ieee(math.sinh, lambda x: math.copysign(math.inf, x)),
+    )
+    # source parsing (functions without their stored expression) maps the
+    # wrappers like the functions they wrap
+    for name in ("log", *_IEEE_WRAPPED):
+        KNOWN_FNS[module.__dict__[name]] = KNOWN_FNS[getattr(math, name)]
+    return module
+
+
+_IEEE_MATH = _ieee_math()
+
+
 def compile_fn(
     expr: sympy.Expr,
     args: list[str],
@@ -263,7 +339,7 @@ def compile_fn(
     )
     namespace: dict[str, Any] = {
         "functools": functools,
-        "math": math,
+        "math": _IEEE_MATH,
         "numpy": np,
         "np": np,
         "scipy": _LAZY_SCIPY,

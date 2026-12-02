@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -289,3 +290,29 @@ def test_elementwise_code_reads_arrays() -> None:
     values = np.array([0.5, 1.0, 2.0])
     expected = np.sum(np.exp(-values * 1.5) + np.maximum(values, 1.5))
     assert fn(values, 1.5) == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("make", "x", "expected"),
+    [
+        (sympy.log, -1.0, math.nan),
+        (sympy.log, 0.0, -math.inf),
+        (lambda x: sympy.log(x, 10), -1.0, math.nan),
+        (sympy.sqrt, -1.0, math.nan),
+        (sympy.acos, 2.0, math.nan),
+        (sympy.exp, 1e4, math.inf),
+        (sympy.log, math.e, 1.0),
+        (lambda x: sympy.log(x, 10), 0.0, -math.inf),
+    ],
+)
+def test_generated_math_follows_ieee(make: Any, x: float, expected: float) -> None:
+    """Generated scalar code gives nan / inf like numpy and JS, not exceptions."""
+    from mxlpy.meta.sympy_tools import compile_fn
+
+    s = sympy.Symbol("x")
+    fn = compile_fn(make(s), ["x"], name="f")
+    out = fn(x)
+    if math.isnan(expected):
+        assert math.isnan(out)
+    else:
+        assert out == pytest.approx(expected, rel=1e-12)
