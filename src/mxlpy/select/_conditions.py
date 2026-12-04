@@ -715,7 +715,7 @@ def _check(
     conditions: Sequence[str],
     *,
     p0: Mapping[str, float | Distribution],
-    candidates: Sequence[str],
+    varying: Sequence[str],
     reference: str,
     regularisation: str,
     lambdas: Sequence[float] | int,
@@ -734,14 +734,14 @@ def _check(
     if reference not in conditions:
         msg = f"Reference {reference!r} isn't one of the conditions {list(conditions)}"
         raise ValueError(msg)
-    if not candidates:
-        msg = "No candidate parameters"
+    if not varying:
+        msg = "No varying parameters"
         raise ValueError(msg)
-    if len(set(candidates)) != len(candidates):
-        msg = "Candidates have to be unique"
+    if len(set(varying)) != len(varying):
+        msg = "Varying parameters have to be unique"
         raise ValueError(msg)
-    if unknown := sorted(set(candidates) - set(p0)):
-        msg = f"Candidates have to be estimated (in p0): {unknown}"
+    if unknown := sorted(set(varying) - set(p0)):
+        msg = f"Varying parameters have to be estimated (in p0): {unknown}"
         raise ValueError(msg)
     if regularisation not in _REGULARISATIONS:
         msg = (
@@ -786,9 +786,9 @@ def _check_parts(
     model: AnyModel,
     parts: Sequence[Part],
     p0: Mapping[str, float | Distribution],
-    candidates: Sequence[str],
+    varying: Sequence[str],
 ) -> None:
-    """Raise for non-likelihood losses, unknown names and conflicting candidates."""
+    """Raise for non-likelihood losses, unknown names and conflicting varying parameters."""
     for part in parts:
         if not _is_likelihood(part.loss_fn):
             msg = f"Selecting condition-specific parameters needs a likelihood loss like fit.GaussianNll(noise), not the one of condition {part.name!r}"
@@ -801,19 +801,19 @@ def _check_parts(
             f"nor condition-specific names: {unknown}"
         )
         raise ValueError(msg)
-    if not_model := sorted(set(candidates) - set(p_names) - set(v_names)):
-        msg = f"Candidates have to be parameters or initial values of the model, not {not_model}"
+    if not_model := sorted(set(varying) - set(p_names) - set(v_names)):
+        msg = f"Varying parameters have to be parameters or initial values of the model, not {not_model}"
         raise ValueError(msg)
     check_estimable(parts, list(p0))
     for part in parts:
-        if renamed := sorted(set(candidates) & set(part.local)):
+        if renamed := sorted(set(varying) & set(part.local)):
             msg = (
                 f"Condition {part.name!r} already estimates {renamed} condition-"
-                "specifically (local), so they can't be candidates"
+                "specifically (local), so they can't vary"
             )
             raise ValueError(msg)
-        if fixed := sorted(set(candidates) & set(part.parameters)):
-            msg = f"Condition {part.name!r} sets {fixed}, so they can't be candidates"
+        if fixed := sorted(set(varying) & set(part.parameters)):
+            msg = f"Condition {part.name!r} sets {fixed}, so they can't vary"
             raise ValueError(msg)
 
 
@@ -942,7 +942,7 @@ def condition_specific(
     model: AnyModel,
     data: Data,
     p0: Mapping[str, float | Distribution],
-    candidates: Sequence[str],
+    varying: Sequence[str],
     *,
     loss_fn: LossFn | None = None,
     reference: str | None = None,
@@ -1001,17 +1001,17 @@ def condition_specific(
         course, or a protocol time course with a `protocol`. Condition
         `parameters` model differences known beforehand (e.g. a knock-out
         with a rate constant of 0), `local` names estimated separately in a
-        condition (these can't be candidates). A condition's `noise` gives
+        condition (these can't vary). A condition's `noise` gives
         its loss
     p0
         Estimated parameters (and initial values) with their start value or
         the distribution random starts are drawn from (starting from the
         model's value), shared by all conditions unless a condition sets or
         renames them. Includes the condition-specific names of `local`
-    candidates
+    varying
         Parameters (or initial values) of `p0` allowed to differ between
-        conditions, with positive values. A candidate can't be set
-        (`parameters`) or renamed (`local`) by any condition
+        conditions, with positive values. They can't be set (`parameters`)
+        or renamed (`local`) by any condition
     loss_fn
         A likelihood loss, e.g. `fit.GaussianNll(noise)`, for conditions
         without a `noise`
@@ -1087,7 +1087,7 @@ def condition_specific(
         ...     model,
         ...     {"wt": df_wt, "mut": fit.Condition(df_mut, parameters={"I": 0.0})},
         ...     p0={"k1": 1.0, "k2": 0.5},
-        ...     candidates=["k1", "k2"],
+        ...     varying=["k1", "k2"],
         ...     loss_fn=fit.GaussianNll(0.05),
         ... )
         >>> res.selected
@@ -1102,7 +1102,7 @@ def condition_specific(
         _check(
             names,
             p0=p0,
-            candidates=candidates,
+            varying=varying,
             reference=reference,
             regularisation=regularisation,
             lambdas=lambdas,
@@ -1115,7 +1115,7 @@ def condition_specific(
             bounds=bounds,
             transform=transform,
         )
-        _check_parts(model, parts, p0, candidates)
+        _check_parts(model, parts, p0, varying)
 
         # The reference first, so it leads every structure's first group
         parts.sort(key=lambda p: p.name != reference)
@@ -1132,11 +1132,11 @@ def condition_specific(
         theta = _nominal(model, p0, parts, parts[0].y0)
         bounds = {} if bounds is None else dict(bounds)
         starts = [theta, *_random_starts(p0, theta, bounds, n_starts, seed)]
-        if bad := sorted({k for st in starts for k in candidates if not st[k] > 0}):
-            msg = f"Fold-changes need positive values of the candidates, not of {bad} (start values or random starts)"
+        if bad := sorted({k for st in starts for k in varying if not st[k] > 0}):
+            msg = f"Fold-changes need positive values of the varying parameters, not of {bad} (start values or random starts)"
             raise ValueError(msg)
 
-        candidate_list = list(candidates)
+        candidate_list = list(varying)
         detector = _Detector(
             regularisation=regularisation,
             candidates=candidate_list,

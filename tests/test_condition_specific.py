@@ -349,9 +349,9 @@ def test_plot(result: select.ConditionSpecific) -> None:
     ("kwargs", "match"),
     [
         ({"reference": "nope"}, "Reference"),
-        ({"candidates": []}, "No candidate"),
-        ({"candidates": ["k1", "k1"]}, "unique"),
-        ({"candidates": ["kx"]}, "in p0"),
+        ({"varying": []}, "No varying"),
+        ({"varying": ["k1", "k1"]}, "unique"),
+        ({"varying": ["kx"]}, "in p0"),
         ({"p0": {"k1": -1.0, "k2": 1.0, "k3": 1.0}}, "positive values"),
         ({"regularisation": "lasso"}, "Unknown regularisation"),
         ({"criterion": "aicx"}, "Unknown criterion"),
@@ -374,7 +374,7 @@ def test_checks(conditions: dict[str, pd.DataFrame], kwargs, match: str) -> None
         "model": _chain(),
         "data": conditions,
         "p0": P0,
-        "candidates": CANDIDATES,
+        "varying": CANDIDATES,
         "loss_fn": NLL,
     } | kwargs
     with pytest.raises(ValueError, match=match):
@@ -406,7 +406,7 @@ def test_needs_two_conditions(conditions: dict[str, pd.DataFrame]) -> None:
         ({"parameters": {"k3": 1.0}}, P0, "sets"),
     ],
 )
-def test_candidates_cant_be_set_or_renamed(
+def test_varying_cant_be_set_or_renamed(
     conditions: dict[str, pd.DataFrame],
     condition: dict[str, Any],
     p0: dict[str, float],
@@ -420,7 +420,7 @@ def test_candidates_cant_be_set_or_renamed(
         select.condition_specific(_chain(), data, p0, CANDIDATES, loss_fn=NLL)
 
 
-def test_candidates_have_to_be_model_names(
+def test_varying_have_to_be_model_names(
     conditions: dict[str, pd.DataFrame],
 ) -> None:
     data = {
