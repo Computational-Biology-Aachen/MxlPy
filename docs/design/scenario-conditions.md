@@ -10,8 +10,7 @@ devil's-advocate review.
 ## Decisions
 
 - **Scope.** Ensemble and carousel fits (carousel wraps the ensemble functions), `identify.Prediction(scenario=...)`
-  and the fitting lab. Augmented fits keep raising `NotImplementedError` (their per-data-set h(0) parameters and the
-  scaling of the blocks along the mechanistic trajectory don't follow scenario chains); TODO.md stays partial.
+  and the fitting lab. Augmented fits followed in #290 (see "Augmented fits" below).
 - **A. `Condition(parameters=..., scenario=...)` is allowed** (`y0` / `protocol` stay forbidden). The parameters are
   set in the model the condition is simulated on before the scenario's root edits and values. The scenario may not
   set or edit them anywhere in its `from` chain (its own and every ancestor's values, `pre` runs' `set` and protocol
@@ -62,7 +61,7 @@ devil's-advocate review.
    returns.
 6. *`Fit.model` of a scenario member is ambiguous.* The unedited member with its fitted values, documented on the
    ensemble functions.
-7. *Augmented fits.* Deferred; TODO.md stays partial.
+7. *Augmented fits.* Deferred at the time, done in #290 (below).
 8. *Runner inconsistency.* `analysis.execute` uses Native by default, fits use the fit's runner (ADR 0015 point 3);
    accepted by an earlier user decision.
 
@@ -77,3 +76,67 @@ devil's-advocate review.
 - Every time of a prediction band is checked against the scenario's output window, not only the prediction's own.
 - The diagnose step reports "done" (`passed=None`), not "failed", when hidden states are skipped for scenarios.
 - `Prediction.overridden` keeps its pre-existing meaning (its own parameters and y0) and is used again.
+
+## Augmented fits (#290, 2026-12-04)
+
+User grill 2026-12-04, then an independent devil's-advocate review.
+
+- **F. h(0) per chain root.** With `fit_h0`, data sets whose scenarios share a chain root share one `{h}_0_{root.name}`
+  per hidden state, an `InitialAssignment` the executor evaluates where every chain starts
+  (`model.get_initial_conditions()`); a `from` child continues with the hidden states its prefix ended with. Data sets
+  without a scenario keep `{h}_0_{data set}`. Roots are grouped by object identity (`Scenario` is `eq=False`); two
+  different roots with one name, or a root named like a plain data set, raise. Rejected: h(0) per data set (a child
+  would replay its parent's prefix with another h(0): two hidden trajectories for one experiment) and per recorded run
+  (resets the carried state, which no scenario op does). With exactly one h(0) group, it is written into `.model`'s
+  block `h0` (generalises the single-data-set rule).
+- **G. Hidden states set by a scenario.** With `fit_h0`, a chain that sets or edits a hidden state (`initial`, `pre`
+  `set`, protocol steps, root edits) raises (`_check_overlap`, as for fitted names); without `fit_h0` it may. Reads
+  (`init.<h>` in expressions) are fine: their derivatives are carried. Every scenario data set is also checked against
+  all fitted names up front (`p0`, weights, h(0), condition-specific names), not only per stage.
+- **H. Scales** come from the scenario executor's recorded run at the data's times (prefix, `pre`, root edits,
+  condition parameters, readouts zeroed), like the plain path's run at the data's times and what the residual sees.
+- **I. Kinds and protocols.** Both `augmented_time_course` and `augmented_protocol_time_course` take timeCourse and
+  protocol scenarios (no `residual_fn` bakes in a kind, unlike decision D). `protocol=` covers only data sets without
+  a scenario: a protocol mapped to a scenario data set, or one left unused, raises; the "some data sets have a
+  protocol" check counts only plain data sets.
+- **J. `AugmentedFit.models[name]`** is the unedited member (condition parameters, fitted values, h(0) parameters),
+  like D; root edits are applied to each stage's own copy of the part (`apply_edits` after the h(0) parameters were
+  added). Scale and result simulations of scenario data sets use the fit's runner with `integrator=` swapped in.
+
+### Devil's-advocate points and their resolution
+
+1. *The prefix cache key ignores the weights* (confirmed, blocking). `_conditions._key` held
+   `get_parameter_values()`, not the weights, so a `from` prefix with hidden states was reused after the weights
+   changed: stale residuals and gradients. The key now holds `get_addressable_values()` (parameters + weights). This
+   also affected identify / select fits of models with hidden states. Regression test fails without the fix.
+2. *`fit._problem._edited` rebuilds from the problem's model and would drop the per-part h(0) parameters*
+   (confirmed). Augmented fits don't use it: each stage applies the root edits to its copy of the part's model.
+3. *Identity grouping is fragile under copies.* Kept: `Scenario` has no value equality, a pickle round trip of the
+   conditions (`lab.resume`) keeps shared roots shared, and two different roots named alike raise instead of
+   silently splitting a group.
+4. *h(0) is unidentifiable after a steady-state `pre` run.* True, as for a plain data set whose hidden states relax
+   fast: its gradient is ~0 and the fit leaves it at its start. Not rejected; no estimability check covers h(0) today.
+5. *Leave-one-condition-out in #267.* Root-shared h(0) is the contract #267 inherits: a held-out child keeps the
+   h(0) fitted from its root's other data sets; holding out a whole root group leaves its h(0) at the block's `h0`.
+   #267 decides its folds.
+6. *Sensitivities w.r.t. a root h(0) through a prefix.* Tested against central differences (rel. error < 1e-4).
+7. *Scale init on the output clock.* Times are output times as in the residual; scales are RMS values, so the clock
+   doesn't enter them.
+8. *Prefix cache size.* With weights in the key every objective evaluation is a new key; the cache still serves
+   data sets sharing a prefix within one evaluation, which is its purpose. Unchanged (LRU of 64).
+
+### Implementation review (2026-12-04), resolved
+
+- The scenario checks ran after the block scaling (a scenario setting `k` was simulated first): they now run before
+  it, against `p0` and the weights (h(0) parameters don't exist in the scenario's model, so they can't be set by it).
+  Root edits that can't be applied to the augmented model (e.g. `clampVariable` of a block input) raise there, naming
+  the condition and the scenario.
+- With `fit_h0`, adding the h(0) parameter to each data set's copy gave the data sets of one chain different
+  structures, so they didn't share the cached prefix: each chain root now gets one model with its h(0) parameters,
+  which its data sets copy (plain data sets keep theirs per data set, after their condition's `y0`).
+- `analysis._conditions.check_hidden_states` (next to `check_parameters`) instead of calling `_check_overlap`;
+  `_augmented._with_root_edits` instead of a second `_edited`; `integrator=` with a runner that isn't a dataclass with
+  an `integrator` field raises a `TypeError` that says so.
+- Tests added for root edits, `pre` runs and protocol scenarios with real steps (results equal the scenarios' runs
+  of the unedited `models[name]` with the edits applied), the shared structure of a chain, two h(0) groups, the
+  integrator swap and the check order.

@@ -182,11 +182,6 @@ def run(state: LabState) -> StepResult:
     augmented: dict[int, fit.AugmentedFit] = {}
     chosen: int | None = None
     max_hidden = config.max_hidden
-    if any(c.scenario is not None for c in conditions.values()):
-        messages = [
-            "Hidden states skipped: augmented fits don't take scenario conditions yet"
-        ]
-        max_hidden = 0
     for n in range(1, max_hidden + 1):
         model = deepcopy(current.model)
         model.add_hidden_states(
@@ -328,7 +323,7 @@ def run(state: LabState) -> StepResult:
                 )
     return StepResult(
         step="diagnose",
-        # None ("done") if hidden states were skipped, which isn't a failure
+        # None ("done") without hidden states (max_hidden=0), which isn't a failure
         passed=(
             None
             if max_hidden == 0
