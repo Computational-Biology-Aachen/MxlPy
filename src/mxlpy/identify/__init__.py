@@ -16,7 +16,7 @@
   calibrated model
 - `profile_likelihood_2d`: joint confidence regions of two parameters, or a
   parameter and a prediction
-- `profile_wise_prediction` (planned, #264): prediction sets from the union
+- `profile_wise_prediction`: prediction sets from the union
   of bivariate profile-wise confidence sets
 """
 

@@ -2751,7 +2751,9 @@ def confidence_sets(
 
     One panel per parameter pair; each round's boundary points
     (`ProfileWisePrediction.parameter_set`) are drawn in its own color, so
-    the shrinkage after each experiment is visible.
+    the shrinkage after each experiment is visible. Open points (their
+    slice stopped before the boundary) are hollow; a pair a round doesn't
+    have is left out of that round.
 
     Parameters
     ----------
@@ -2766,16 +2768,55 @@ def confidence_sets(
         Figure and Axes objects.
 
     """
+    if labels is None:
+        labels = [f"round {i}" for i in range(len(sets))]
+    elif len(labels) != len(sets):
+        msg = f"Got {len(labels)} labels for {len(sets)} sets"
+        raise ValueError(msg)
     pairs = sorted({pair for s in sets for pair in s.per_pair})
+    if not pairs:
+        msg = "No parameter pairs to plot"
+        raise ValueError(msg)
+    ncols = min(len(pairs), 3)
     fig, axs = _default_fig_axs(
-        ncols=min(len(pairs), 3),
+        ncols=ncols,
         nrows=-(-len(pairs) // 3),
         figsize=None,
         grid=True,
         sharex=False,
         sharey=False,
     )
-    todo(264, fig, axs, labels)
+    flat = list(axs)
+    for ax, (x, y) in zip(flat, pairs, strict=False):
+        for i, (s, label) in enumerate(zip(sets, labels, strict=True)):
+            ps = s.parameter_set
+            if (x, y) not in s.per_pair or ps.empty:
+                continue
+            mine = ps[[p == (x, y) for p in ps["pair"]]]
+            is_open = mine["open"].to_numpy(dtype=bool)
+            color = f"C{i % 10}"
+            ax.scatter(
+                mine.loc[~is_open, x],
+                mine.loc[~is_open, y],
+                color=color,
+                s=12,
+                label=label,
+            )
+            if is_open.any():
+                ax.scatter(
+                    mine.loc[is_open, x],
+                    mine.loc[is_open, y],
+                    facecolors="none",
+                    edgecolors=color,
+                    s=12,
+                    label=f"{label} (open)",
+                )
+        ax.set_xlabel(x)
+        ax.set_ylabel(y)
+        ax.legend(fontsize="small")
+    for ax in flat[len(pairs) :]:
+        ax.set_visible(False)
+    return fig, axs
 
 
 def adequacy(
