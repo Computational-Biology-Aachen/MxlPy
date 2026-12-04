@@ -37,7 +37,6 @@ def test_todo_and_planned_markers() -> None:
 @pytest.mark.parametrize(
     ("call", "issue"),
     [
-        (lambda: select.posterior_probabilities({}), 265),
         (lambda: select.CorrectionLibrary().names(), 267),
         (lambda: design.Free(1.0, (0.0, 2.0)).size, 270),
     ],
