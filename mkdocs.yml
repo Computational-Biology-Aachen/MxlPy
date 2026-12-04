@@ -38,6 +38,7 @@ nav:
       - Prediction uncertainty: prediction-uncertainty.ipynb
       - Model selection: model-selection.ipynb
       - Condition-specific parameters: condition-specific-parameters.ipynb
+      - Optimal experimental design: optimal-experimental-design.ipynb
       - Fitting lab: fitting-lab.ipynb
       - Symbolic: symbolic.ipynb
       - Integrator configuration: integrators.ipynb
