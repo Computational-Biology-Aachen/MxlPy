@@ -21,6 +21,7 @@ import pandas as pd
 from scipy import stats
 from wadler_lindig import pformat
 
+from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit._gradient import GradientResidual
 from mxlpy.fit._problem import _Problem, setup_problem
@@ -103,6 +104,9 @@ class AdaptiveMetropolis:
         space, i.e. relative for log-sampled parameters)
     epsilon
         Regularisation added to the diagonal of the adapted covariance
+    initial_covariance
+        Covariance of the initial proposal (sampling space) instead of
+        `initial_scale`; `fit.smc` sets the particle covariance (planned, #265)
 
     """
 
@@ -110,6 +114,7 @@ class AdaptiveMetropolis:
     adaptation_interval: int = 100
     initial_scale: float = 0.1
     epsilon: float = 1e-10
+    initial_covariance: Array | None = None
 
     def __call__(
         self,
@@ -121,6 +126,8 @@ class AdaptiveMetropolis:
         """Run one chain."""
         n_warmup = n_samples if self.n_warmup is None else self.n_warmup
         dim = len(z0)
+        if self.initial_covariance is not None:
+            todo(265, self.initial_covariance)
         cov = np.eye(dim) * self.initial_scale**2
         chol = np.linalg.cholesky(cov)
 

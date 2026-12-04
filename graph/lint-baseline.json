@@ -111,10 +111,6 @@
    "Hashable",
    "str"
   ],
-  "level": [
-   "_Level",
-   "float"
-  ],
   "mechanism": [
    "Mechanism",
    "Mechanism|MechanismLike"
@@ -350,7 +346,7 @@
  "return-types": {
   "adequacy": [
    "Adequacy",
-   "tuple[Figure,Axes]"
+   "FigAxs"
   ],
   "identifiability_test": [
    "FigAxs",

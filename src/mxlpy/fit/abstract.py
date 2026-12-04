@@ -8,7 +8,7 @@ import logging
 import math
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Generic, Protocol
 
@@ -38,6 +38,7 @@ __all__ = [
     "MixedSettings",
     "Posterior",
     "PostprocessFn",
+    "Setting",
 ]
 
 
@@ -100,8 +101,34 @@ class FitResidual(Protocol):
         ...
 
 
+@dataclass(frozen=True, eq=False, kw_only=True)
+class Setting:
+    """The experimental setting of a measurement, without its data.
+
+    Base of `fit.Condition` (a setting with data) and `design.Candidate` (a
+    planned experiment). The fields are described in `fit.Condition`.
+    """
+
+    y0: Mapping[str, float] | None = None
+    protocol: pd.DataFrame | None = None
+    parameters: Mapping[str, float] | None = None
+    local: Mapping[str, str] | None = None
+    noise: NoiseLike | None = None
+    scenario: Scenario | None = None
+
+    @property
+    def overridden(self) -> set[str]:
+        """Model names whose values the setting sets or renames."""
+        out = set(self.parameters or {}) | set(self.local or {})
+        if self.scenario is not None:
+            from mxlpy.analysis._conditions import overridden  # noqa: PLC0415
+
+            out |= overridden(self.scenario)
+        return out
+
+
 @dataclass(frozen=True, eq=False)
-class Condition:
+class Condition(Setting):
     """One data set and the experimental condition it was measured in.
 
     Functions fitting several data sets at once take a mapping of names to
@@ -152,13 +179,6 @@ class Condition:
     """
 
     data: pd.Series | pd.DataFrame
-    _: KW_ONLY
-    y0: Mapping[str, float] | None = None
-    protocol: pd.DataFrame | None = None
-    parameters: Mapping[str, float] | None = None
-    local: Mapping[str, str] | None = None
-    noise: NoiseLike | None = None
-    scenario: Scenario | None = None
 
     def __post_init__(self) -> None:
         """Check a scenario against the other settings and the data."""
@@ -188,16 +208,6 @@ class Condition:
             msg = "Pass loss_fn, or a noise for every condition"
             raise ValueError(msg)
         return loss_fn
-
-    @property
-    def overridden(self) -> set[str]:
-        """Model names whose values the condition sets or renames."""
-        out = set(self.parameters or {}) | set(self.local or {})
-        if self.scenario is not None:
-            from mxlpy.analysis._conditions import overridden  # noqa: PLC0415
-
-            out |= overridden(self.scenario)
-        return out
 
 
 def _check_scenario(

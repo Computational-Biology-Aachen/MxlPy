@@ -20,6 +20,7 @@ forward_sensitivities:
     - runners.SensitivityRunner.time_course_sensitivities
   requirers:
     - identify.fisher_information
+    - design.optimise
 
 adjoint_gradient:
   description: Vector-Jacobian products (pullbacks) of time courses and steady states w.r.t. parameters
@@ -27,16 +28,23 @@ adjoint_gradient:
     - adjoint_sensitivities.time_course_pullback
     - adjoint_sensitivities.steady_state_pullback
     - runners.SensitivityRunner.time_course_pullback
+  requirers:
+    - design.train_policy
 
 discrete_adjoint:
   description: Exact discrete adjoint through the Native solvers (pullbacks consistent with the integrator's steps)
   issue: 256
+  requirers:
+    - design.Pce
+    - design.train_policy
 
 second_order_sensitivities:
   description: Mixed second derivatives d²y/dθ dd (criterion gradients w.r.t. inputs and initial values)
 
 sensitivity_time_derivative:
   description: dS/dt from the sensitivity right-hand side (J S + ∂f/∂θ), exact gradients w.r.t. sampling times
+  providers:
+    - design.optimise
 
 prediction_jacobian:
   description: Jacobian of predictions w.r.t. estimated parameters for given conditions
@@ -45,12 +53,23 @@ prediction_jacobian:
   requirers:
     - identify.fisher_information
     - identify.prediction_band
+    - design.information
 
 data_free_prediction_rows:
   description: Prediction Jacobian rows for experiments that have no data yet (candidates)
+  providers:
+    - design.information
+  requirers:
+    - design.discriminate
+    - design.CorrectionDetection
+    - design.optimise
 
 weight_sensitivities:
   description: Prediction Jacobians w.r.t. correction / hidden-state weights (augmented models), not only parameters
+  providers:
+    - design.information
+  requirers:
+    - design.CorrectionDetection
 
 loss_gradient:
   description: Gradient of a fit's loss w.r.t. the estimated parameters
@@ -66,34 +85,49 @@ noise_model:
   requirers:
     - fit.mcmc
     - identify.fisher_information
+    - fit.smc
+    - select.adequacy
 
 data_free_noise_weights:
   description: Noise weights and dσ/dy evaluated on predictions without data (variance term of the Gaussian FIM)
   providers:
     - fit.Noise.d_sigma
     - fit.Noise.fisher_weights
+  requirers:
+    - design.information
 
 multi_condition_fit:
   description: Fits and likelihoods over several data sets / experimental conditions
   providers:
     - fit.Condition
     - fit.abstract.as_conditions
+  requirers:
+    - fit.smc
+    - select.adequacy
 
 constrained_fit:
   description: Refit under equality constraints on parameters or predictions (profiles, likelihood regions)
   providers:
     - fit._problem._Problem.fit_constrained
+  requirers:
+    - design.RobustMaxMin
+    - identify.profile_wise_prediction
 
 fisher_information:
   description: Observed / expected Fisher information and asymptotic covariance of fitted parameters
   providers:
     - identify.fisher_information
+  requirers:
+    - design.batch
+    - design.SigmaPoints
 
 prior_precision:
   description: Prior information as precision added to the Fisher information (posterior precision)
   providers:
     - identify.fisher_information
     - fit.penalties.PriorPenalty.jacobian
+  requirers:
+    - design.batch
 
 # --- Bayesian inference --------------------------------------------------------------------
 
@@ -102,21 +136,44 @@ posterior_samples:
   providers:
     - fit.mcmc
     - fit.Posterior
+    - fit.smc
+  requirers:
+    - design.Expected
+    - design.Eig
+    - design.ModelEig
+    - design.PredictiveDivergence
+    - design.Pce
 
 model_evidence:
   description: Marginal likelihood log p(data | model) with a standard error
+  providers:
+    - fit.SmcResult
+    - fit.smc
+  requirers:
+    - select.posterior_probabilities
+    - select.log_bayes_factor
 
 sequential_update:
   description: Update a posterior with a new experiment without starting over (data tempering)
+  providers:
+    - fit.SmcResult
 
 model_weights:
   description: Relative support of rival models (Akaike weights from information criteria)
   providers:
     - select.model_weights
     - select.compare
+  requirers:
+    - design.information
+    - design.DiscriminationCriterion
+    - design.discriminate
 
 posterior_model_probabilities:
   description: Posterior probabilities of rival models from their evidence
+  providers:
+    - select.posterior_probabilities
+  requirers:
+    - design.ModelEig
 
 # --- Identifiability and profiles -------------------------------------------------------------
 
@@ -124,17 +181,25 @@ profile_likelihood:
   description: Profile likelihood of parameters and its confidence intervals
   providers:
     - identify.profile_likelihood
+  requirers:
+    - select.adequacy
 
 prediction_profile:
   description: Profile likelihood of predictions (prediction / validation profiles, bands)
   providers:
     - identify.prediction_profile
     - identify.prediction_band
+  requirers:
+    - design.PredictionWidth
+    - design.ExpectedShrinkage
 
 profile_2d:
   description: Two-dimensional profiles of parameter pairs or a parameter against a prediction
   providers:
     - identify.profile_likelihood_2d
+  requirers:
+    - design.ExpectedShrinkage
+    - identify.profile_wise_prediction
 
 # --- Augmented models and adequacy ---------------------------------------------------------------
 
@@ -144,6 +209,10 @@ augmented_ode:
     - _terms.TermsMixin.add_term
     - _hidden_states.HiddenStatesMixin.add_hidden_states
     - fit.augmented_time_course
+  requirers:
+    - select.adequacy
+    - select.propose_mechanisms
+    - design.CorrectionDetection
 
 residual_diagnostics:
   description: Residual whiteness / runs tests, χ² goodness of fit and σ estimates
@@ -151,6 +220,8 @@ residual_diagnostics:
     - fit.check_residuals
     - fit.chi2_test
     - fit.estimate_sigma
+  requirers:
+    - select.adequacy
 
 # --- Infrastructure -------------------------------------------------------------------------------
 
@@ -159,11 +230,21 @@ parallel_map:
   providers:
     - parallel.parallelise
     - parallel.Cache
+  requirers:
+    - design.information
+    - design.PredictionWidth
+    - design.ExpectedShrinkage
+    - identify.profile_wise_prediction
+    - fit.smc
+    - design.Eig
+    - design.train_policy
 
 input_functions:
   description: Parameterised time-dependent inputs whose parameters can be estimated or designed
   providers:
     - fns_input.multi_step
+  requirers:
+    - design.Free
 
 shared_prefix_execution:
   description: Run declarative analyses (mxl-schemas) with explicit shared prefixes (`from`) executed once for all scenarios / conditions continuing from them
@@ -175,30 +256,56 @@ shared_prefix_execution:
 
 candidate_experiments:
   description: Experiments described like fit.Condition but without data (observables, times, costs)
+  providers:
+    - design.Candidate
 
 design_criterion:
   description: Common scoring interface of designs, used by every selection routine (local, robust, Bayesian, discrimination)
+  providers:
+    - design.DesignCriterion
 
 design_selection:
   description: Choose the next experiment or a batch under a budget (greedy, exchange, brute force)
+  providers:
+    - design.batch
+    - design.next_experiment
 
 discrimination_design:
   description: Designs that separate rival models
+  providers:
+    - design.DiscriminationCriterion
+    - design.discriminate
 
 expected_criterion:
   description: Criteria averaged or bounded over parameter uncertainty (samples, sigma points)
+  providers:
+    - design.Expected
 
 eig_estimation:
   description: Monte-Carlo estimates of the expected information gain with standard errors
+  providers:
+    - design.Eig
+    - design.ModelEig
 
 model_adequacy:
   description: Decide whether the observed states are sufficient (Markov) and which correction type the data demand
+  providers:
+    - select.adequacy
+  requirers:
+    - select.propose_mechanisms
 
 mechanism_proposals:
   description: Turn a learned correction into readable candidate mechanisms
+  providers:
+    - select.propose_mechanisms
 
 continuous_design:
   description: Optimise sampling times, input parameters and initial values continuously
+  providers:
+    - design.optimise
 
 stochastic_gradient_eig:
   description: Stochastic-gradient optimisation of EIG bounds and amortised adaptive design policies
+  providers:
+    - design.Pce
+    - design.train_policy

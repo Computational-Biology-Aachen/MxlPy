@@ -16,6 +16,8 @@
   calibrated model
 - `profile_likelihood_2d`: joint confidence regions of two parameters, or a
   parameter and a prediction
+- `profile_wise_prediction` (planned, #264): prediction sets from the union
+  of bivariate profile-wise confidence sets
 """
 
 from __future__ import annotations
@@ -38,6 +40,10 @@ from mxlpy.identify._profile import (
     profile_likelihood,
 )
 from mxlpy.identify._profile2d import ProfileLikelihood2D, profile_likelihood_2d
+from mxlpy.identify._profile_wise import (
+    ProfileWisePrediction,
+    profile_wise_prediction,
+)
 from mxlpy.identify._pulling import (
     IdentifiabilityTest,
     PullingRound,
@@ -60,6 +66,7 @@ __all__ = [
     "Profile",
     "ProfileLikelihood",
     "ProfileLikelihood2D",
+    "ProfileWisePrediction",
     "PullingRound",
     "RelatedParameters",
     "SideStatus",
@@ -70,6 +77,7 @@ __all__ = [
     "prediction_profile",
     "profile_likelihood",
     "profile_likelihood_2d",
+    "profile_wise_prediction",
     "related_parameters",
     "validation_profile",
 ]

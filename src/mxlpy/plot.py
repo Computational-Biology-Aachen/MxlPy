@@ -45,6 +45,7 @@ from matplotlib.patches import Patch, Rectangle
 from mpl_toolkits.mplot3d import Axes3D
 from wadler_lindig import pformat
 
+from mxlpy._planned import todo
 from mxlpy.label_map import LabelMapper
 from mxlpy.types import Derived
 
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
 
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy.compare import TrajectorySimilarity
+    from mxlpy.design import Design
     from mxlpy.fit import AugmentedFit
     from mxlpy.identify import (
         IdentifiabilityTest,
@@ -63,10 +65,16 @@ if TYPE_CHECKING:
         PredictionProfile,
         ProfileLikelihood,
         ProfileLikelihood2D,
+        ProfileWisePrediction,
         ValidationProfile,
     )
     from mxlpy.linear_label_map import LinearLabelMapper
-    from mxlpy.select import ConditionSpecific, InformationCriterion, Selection
+    from mxlpy.select import (
+        Adequacy,
+        ConditionSpecific,
+        InformationCriterion,
+        Selection,
+    )
     from mxlpy.simulation import OdeSimulation, Simulation
     from mxlpy.types import Array, ArrayLike
 
@@ -79,13 +87,16 @@ __all__ = [
     "Linestyle",
     "RGB",
     "RGBA",
+    "adequacy",
     "add_grid",
     "bars",
     "bars_autogrouped",
     "bars_grouped",
     "condition_specific_path",
     "context",
+    "confidence_sets",
     "correction",
+    "design_scores",
     "flux_contributions",
     "grid_labels",
     "grid_layout",
@@ -2644,3 +2655,107 @@ def network(
     nx.draw_networkx_labels(G, pos, labels=labels, ax=ax)
 
     return fig, ax
+
+
+##########################################################################
+# Experimental design (planned)
+##########################################################################
+
+
+def design_scores(
+    design: Design,
+    *,
+    ax: Axes | None = None,
+    grid: bool = True,
+) -> FigAx:
+    """Plot criterion value, gain and cost per candidate of a design.
+
+    One horizontal bar per candidate (best at the top) shows its gain, the
+    chosen and scheduled candidates are highlighted and the cost is
+    annotated; stochastic criteria get their Monte Carlo standard error as
+    error bars.
+
+    Parameters
+    ----------
+    design
+        Result of `design.next_experiment` / `batch` / `discriminate`
+    ax
+        Axes to draw on, a new figure by default
+    grid
+        Whether to add a grid
+
+    Returns
+    -------
+    FigAx
+        Figure and Axes objects.
+
+    """
+    fig, ax = _default_fig_ax(ax=ax, grid=grid)
+    todo(260, fig, ax, design.table)
+
+
+def confidence_sets(
+    sets: Sequence[ProfileWisePrediction],
+    *,
+    labels: Sequence[str] | None = None,
+) -> FigAxs:
+    """Plot pairwise confidence-set boundaries, overlaid per design round.
+
+    One panel per parameter pair; each round's boundary points
+    (`ProfileWisePrediction.parameter_set`) are drawn in its own color, so
+    the shrinkage after each experiment is visible.
+
+    Parameters
+    ----------
+    sets
+        Profile-wise prediction sets, one per design round
+    labels
+        Legend label per round (default `round 0`, `round 1`, ...)
+
+    Returns
+    -------
+    FigAxs
+        Figure and Axes objects.
+
+    """
+    pairs = sorted({pair for s in sets for pair in s.per_pair})
+    fig, axs = _default_fig_axs(
+        ncols=min(len(pairs), 3),
+        nrows=-(-len(pairs) // 3),
+        figsize=None,
+        grid=True,
+        sharex=False,
+        sharey=False,
+    )
+    todo(264, fig, axs, labels)
+
+
+def adequacy(
+    adequacy: Adequacy,
+    *,
+    figsize: tuple[float, float] | None = None,
+) -> FigAxs:
+    """Plot an adequacy check: residual triggers, correction ranking and the best correction.
+
+    Parameters
+    ----------
+    adequacy
+        Result of `select.adequacy`
+    figsize
+        Size of the figure
+
+    Returns
+    -------
+    FigAxs
+        Figure and Axes objects.
+
+    """
+    fig, axs = _default_fig_axs(
+        ncols=3,
+        nrows=1,
+        figsize=figsize,
+        grid=True,
+        sharex=False,
+        sharey=False,
+    )
+    todo(267, fig, axs, adequacy.triggered, adequacy.table, adequacy.best)

@@ -21,6 +21,7 @@ import pandas as pd
 from scipy import stats
 
 from mxlpy import fit
+from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis._conditions import (
     check_condition,
@@ -338,6 +339,25 @@ class _Problem:
     standard_scale: bool
     callback: Callback | None = None
     _n_refits: int = field(default=0, init=False, repr=False)
+
+    @classmethod
+    def data_free(
+        cls,
+        model: AnyModel,
+        *,
+        runner: Any | None = None,
+        transform: Transform | None = None,
+    ) -> _Problem:
+        """A problem without data, for predictions and their Jacobians only.
+
+        Its single part has empty data and no loss; `predict` /
+        `prediction_jacobian` take every setting from the `Prediction`
+        (candidate experiments of `mxlpy.design`).
+        """
+        model = deepcopy(model)
+        runner = default_runner(model) if runner is None else runner
+        precompile(runner, model)
+        todo(260, model, runner, transform)
 
     @property
     def y0(self) -> dict[str, float] | None:

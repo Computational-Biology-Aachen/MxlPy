@@ -37,6 +37,8 @@ Examples
 
 from __future__ import annotations
 
+from mxlpy.select._adequacy import Adequacy, CorrectionLibrary, adequacy
+from mxlpy.select._bayes import log_bayes_factor, posterior_probabilities
 from mxlpy.select._conditions import (
     ConditionFit,
     ConditionSpecific,
@@ -55,24 +57,30 @@ from mxlpy.select._criteria import (
     lrt,
     model_weights,
 )
+from mxlpy.select._proposals import Proposals, RateLawLibrary, propose_mechanisms
 from mxlpy.select._select import CandidateFit, Method, Selection, compare, run
 from mxlpy.select._space import BASE, ModelSpace, Move, Switch, free_parameter
 
 __all__ = [
+    "Adequacy",
     "BASE",
     "CandidateFit",
     "ConditionFit",
     "ConditionSpecific",
+    "CorrectionLibrary",
     "Criterion",
     "InformationCriterion",
     "LikelihoodRatio",
     "Method",
     "ModelSpace",
     "Move",
+    "Proposals",
+    "RateLawLibrary",
     "Regularisation",
     "Selection",
     "Structure",
     "Switch",
+    "adequacy",
     "aic",
     "aicc",
     "bic",
@@ -80,7 +88,10 @@ __all__ = [
     "condition_specific",
     "free_parameter",
     "information_criterion",
+    "log_bayes_factor",
     "lrt",
     "model_weights",
+    "posterior_probabilities",
+    "propose_mechanisms",
     "run",
 ]

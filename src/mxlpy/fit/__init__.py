@@ -154,6 +154,7 @@ from ._mcmc import (
     mcmc,
 )
 from ._single import loss_gradient, protocol_time_course, steady_state, time_course
+from ._smc import SmcResult, smc
 from .abstract import (
     Condition,
     Data,
@@ -164,6 +165,7 @@ from .abstract import (
     JointFit,
     MixedSettings,
     Posterior,
+    Setting,
 )
 from .callbacks import Callback, FitEvent, JsonlCallback
 from .diagnostics import check_residuals, chi2_test, estimate_sigma
@@ -219,6 +221,8 @@ __all__: list[str] = [
     "Noise",
     "NoiseLike",
     "Residual",
+    "Setting",
+    "SmcResult",
     "augmented_protocol_time_course",
     "augmented_time_course",
     "carousel_protocol_time_course",
@@ -241,6 +245,7 @@ __all__: list[str] = [
     "loss_gradient",
     "mae",
     "mcmc",
+    "smc",
     "mean",
     "mean_absolute_percentage",
     "mean_squared",
