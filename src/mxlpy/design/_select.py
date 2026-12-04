@@ -26,6 +26,7 @@ from mxlpy.design._information import (
     _unique,
     information,
 )
+from mxlpy.design._robust import Expected, _at_sample
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -287,8 +288,9 @@ def batch(
             "" if budget is None else " within the budget"
         )
         raise ValueError(msg)
-    if isinstance(criterion, _discrimination()):
-        criterion._check_design(info, _merged(base, chosen))  # noqa: SLF001
+    inner, inner_info = _unwrapped(criterion, info)
+    if isinstance(inner, _discrimination()):
+        inner._check_design(inner_info, _merged(base, chosen))  # noqa: SLF001
     if len(chosen) < k:
         warnings.warn(
             f"Only {len(chosen)} of {k} experiments add information"
@@ -423,9 +425,8 @@ def _warn_missing_priors(
     info: CandidateInformation, criterion: DesignCriterion
 ) -> None:
     """Warn if a criterion uses the rivals' prior information and some have none."""
-    if not (
-        isinstance(criterion, _discrimination()) and criterion._uses_prior()  # noqa: SLF001
-    ):
+    inner, _ = _unwrapped(criterion, info)
+    if not (isinstance(inner, _discrimination()) and inner._uses_prior()):  # noqa: SLF001
         return
     weights = info.model_weights
     if missing := [
@@ -441,6 +442,19 @@ def _warn_missing_priors(
             "data they were fitted to",
             skip_file_prefixes=(_PACKAGE,),
         )
+
+
+def _unwrapped(
+    criterion: DesignCriterion, info: CandidateInformation
+) -> tuple[DesignCriterion, CandidateInformation]:
+    """The criterion an `Expected` wraps, with the view of the first joint sample.
+
+    Discrimination warnings and table columns of `Expected(...)` are those at
+    the first sample (with one sample per model: the only one).
+    """
+    if isinstance(criterion, Expected):
+        return criterion.criterion, _at_sample(info, 0)
+    return criterion, info
 
 
 def _discrimination() -> type[DiscriminationCriterion]:
@@ -890,8 +904,9 @@ def _design(
                 row["se"] = se
             else:
                 value = criterion.score(info, base.add(a))
-            if isinstance(criterion, _discrimination()):
-                row |= criterion._table_columns(info, base.add(a))  # noqa: SLF001
+            inner, inner_info = _unwrapped(criterion, info)
+            if isinstance(inner, _discrimination()):
+                row |= inner._table_columns(inner_info, base.add(a))  # noqa: SLF001
             gain = value - s_base
             row |= {
                 "score": value,

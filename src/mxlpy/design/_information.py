@@ -206,6 +206,16 @@ class CandidateInformation:
     _targets: dict[
         tuple[str, int, tuple[int, ...]], tuple[list[Prediction], pd.DataFrame]
     ] = field(default_factory=dict, repr=False)
+    # Per-sample views (`design._robust._at_sample`): model -> the row of the
+    # shared caches that holds this view's only sample of the model
+    _sample_rows: dict[str, int] = field(default_factory=dict, repr=False)
+
+    def _row(self, model_name: str, sample: int) -> int:
+        """Row of the caches holding `sample` of a model (translated in sample views)."""
+        return self._sample_rows.get(model_name, sample)
+
+    def _cache_key(self, key: _Key) -> _Key:
+        return (key[0], self._row(key[0], key[1]), key[2])
 
     def _model_name(self, model_name: str | None) -> str:
         """`model_name`, or the only model's name (raises for several)."""
@@ -248,9 +258,12 @@ class CandidateInformation:
         if key[2] in self.failed:
             msg = f"The simulation of candidate {key[2]!r} failed"
             raise _SimulationFailedError(msg)
-        if key not in self._predictions or (jacobian and key not in self._jacobians):
-            self._store(key, *self._compute(key, jacobian=jacobian))
-        return self._predictions[key], self._jacobians.get(key)
+        cached = self._cache_key(key)
+        if cached not in self._predictions or (
+            jacobian and cached not in self._jacobians
+        ):
+            self._store(cached, *self._compute(key, jacobian=jacobian))
+        return self._predictions[cached], self._jacobians.get(cached)
 
     def _store(
         self,
@@ -273,14 +286,16 @@ class CandidateInformation:
         """
         key = (model_name, sample, candidate)
         self._get(key, jacobian=True)
-        return self._raw[key]
+        return self._raw[self._cache_key(key)]
 
     def _view(self, samples: Mapping[str, pd.Series]) -> CandidateInformation:
         """The same design with other (single) parameter samples of some models.
 
-        Shares models, problems, units and prior information; predictions and
-        Jacobians of the replaced models are computed afresh (the others'
-        are shared).
+        Shares models, problems, units and prior information. Starts with a
+        copy of the other models' predictions and Jacobians (computed later
+        in the view, they aren't written back); those of the replaced models
+        are computed afresh. In a sample view (`_at_sample`) the kept models
+        keep their translation to the parent's rows.
         """
         replaced = {
             m: pd.DataFrame([s.reindex(self._samples[m].columns)], dtype=float)
@@ -304,6 +319,9 @@ class CandidateInformation:
             _raw=kept(self._raw),
             _targets={},
             _cache={},
+            _sample_rows={
+                m: r for m, r in self._sample_rows.items() if m not in replaced
+            },
         )
 
     def _n_samples(self, name: str) -> int:
@@ -403,7 +421,7 @@ class CandidateInformation:
         """
         name = self._model_name(model_name)
         targets = [target] if isinstance(target, Prediction) else list(target)
-        key = (name, sample, tuple(id(t) for t in targets))
+        key = (name, self._row(name, sample), tuple(id(t) for t in targets))
         if (cached := self._targets.get(key)) is not None and all(
             a is b for a, b in zip(cached[0], targets, strict=True)
         ):
@@ -436,17 +454,17 @@ class CandidateInformation:
         if not requires:
             return
         jacobian = "jacobian" in requires
-        inputs = [
-            ((m, i, c.name), (m, i, c.name))
-            for m in self.models
-            for i in range(self._n_samples(m))
-            for c in self.candidates
-            if c.name not in self.failed
-            and (
-                (m, i, c.name) not in self._predictions
-                or (jacobian and (m, i, c.name) not in self._jacobians)
-            )
-        ]
+        inputs: list[tuple[_Key, _Key]] = []
+        for m in self.models:
+            for i in range(self._n_samples(m)):
+                for c in self.candidates:
+                    key = (m, i, c.name)
+                    cached = self._cache_key(key)
+                    if c.name not in self.failed and (
+                        cached not in self._predictions
+                        or (jacobian and cached not in self._jacobians)
+                    ):
+                        inputs.append((key, key))
         if not inputs:
             return
         out = parallelise(
@@ -460,7 +478,7 @@ class CandidateInformation:
                 if key[2] not in self.failed:
                     self.failed.append(key[2])
                 continue
-            self._store(key, *result)
+            self._store(self._cache_key(key), *result)
 
     def _compute(
         self, key: _Key, *, jacobian: bool = True
