@@ -268,8 +268,9 @@ class SmcResult:
         for name, x in self.samples().items():
             order = np.argsort(x.to_numpy(), kind="stable")
             values, ws = x.to_numpy()[order], w[order]
-            # Midpoint rule: the i-th sorted value sits at the centre of its mass
-            cdf = np.cumsum(ws) - 0.5 * ws
+            # Weighted linear interpolation: with equal weights the i-th of N
+            # sorted values sits at (i - 1) / (N - 1), as `McmcResult`'s quantiles
+            cdf = (np.cumsum(ws) - ws) / (1 - ws[-1])
             rows[name] = np.interp(quantiles, cdf, values)
         return pd.DataFrame.from_dict(
             rows, orient="index", columns=["lower", "median", "upper"]
@@ -563,6 +564,9 @@ def _temper(
         if stage > _MAX_STAGES:
             msg = f"SMC didn't reach the posterior within {_MAX_STAGES} stages"
             raise RuntimeError(msg)
+        if np.isposinf(lls).any():
+            msg = "A particle has an infinite likelihood (+inf log-likelihood)"
+            raise ValueError(msg)
         ll = lls[:, tempered].sum(axis=1)
         n_finite = int(np.isfinite(ll).sum())
         if n_finite == 0:
@@ -898,11 +902,8 @@ def _mutate(
 
 def _evaluate(inp: Array, *, posterior: _Posterior) -> Array:
     """Log-likelihoods per data set of a chunk of particles."""
-    out = np.empty((len(inp), len(posterior.residuals)))
-    for row, z in enumerate(inp):
-        _check_cancelled()
-        out[row] = posterior.log_likelihoods(posterior.to_natural(z))
-    return out
+    _check_cancelled()
+    return posterior.sample_log_likelihoods(inp)
 
 
 def _log_likelihoods(posterior: _Posterior, z: Array, setup: _Setup) -> Array:

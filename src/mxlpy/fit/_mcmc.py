@@ -420,7 +420,11 @@ class _Posterior:
         )
 
     def log_likelihoods(self, theta: Array) -> Array:
-        """Normalised log-likelihood of every data set."""
+        """Normalised log-likelihood of every data set.
+
+        -inf for a failed simulation or a NaN likelihood; +inf is kept (the
+        log posterior rejects it, `fit.smc` fails on it).
+        """
         values = dict(zip(self.names, theta.tolist(), strict=True))
         out = np.full(len(self.residuals), -np.inf)
         for i, (residual, sources) in enumerate(
@@ -433,7 +437,7 @@ class _Posterior:
             # impossible, rather than skipping those data
             if np.isfinite(pred).all():
                 out[i] = cast("_BoundNoise", residual.noise).log_likelihood(pred)
-        return np.where(np.isfinite(out), out, -np.inf)
+        return np.where(np.isnan(out), -np.inf, out)
 
     def log_likelihood(self, theta: Array) -> float:
         return float(np.sum(self.log_likelihoods(theta)))
@@ -441,7 +445,8 @@ class _Posterior:
     def log_posterior(self, theta: Array) -> float:
         if not np.isfinite(lp := self.log_prior(theta)):
             return -np.inf
-        return lp + self.log_likelihood(theta)
+        total = lp + self.log_likelihood(theta)
+        return total if np.isfinite(total) else -np.inf
 
     def __call__(self, z: Array) -> float:
         """Log posterior of the natural parameters, plus the log-transform's Jacobian."""

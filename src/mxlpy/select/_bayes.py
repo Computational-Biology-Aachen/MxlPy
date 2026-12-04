@@ -4,8 +4,7 @@
 
 from __future__ import annotations
 
-import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pandas as pd
@@ -99,7 +98,9 @@ def posterior_probabilities(
         msg = "No model has a finite evidence"
         raise ValueError(msg)
     probabilities = np.zeros(len(names))
-    probabilities[finite] = np.exp(log_post[finite] - logsumexp(log_post[finite]))
+    probabilities[finite] = np.exp(
+        log_post[finite] - float(cast("float", logsumexp(log_post[finite])))
+    )
     return pd.Series(probabilities, index=names, name="probability")
 
 
@@ -113,6 +114,4 @@ def log_bayes_factor(a: SmcResult, b: SmcResult) -> float:
 
     """
     _check_same_data({"a": a, "b": b})
-    if math.isinf(a.log_evidence) and a.log_evidence == b.log_evidence:
-        return math.nan
     return a.log_evidence - b.log_evidence

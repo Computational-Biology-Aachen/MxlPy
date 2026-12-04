@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pickle
 from dataclasses import dataclass, replace
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -313,6 +314,42 @@ def test_failed_likelihoods_count_as_zero_evidence() -> None:
         m / np.sqrt(var)
     )
     assert log_z == pytest.approx(analytic, abs=max(4 * se, 0.05))
+
+
+def test_infinite_likelihood_fails_the_run() -> None:
+    @dataclass
+    class Degenerate(_Gaussian):
+        def log_likelihoods(self, theta: np.ndarray) -> np.ndarray:
+            return np.array([np.inf if theta[0] > 0 else 0.0])
+
+    posterior = Degenerate(
+        names=["a", "b"],
+        priors=[Normal(0, 1), Normal(0, 1)],
+        log_scaled=np.array([False, False]),
+        residuals=[None],  # type: ignore[list-item]
+        sources=[{}],
+    )
+    with pytest.raises(ValueError, match="infinite likelihood"):
+        _run(posterior, 20, 0)
+
+
+def test_posterior_keeps_infinite_log_likelihoods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # _Posterior maps only NaN to -inf, so fit.smc sees +inf (and fails)
+    post = _smc(n_particles=20)._posterior
+    noise_type: Any = type(post.residuals[0].noise)
+    monkeypatch.setattr(noise_type, "log_likelihood", lambda *_: np.inf)
+    assert post.log_likelihoods(np.array([1.0]))[0] == np.inf
+    assert post(np.array([1.0])) == -np.inf
+    monkeypatch.setattr(noise_type, "log_likelihood", lambda *_: np.nan)
+    assert post.log_likelihoods(np.array([1.0]))[0] == -np.inf
+
+
+def test_credible_intervals_match_unweighted_quantiles() -> None:
+    res = _smc(n_particles=30)
+    q = res.samples().quantile([0.025, 0.5, 0.975]).T
+    np.testing.assert_allclose(res.credible_intervals().to_numpy(), q.to_numpy())
 
 
 def test_few_finite_likelihoods_warn() -> None:
