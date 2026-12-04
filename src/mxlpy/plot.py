@@ -1732,7 +1732,7 @@ def correction(
         ax.axhline(0, color="0.4", linestyle="dotted")
         ax.set(title=term, xlabel="time", ylabel="Δ / scale" if relative else "Δ")
     if len(data_sets) > 1:
-        axs[0].legend()
+        next(iter(axs)).legend()
     return fig, axs
 
 
