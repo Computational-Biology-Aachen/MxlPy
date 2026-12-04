@@ -704,14 +704,20 @@ def test_lab_with_scenario_conditions(tmp_path: Path) -> None:
     assert resumed.conditions["bolus"].scenario is not None
 
 
-def test_diagnose_skips_hidden_states_with_scenarios(tmp_path: Path) -> None:
-    conditions, _ = _scenario_data()
-    run = lab.FittingLab(_decay(), {"wt": conditions["wt"]}, tmp_path / "run", **FAST)
+def test_diagnose_trains_hidden_states_with_scenarios(tmp_path: Path) -> None:
+    conditions, sc = _scenario_data()
+    data = {
+        "wt": conditions["wt"],
+        "bolus": fit.Condition(conditions["bolus"].data, scenario=sc["bolus"]),
+    }
+    run = lab.FittingLab(_decay(), data, tmp_path / "run", **FAST)
     res = run.step3_diagnose()
-    assert any("Hidden states skipped" in m for m in res.messages)
-    assert res.summary["hidden"] == {}
-    # skipping isn't a failure
-    assert res.passed is None
+    assert not any("skipped" in m for m in res.messages)
+    assert res.summary["hidden"]
+    assert all(math.isfinite(v["loss"]) for v in res.summary["hidden"].values())
+    # the bolus is predicted at its (output) times, after the `start` prefix
+    aug = res.artifacts["augmented"][res.summary["chosen_hidden"]]
+    assert list(aug.predictions["bolus"].index) == list(data["bolus"].data.index)
 
 
 def test_structural_variants_use_the_scenario_clock() -> None:
