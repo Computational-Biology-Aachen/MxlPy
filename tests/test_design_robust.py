@@ -411,6 +411,48 @@ def test_weighted_median() -> None:
     assert _weighted_median(v, np.array([0.25, 0.25, 0.5])) == 2.0
 
 
+def test_parameter_design_flow() -> None:
+    """The `_flow_parameter_design` steps up to the robust batch (#262)."""
+    data = _data()
+    cands = _candidates()
+    fim = identify.fisher_information(_chain(), data, PARS, noise=NOISE)
+    first = design.next_experiment(
+        _chain(),
+        PARS,
+        cands,
+        criterion=design.DOptimal(),
+        noise=NOISE,
+        prior_information=fim,
+    )
+    robust = _quiet(
+        design.batch,
+        _chain(),
+        design.SigmaPoints(fim),
+        cands,
+        k=2,
+        criterion=design.Expected(criterion=design.AOptimal()),
+        noise=NOISE,
+        scheduled=first,
+        prefilter=(design.DOptimal(), 2),
+    )
+    assert int(robust.table["prefiltered"].to_numpy().sum()) == 1
+    assert int(robust.table["chosen"].to_numpy().sum()) >= 1
+    # The local prefilter criterion is averaged over the samples: same ranking
+    # as an explicit Expected
+    explicit = _quiet(
+        design.batch,
+        _chain(),
+        design.SigmaPoints(fim),
+        cands,
+        k=2,
+        criterion=design.Expected(criterion=design.AOptimal()),
+        noise=NOISE,
+        scheduled=first,
+        prefilter=(design.Expected(criterion=design.DOptimal()), 2),
+    )
+    pd.testing.assert_frame_equal(robust.table, explicit.table)
+
+
 class _Posterior:
     def __init__(self, samples: pd.DataFrame, weights: pd.Series) -> None:
         self._s, self._w = samples, weights

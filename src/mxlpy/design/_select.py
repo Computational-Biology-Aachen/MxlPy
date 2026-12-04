@@ -572,13 +572,17 @@ def _apply_prefilter(
 ) -> list[Candidate]:
     """The n best candidates by their gain per cost under the cheap criterion.
 
-    Gains are relative to the scheduled experiments (and the prior), so a
+    A local criterion over several parameter samples is wrapped in
+    `Expected(criterion, aggregate="mean")`. Gains are relative to the scheduled experiments (and the prior), so a
     single candidate's singular information doesn't tie the ranking.
     """
     cheap, n = prefilter
     if n < 1:
         msg = f"The prefilter must keep at least one candidate, not {n}"
         raise ValueError(msg)
+    # A local criterion is averaged over several parameter samples
+    if not cheap.uses_samples and any(len(w) > 1 for w in info.sample_weights.values()):
+        cheap = Expected(criterion=cheap, aggregate="mean")
     info.prefetch(cheap.requires)
     current = cheap.score(info, base)
     keys = [
