@@ -94,6 +94,37 @@ def test_adaptive_metropolis_is_reproducible() -> None:
     np.testing.assert_array_equal(a.samples, b.samples)
 
 
+def test_adaptive_metropolis_initial_covariance_is_the_proposal() -> None:
+    # Without warm-up, the proposal is the given covariance throughout
+    chain = AdaptiveMetropolis(n_warmup=0, initial_covariance=2.38**2 / 2 * _COV)(
+        _gaussian, np.zeros(2), 20_000, np.random.default_rng(0)
+    )
+    assert np.cov(chain.samples, rowvar=False) == pytest.approx(_COV, abs=0.15)
+    assert 0.2 < chain.acceptance_rate < 0.5
+    # A tiny proposal hardly ever gets rejected
+    tiny = AdaptiveMetropolis(n_warmup=0, initial_covariance=1e-12 * np.eye(2))(
+        _gaussian, np.zeros(2), 200, np.random.default_rng(0)
+    )
+    assert tiny.acceptance_rate > 0.99
+
+
+def test_adaptive_metropolis_initial_covariance_fallbacks() -> None:
+    # Not positive definite: a diagonal proposal of its variances
+    chain = AdaptiveMetropolis(
+        n_warmup=0, initial_covariance=np.array([[1.0, 2.0], [2.0, 0.0]])
+    )(_gaussian, np.zeros(2), 50, np.random.default_rng(0))
+    assert np.ptp(chain.samples[:, 1]) == 0.0
+    assert np.ptp(chain.samples[:, 0]) > 0.0
+    with pytest.raises(ValueError, match="shape"):
+        AdaptiveMetropolis(initial_covariance=np.eye(3))(
+            _gaussian, np.zeros(2), 5, np.random.default_rng(0)
+        )
+    with pytest.raises(ValueError, match="finite"):
+        AdaptiveMetropolis(initial_covariance=np.full((2, 2), np.nan))(
+            _gaussian, np.zeros(2), 5, np.random.default_rng(0)
+        )
+
+
 ###############################################################################
 # Diagnostics
 ###############################################################################

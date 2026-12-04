@@ -13,7 +13,6 @@ from __future__ import annotations
 import pickle
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -35,16 +34,10 @@ def test_todo_and_planned_markers() -> None:
     assert Plan.__name__ == "Plan"
 
 
-def _sampler_with_covariance() -> object:
-    sampler = fit.AdaptiveMetropolis(initial_covariance=np.eye(1))
-    return sampler(lambda _: 0.0, np.zeros(1), 1, np.random.default_rng(0))
-
-
 @pytest.mark.parametrize(
     ("call", "issue"),
     [
         (lambda: select.posterior_probabilities({}), 265),
-        (_sampler_with_covariance, 265),
         (lambda: select.CorrectionLibrary().names(), 267),
         (lambda: design.Free(1.0, (0.0, 2.0)).size, 270),
     ],

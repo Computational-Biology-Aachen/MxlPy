@@ -12,6 +12,7 @@ natural units.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -21,7 +22,6 @@ import pandas as pd
 from scipy import stats
 from wadler_lindig import pformat
 
-from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.fit._gradient import GradientResidual
 from mxlpy.fit._problem import _Problem, setup_problem
@@ -106,7 +106,8 @@ class AdaptiveMetropolis:
         Regularisation added to the diagonal of the adapted covariance
     initial_covariance
         Covariance of the initial proposal (sampling space) instead of
-        `initial_scale`; `fit.smc` sets the particle covariance (planned, #265)
+        `initial_scale`, used as given (a diagonal proposal of its variances
+        if it isn't positive definite); `fit.smc` sets it from the particles
 
     """
 
@@ -126,10 +127,10 @@ class AdaptiveMetropolis:
         """Run one chain."""
         n_warmup = n_samples if self.n_warmup is None else self.n_warmup
         dim = len(z0)
-        if self.initial_covariance is not None:
-            todo(265, self.initial_covariance)
-        cov = np.eye(dim) * self.initial_scale**2
-        chol = np.linalg.cholesky(cov)
+        if self.initial_covariance is None:
+            chol = np.eye(dim) * self.initial_scale
+        else:
+            chol = _proposal_factor(self.initial_covariance, dim)
 
         z, lp = np.asarray(z0, dtype=float), log_density(z0)
         warmup = np.empty((n_warmup, dim))
@@ -171,6 +172,18 @@ class AdaptiveMetropolis:
             return np.linalg.cholesky(cov)
         except np.linalg.LinAlgError:
             return chol
+
+
+def _proposal_factor(covariance: Array, dim: int) -> Array:
+    """Cholesky factor of a proposal covariance, diagonal if it isn't positive definite."""
+    cov = np.atleast_2d(np.asarray(covariance, dtype=float))
+    if cov.shape != (dim, dim) or not np.isfinite(cov).all():
+        msg = f"initial_covariance needs finite entries and shape {(dim, dim)}, got {cov.shape}"
+        raise ValueError(msg)
+    try:
+        return np.linalg.cholesky(cov)
+    except np.linalg.LinAlgError:
+        return np.diag(np.sqrt(np.clip(np.diag(cov), 0.0, None)))
 
 
 ###############################################################################
@@ -515,6 +528,49 @@ def _check_inputs(
             raise ValueError(msg)
 
 
+def _setup_posterior(
+    model: AnyModel,
+    data: Data,
+    *,
+    prior: Mapping[str, Prior],
+    noise: NoiseLike | None,
+    y0: dict[str, float] | None,
+    protocol: pd.DataFrame | None,
+    runner: Any | None,
+    postprocess_fn: PostprocessFn | None,
+) -> tuple[_Problem, _Posterior]:
+    """The problem and posterior density of sampling the names of `prior` (raises)."""
+    names = list(prior)
+    _check_inputs(model, data, noise, y0)
+    problem = setup_problem(
+        model,
+        data,
+        dict.fromkeys(names, 1.0),
+        loss_fn=None if noise is None else GaussianNll(noise),
+        minimizer=None,
+        y0=y0,
+        protocol=protocol,
+        runner=runner,
+        bounds=None,
+        prior=None,
+        penalty=None,
+        transform=None,
+        postprocess_fn=postprocess_fn,
+        standard_scale=False,
+    )
+    # `_settings` sets the first condition's values in the model it gets, so
+    # it gets a copy: `problem.model` keeps the model's values (`_start_values`)
+    parts, sources = problem._settings(deepcopy(problem.model), names, {})  # noqa: SLF001
+    posterior = _Posterior(
+        names=names,
+        priors=list(prior.values()),
+        log_scaled=np.array([p.positive_support for p in prior.values()]),
+        residuals=[GradientResidual(fn, settings) for fn, settings in parts],
+        sources=sources,
+    )
+    return problem, posterior
+
+
 def mcmc(
     model: AnyModel,
     data: Data,
@@ -610,34 +666,19 @@ def mcmc(
         return Result(ValueError(f"x0 has entries without a prior: {sorted(unknown)}"))
     names = list(prior)
     try:
-        _check_inputs(model, data, noise, y0)
-        problem = setup_problem(
+        problem, posterior = _setup_posterior(
             model,
             data,
-            dict.fromkeys(names, 1.0),
-            loss_fn=None if noise is None else GaussianNll(noise),
-            minimizer=None,
+            prior=prior,
+            noise=noise,
             y0=y0,
             protocol=protocol,
             runner=runner,
-            bounds=None,
-            prior=None,
-            penalty=None,
-            transform=None,
             postprocess_fn=postprocess_fn,
-            standard_scale=False,
         )
         theta0 = np.array(
             list((_start_values(problem, names, y0) | (x0 or {})).values()),
             dtype=float,
-        )
-        parts, sources = problem._settings(problem.model, names, {})  # noqa: SLF001
-        posterior = _Posterior(
-            names=names,
-            priors=list(prior.values()),
-            log_scaled=np.array([p.positive_support for p in prior.values()]),
-            residuals=[GradientResidual(fn, settings) for fn, settings in parts],
-            sources=sources,
         )
         z0 = posterior.to_sampling(theta0)
         try:
