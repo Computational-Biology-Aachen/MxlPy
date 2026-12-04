@@ -9,6 +9,7 @@ import math
 import warnings
 from dataclasses import dataclass
 from functools import reduce
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from mxlpy import fit, identify
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import DesignCriterion
+    from mxlpy.design._discrimination import DiscriminationCriterion
     from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
@@ -39,6 +41,9 @@ if TYPE_CHECKING:
     from mxlpy.types import AnyModel
 
 __all__ = ["Design", "batch", "next_experiment"]
+
+type PriorInformation = identify.FisherInformation | pd.DataFrame | Mapping[str, Prior]
+"""Information already available about a model's parameters."""
 
 # Brute force over all k-multisets of the pool up to this many
 _TINY = 200
@@ -48,6 +53,9 @@ _MAX_PASSES = 20
 # Vague ridge added to singular base information, relative to the largest
 # eigenvalue of all information together
 _VAGUE = 1e-6
+
+# Warnings of the design package point at the first frame outside it
+_PACKAGE = str(Path(__file__).parent)
 
 type _Key = tuple[int, float]
 """Ranking key of an option, larger is better: (class, value).
@@ -107,10 +115,7 @@ def batch(
     criterion: DesignCriterion,
     wrt: list[str] | None = None,
     noise: NoiseLike | None = None,
-    prior_information: identify.FisherInformation
-    | pd.DataFrame
-    | Mapping[str, Prior]
-    | None = None,
+    prior_information: PriorInformation | Mapping[str, PriorInformation] | None = None,
     ridge: float = 0.0,
     scheduled: Sequence[Candidate] | Design | None = None,
     budget: float | None = None,
@@ -152,9 +157,13 @@ def batch(
     prior_information
         Information already available: a `FisherInformation`, a labelled
         matrix (in the design's units) or priors (converted to their
-        information). Names outside `wrt` are marginalised out
+        information). Names outside `wrt` are marginalised out. Several
+        models: one entry per model name (each about that model's own
+        parameters, e.g. `identify.fisher_information` at its fit); the
+        discrimination criteria `BuzziFerraris` / `BoxHill` use it as the
+        information of the data the rivals were fitted to
     ridge
-        τ added to the diagonal of the prior information
+        τ added to the diagonal of the prior information (of every model)
     scheduled
         Committed, not yet measured experiments: they add their information at
         zero cost and are never exchanged; `Design.table` marks them
@@ -198,14 +207,17 @@ def batch(
         runner=runner,
         transform=transform,
     )
-    nominal = _nominal_values(info)
-    info.prior = _prior_matrix(
-        prior_information,
-        info.wrt,
-        nominal,
-        ridge=ridge,
-        log=info.log_parameters,
-    )
+    if len(info.models) > 1:
+        info.model_prior = _model_priors(info, prior_information, ridge=ridge)
+        _warn_missing_priors(info, criterion)
+    else:
+        info.prior = _prior_matrix(
+            cast(Any, prior_information),
+            info.wrt,
+            _nominal_values(info),
+            ridge=ridge,
+            log=info.log_parameters,
+        )
     base = _scheduled_allocation(scheduled, fixed)
     requires = criterion.requires | (
         frozenset() if prefilter is None else prefilter[0].requires
@@ -275,6 +287,8 @@ def batch(
             "" if budget is None else " within the budget"
         )
         raise ValueError(msg)
+    if isinstance(criterion, _discrimination()):
+        criterion._check_design(info, _merged(base, chosen))  # noqa: SLF001
     if len(chosen) < k:
         warnings.warn(
             f"Only {len(chosen)} of {k} experiments add information"
@@ -304,10 +318,7 @@ def next_experiment(
     criterion: DesignCriterion,
     wrt: list[str] | None = None,
     noise: NoiseLike | None = None,
-    prior_information: identify.FisherInformation
-    | pd.DataFrame
-    | Mapping[str, Prior]
-    | None = None,
+    prior_information: PriorInformation | Mapping[str, PriorInformation] | None = None,
     ridge: float = 0.0,
     scheduled: Sequence[Candidate] | Design | None = None,
     budget: float | None = None,
@@ -365,6 +376,80 @@ def _scheduled_allocation(
     if isinstance(scheduled, Design):
         return Allocation(samples=dict(scheduled.allocation.samples), cost=0.0)
     return Allocation(samples=Allocation.whole(fixed).samples, cost=0.0)
+
+
+def _model_priors(
+    info: CandidateInformation,
+    prior_information: PriorInformation | Mapping[str, PriorInformation] | None,
+    *,
+    ridge: float,
+) -> dict[str, pd.DataFrame]:
+    """Prior information of every rival model about its own `wrt` names (+ ridge).
+
+    Models without an entry get only the ridge (none if it is 0).
+    """
+    from mxlpy.identify import FisherInformation  # noqa: PLC0415
+
+    if prior_information is None:
+        per_model: Mapping[str, PriorInformation] = {}
+    elif isinstance(prior_information, FisherInformation | pd.DataFrame) or any(
+        hasattr(v, "log_pdf") for v in prior_information.values()
+    ):
+        msg = (
+            "Several models need prior_information per model: "
+            f"{{model name: information}} with names from {info.models}"
+        )
+        raise TypeError(msg)
+    else:
+        per_model = cast("Mapping[str, PriorInformation]", prior_information)
+    if unknown := sorted(set(per_model) - set(info.models)):
+        msg = f"prior_information for unknown models {unknown}, the models are {info.models}"
+        raise ValueError(msg)
+    out: dict[str, pd.DataFrame] = {}
+    for m in info.models:
+        own = info._wrt(m)  # noqa: SLF001
+        nominal = pd.Series(
+            _nominal({m: (info._models[m], info._samples[m])}, own)  # noqa: SLF001
+        )
+        matrix = _prior_matrix(
+            per_model.get(m), own, nominal, ridge=ridge, log=info.log_parameters
+        )
+        if matrix is not None:
+            out[m] = matrix
+    return out
+
+
+def _warn_missing_priors(
+    info: CandidateInformation, criterion: DesignCriterion
+) -> None:
+    """Warn if a criterion uses the rivals' prior information and some have none."""
+    if not (
+        isinstance(criterion, _discrimination()) and criterion._uses_prior()  # noqa: SLF001
+    ):
+        return
+    weights = info.model_weights
+    if missing := [
+        m
+        for m in info.models
+        if m not in info.model_prior and float(weights.loc[m]) > 0
+    ]:
+        warnings.warn(
+            f"No prior information for the models {missing}: their parameters are "
+            "treated as unknown, so a design must beat what refitting them to the "
+            "new data alone explains (small designs score 0). Pass "
+            "prior_information={model: identify.fisher_information(...)} for the "
+            "data they were fitted to",
+            skip_file_prefixes=(_PACKAGE,),
+        )
+
+
+def _discrimination() -> type[DiscriminationCriterion]:
+    """`DiscriminationCriterion` (its module imports this one)."""
+    from mxlpy.design._discrimination import (  # noqa: PLC0415
+        DiscriminationCriterion,
+    )
+
+    return DiscriminationCriterion
 
 
 def _nominal_values(info: CandidateInformation) -> pd.Series:
@@ -805,6 +890,8 @@ def _design(
                 row["se"] = se
             else:
                 value = criterion.score(info, base.add(a))
+            if isinstance(criterion, _discrimination()):
+                row |= criterion._table_columns(info, base.add(a))  # noqa: SLF001
             gain = value - s_base
             row |= {
                 "score": value,

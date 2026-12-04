@@ -172,6 +172,10 @@ class CandidateInformation:
         Whether the information includes that of a prediction-dependent sigma
     prior
         Prior information matrix (wrt x wrt) added by FIM criteria, or None
+    model_prior
+        Several models: prior information per model (its own `wrt` names, in
+        the design's units) used by the discrimination criteria; a model
+        without an entry has no prior information
     log_parameters
         Names whose information is about their log10
     failed
@@ -187,6 +191,7 @@ class CandidateInformation:
     wrt: list[str]
     variance_term: bool = True
     prior: pd.DataFrame | None = None
+    model_prior: dict[str, pd.DataFrame] = field(default_factory=dict)
     log_parameters: set[str] = field(default_factory=set)
     failed: list[str] = field(default_factory=list)
     _models: dict[str, AnyModel] = field(repr=False)
@@ -194,6 +199,10 @@ class CandidateInformation:
     _problems: dict[str, _Problem] = field(repr=False)
     _predictions: dict[_Key, pd.DataFrame] = field(default_factory=dict, repr=False)
     _jacobians: dict[_Key, pd.DataFrame] = field(default_factory=dict, repr=False)
+    # Unweighted Jacobian rows (in the design's units), same keys as _jacobians
+    _raw: dict[_Key, Array] = field(default_factory=dict, repr=False)
+    # Criterion caches (e.g. the worst cases of RobustMaxMin)
+    _cache: dict[Any, Any] = field(default_factory=dict, repr=False)
     _targets: dict[
         tuple[str, int, tuple[int, ...]], tuple[list[Prediction], pd.DataFrame]
     ] = field(default_factory=dict, repr=False)
@@ -240,14 +249,62 @@ class CandidateInformation:
             msg = f"The simulation of candidate {key[2]!r} failed"
             raise _SimulationFailedError(msg)
         if key not in self._predictions or (jacobian and key not in self._jacobians):
-            pred, jac = self._compute(key, jacobian=jacobian)
-            self._store(key, pred, jac)
+            self._store(key, *self._compute(key, jacobian=jacobian))
         return self._predictions[key], self._jacobians.get(key)
 
-    def _store(self, key: _Key, pred: pd.DataFrame, jac: pd.DataFrame | None) -> None:
+    def _store(
+        self,
+        key: _Key,
+        pred: pd.DataFrame,
+        jac: pd.DataFrame | None,
+        raw: Array | None = None,
+    ) -> None:
         self._predictions[key] = pred
         if jac is not None:
             self._jacobians[key] = jac
+        if raw is not None:
+            self._raw[key] = raw
+
+    def _raw_jacobian(self, model_name: str, sample: int, candidate: str) -> Array:
+        """Unweighted rows dy/dθ (time, observable) x own `wrt` of one candidate.
+
+        In the design's units (columns of log names are derivatives w.r.t.
+        their log10), not scaled by the noise.
+        """
+        key = (model_name, sample, candidate)
+        self._get(key, jacobian=True)
+        return self._raw[key]
+
+    def _view(self, samples: Mapping[str, pd.Series]) -> CandidateInformation:
+        """The same design with other (single) parameter samples of some models.
+
+        Shares models, problems, units and prior information; predictions and
+        Jacobians of the replaced models are computed afresh (the others'
+        are shared).
+        """
+        replaced = {
+            m: pd.DataFrame([s.reindex(self._samples[m].columns)], dtype=float)
+            for m, s in samples.items()
+        }
+        keep = [m for m in self.models if m not in replaced]
+
+        def kept[T](cache: dict[_Key, T]) -> dict[_Key, T]:
+            return {k: v for k, v in cache.items() if k[0] in keep}
+
+        return replace(
+            self,
+            sample_weights={
+                **self.sample_weights,
+                **{m: pd.Series([1.0]) for m in replaced},
+            },
+            failed=list(self.failed),
+            _samples={**self._samples, **replaced},
+            _predictions=kept(self._predictions),
+            _jacobians=kept(self._jacobians),
+            _raw=kept(self._raw),
+            _targets={},
+            _cache={},
+        )
 
     def _n_samples(self, name: str) -> int:
         return len(self._samples[name])
@@ -407,7 +464,7 @@ class CandidateInformation:
 
     def _compute(
         self, key: _Key, *, jacobian: bool = True
-    ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    ) -> tuple[pd.DataFrame, pd.DataFrame | None, Array | None]:
         """Predictions and Jacobian rows of one (model, sample, candidate)."""
         name, i, cname = key
         candidate = self._candidate(cname)
@@ -420,7 +477,7 @@ class CandidateInformation:
             pred = _predict(
                 self._problems[name], at_sample, pd.Series(values), candidate
             )
-            return pred, None
+            return pred, None, None
         return _jacobian_rows(
             self._problems[name],
             self._models[name],
@@ -436,7 +493,7 @@ class CandidateInformation:
         self, name: str, i: int, candidate: Candidate, wrt: list[str]
     ) -> pd.DataFrame:
         """Jacobian rows w.r.t. other names than the design's (not cached)."""
-        _, jac = _jacobian_rows(
+        _, jac, _ = _jacobian_rows(
             self._problems[name],
             self._models[name],
             self._samples[name].iloc[i],
@@ -451,7 +508,7 @@ class CandidateInformation:
 
 def _task(
     info: CandidateInformation, key: _Key, *, jacobian: bool
-) -> tuple[pd.DataFrame, pd.DataFrame | None] | None:
+) -> tuple[pd.DataFrame, pd.DataFrame | None, Array | None] | None:
     """`_compute` of one key, None if the simulation fails."""
     try:
         return info._compute(key, jacobian=jacobian)  # noqa: SLF001
@@ -511,6 +568,8 @@ def information(
     """
     unique = _unique(candidates)
     models = _as_models(model, parameters)
+    if len(models) > 1:
+        _check_rivals({k: m for k, (m, _) in models.items()}, unique)
     weights = _model_weights(model, models, model_weights)
     names = wrt or _default_wrt(models)
     if len(set(names)) != len(names):
@@ -553,6 +612,37 @@ def _unique(candidates: Sequence[Candidate]) -> list[Candidate]:
         msg = "No candidates"
         raise ValueError(msg)
     return list(out.values())
+
+
+def _check_rivals(
+    models: Mapping[str, AnyModel], candidates: Sequence[Candidate]
+) -> None:
+    """Raise if a candidate measures or sets a name some rival model doesn't have."""
+    problems = []
+    for name, m in models.items():
+        ids = set(m.ids)
+        addressable = set(m.get_addressable_names())
+        variables = (
+            set()
+            if isinstance(m, SteadyStateModelBuilder)
+            else set(m.get_variable_names())
+        )
+        for c in candidates:
+            missing = sorted(
+                {o for o in c.observables if o not in ids}
+                | {k for k in (c.parameters or {}) if k not in addressable}
+                | {k for k in (c.local or {}) if k not in addressable}
+                | {k for k in (c.y0 or {}) if k not in variables}
+            )
+            if missing:
+                problems.append(
+                    f"model {name!r} lacks {missing} of candidate {c.name!r}"
+                )
+    if problems:
+        msg = "Every rival model needs the names of every candidate: " + "; ".join(
+            problems
+        )
+        raise ValueError(msg)
 
 
 def _as_models(
@@ -770,12 +860,12 @@ def _jacobian_rows(
     noise: Noise,
     variance_term: bool,
     log: set[str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Prediction and rows (time, observable) of sqrt(w) * dy/dθ of one candidate.
+) -> tuple[pd.DataFrame, pd.DataFrame, Array]:
+    """Prediction, rows (time, observable) of sqrt(w) * dy/dθ and the unweighted dy/dθ.
 
     w = `Noise.fisher_weights` of the prediction (data-free), the candidate's
     own noise winning over `noise`. Columns of `log` names are derivatives
-    w.r.t. their log10.
+    w.r.t. their log10 (in both row sets).
     """
     cand_noise = noise if candidate.noise is None else as_noise(candidate.noise)
     # prediction_jacobian differentiates w.r.t. every value it gets: evaluate in
@@ -801,11 +891,13 @@ def _jacobian_rows(
         msg = f"The sensitivities of candidate {candidate.name!r} aren't finite"
         raise _SimulationFailedError(msg)
     scale = np.sqrt(weights.to_numpy(dtype=float))[:, :, None]
-    flat = (rows * scale).reshape(-1, len(wrt)) * _unit_factors(values, wrt, log)
+    factors = _unit_factors(values, wrt, log)
+    flat = (rows * scale).reshape(-1, len(wrt)) * factors
+    raw = rows.reshape(-1, len(wrt)) * factors
     index = pd.MultiIndex.from_product(
         [prediction.index, list(candidate.observables)], names=["time", "observable"]
     )
-    return prediction, pd.DataFrame(flat, index=index, columns=list(wrt))
+    return prediction, pd.DataFrame(flat, index=index, columns=list(wrt)), raw
 
 
 def _with_sample(model: AnyModel, pars: pd.Series) -> AnyModel:

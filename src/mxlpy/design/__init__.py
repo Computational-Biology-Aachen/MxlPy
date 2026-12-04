@@ -20,7 +20,8 @@ Which experiment should be done next to learn the most about a mechanism?
   (`train_policy`)
 
 Candidates, `information`, the FIM criteria and `next_experiment` /
-`batch` are implemented (#260). The rest of the API exists as typed
+`batch` (#260) and the frequentist discrimination criteria with
+`discriminate` (#261) are implemented. The rest of the API exists as typed
 skeleton code; calling it raises `NotImplementedError("planned: MxlPy #N")`
 until its issue is implemented. See `docs/optimal-experimental-design.ipynb`.
 """

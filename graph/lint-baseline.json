@@ -12,10 +12,6 @@
    "Candidate",
    "Candidate|Sequence[Candidate]"
   ],
-  "candidates": [
-   "Sequence[Candidate]",
-   "Sequence[str]"
-  ],
   "color": [
    "Color",
    "Color|list[Color]",
@@ -204,6 +200,10 @@
   "prior": [
    "Mapping[str,Prior]",
    "Prior"
+  ],
+  "prior_information": [
+   "Mapping[str,PriorInformation]",
+   "Mapping[str,PriorInformation]|PriorInformation"
   ],
   "profile": [
    "PredictionProfile|ValidationProfile",
