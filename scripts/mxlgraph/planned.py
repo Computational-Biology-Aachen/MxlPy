@@ -2,10 +2,13 @@
 
 """Planned APIs from the stubs in `graph/planned/*.pyi`.
 
-A stub declares the future public API of one issue in plain Python stub syntax.
+Planned APIs are usually skeleton code in `src/mxlpy` (see `skeleton.py`); the
+stub of an issue then only holds its header. A stub may also declare symbols in
+plain Python stub syntax (quick sketches before the skeleton exists).
 Its module docstring holds `Key: value` header fields:
 
-    Module: mxlpy.design        (module the top-level symbols land in)
+    Module: mxlpy.design        (module the top-level symbols land in; only
+                                 needed when the stub declares symbols)
     Issue: 260
     Title: Candidate experiments + local FIM design criteria
     Blocked-by: 257, 258        (optional; declared, compared with derived links)
@@ -142,8 +145,16 @@ def load_stubs(planned_dir: Path, root: Path) -> list[Stub]:
     for f in sorted(planned_dir.glob("*.pyi")):
         tree = ast.parse(f.read_text(), filename=str(f))
         header, _ = parse_fields(ast.get_docstring(tree), _HEADER_FIELDS)
-        module = header.get("Module")
-        if not module:
+        # Header-only stubs (the API lives as skeleton code in src) need no module
+        has_symbols = any(
+            isinstance(
+                st,
+                (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.TypeAlias),
+            )
+            for st in tree.body
+        )
+        module = header.get("Module") or PACKAGE
+        if has_symbols and not header.get("Module"):
             msg = f"{f}: missing `Module:` header"
             raise ValueError(msg)
         issue = int(header["Issue"].lstrip("#")) if header.get("Issue") else None

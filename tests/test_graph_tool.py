@@ -350,6 +350,94 @@ def test_check_detects_problems(tmp_path: Path) -> None:
     assert any("param `runner` added" in d for d in report.implemented)
 
 
+SKELETON = {
+    "src/mxlpy/_planned.py": """
+        def todo(issue, *uses):
+            raise NotImplementedError
+
+
+        def planned(issue):
+            return lambda cls: cls
+    """,
+    "src/mxlpy/skel.py": """
+        from mxlpy._planned import planned, todo
+        from mxlpy.core import Model, Result, simulate
+
+
+        @planned(7)
+        class Plan:
+            name: str
+
+            def describe(self) -> str:
+                return self.name
+
+            def later(self) -> str:
+                todo(8)
+
+
+        def make_plan(model: Model) -> Plan:
+            res = simulate(model)
+            todo(7, res)
+
+
+        def extended(model: Model, new: float | None = None) -> Result:
+            if new is not None:
+                todo(7)
+            return simulate(model)
+    """,
+    "graph/planned/7_skeleton.pyi": '''
+        """Skeleton feature (header only).
+
+        Issue: 7
+        Title: skeleton
+        Blocked-by: 1
+        """
+    ''',
+}
+
+
+def test_skeleton_code(tmp_path: Path) -> None:
+    files = {**FILES, **SKELETON}
+    files["graph/capabilities.yaml"] = (
+        textwrap.dedent(FILES["graph/capabilities.yaml"])
+        + "planning:\n  providers: [skel.make_plan]\n"
+    )
+    g, report = build(_write_repo(tmp_path, files))
+    assert report.ok, report
+    make = g.nodes["mxlpy.skel.make_plan"]
+    assert (make.status, make.issue) == ("planned", 7)
+    assert ("mxlpy.skel.make_plan", "mxlpy.core.simulate") in _edges(g, "calls")
+    assert g.nodes["mxlpy.skel.Plan"].status == "planned"
+    assert g.nodes["mxlpy.skel.Plan.describe"].issue == 7  # member of a planned class
+    assert g.nodes["mxlpy.skel.Plan.later"].issue == 8  # own todo wins
+    # a guard plans only a part: the function stays code
+    assert g.nodes["mxlpy.skel.extended"].status == "code"
+    assert ("mxlpy.skel.extended", "issue:7") in _edges(g, "part_of")
+    # capabilities provided only by skeleton code are planned, not implemented
+    assert g.nodes["cap:planning"].status == "planned"
+    assert g.nodes["issue:7"].file is not None  # header stub
+    idx = q.Index.build(g)
+    rows = {r["id"]: r for r in q.planned(idx, "issue:7")}
+    assert rows["mxlpy.skel.extended"]["partial"]
+    assert not rows["mxlpy.skel.make_plan"]["partial"]
+    assert "mxlpy.skel.Plan.later" not in rows
+
+
+def test_skeleton_marker_needs_literal_issue(tmp_path: Path) -> None:
+    files = {**FILES, **SKELETON}
+    files["src/mxlpy/bad.py"] = """
+        from mxlpy._planned import todo
+
+        N = 3
+
+
+        def f() -> None:
+            todo(N)
+    """
+    _, report = build(_write_repo(tmp_path, files))
+    assert any("literal issue number" in e for e in report.errors)
+
+
 def test_lint_rules(built: tuple[Graph, BuildReport]) -> None:
     g, _ = built
     findings = lint(g)

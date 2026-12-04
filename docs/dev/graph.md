@@ -1,8 +1,10 @@
 # Dependency graph
 
 A typed, directed graph of MxlPy generated from the code (`scripts/mxlgraph`), extended by the
-**planned APIs** of open issues (`graph/planned/*.pyi`) and a **capability map**
-(`graph/capabilities.yaml`). It shows what currently depends on what, and what future
+**planned APIs** of open issues and a **capability map** (`graph/capabilities.yaml`). Planned APIs
+are written as type-checked skeleton code in `src/mxlpy` (functions ending in `todo(N, ...)`, classes
+decorated with `@planned(N)`, both from `mxlpy._planned`); `graph/planned/<issue>_*.pyi` holds each
+issue's header (title, `Blocked-by`, design notes) and may still declare symbols in stub syntax. It shows what currently depends on what, and what future
 functionality is likely to require. This page is a snapshot taken when these docs were built.
 `uv run python scripts/graph.py serve` opens the current state locally, and
 `uv run python scripts/graph.py query …` answers the same queries on the command line.
@@ -21,6 +23,7 @@ functionality is likely to require. This page is a snapshot taken when these doc
 | `impact X`                 | everything that transitively depends on `X`, plus the tests and notebooks to rerun |
 | `path A B`                 | shortest dependency path from `A` to `B`                                       |
 | `missing #266`             | capabilities an issue (or planned symbol) needs that no code provides yet      |
+| `planned #260`             | symbols an issue still has to implement (skeleton code, stub symbols, `todo` guards marked partial); command line only |
 | `untested [prefix]`        | public functions, methods and classes without a test referencing them           |
 | `overview [package]`       | packages (or the modules of one package) left to right from basic to high-level, layered by runtime imports, drawing only edges not implied by a longer path |
 | `dsm [package]`            | dependency structure matrix in the same order: row depends on column, cells above the diagonal go against the layering |

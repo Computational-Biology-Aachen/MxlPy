@@ -16,11 +16,12 @@ from .issues import derive_blocks
 from .lint import lint
 from .model import Graph
 from .planned import apply_stubs, load_stubs
+from .skeleton import apply_skeleton
 
 __all__ = ["BuildReport", "ROOT", "SCHEMA_VERSION", "build", "ensure", "source_hash"]
 
 ROOT = Path(__file__).resolve().parents[2]
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -71,6 +72,9 @@ def build(root: Path = ROOT) -> tuple[Graph, BuildReport]:
         stub_result = apply_stubs(g, res, load_stubs(planned_dir, root))
         report.errors.extend(stub_result.errors)
         report.implemented.extend(stub_result.implemented)
+    # Skeleton code (`todo(N)` / `@planned(N)`) before capabilities, so capabilities
+    # provided only by skeletons count as planned, not implemented.
+    report.errors.extend(apply_skeleton(g, root / "src"))
     cap = root / "graph" / "capabilities.yaml"
     if cap.exists():
         report.errors.extend(apply_capabilities(g, res, cap))

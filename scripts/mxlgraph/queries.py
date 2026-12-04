@@ -4,6 +4,7 @@
 
 The same semantics are implemented in `docs/assets/graph/core.js` for the viewer;
 `tests/test_graph_tool.py` checks both against `tests/assets/graph/queries.json`.
+`planned` (what an issue still has to implement) is command line only.
 
 Traversal follows the chosen edge types; a capability node passes on to its
 providers (deps) or from its providers to its requirers (rdeps), so "X requires
@@ -30,6 +31,7 @@ __all__ = [
     "node_info",
     "parse_edges",
     "path",
+    "planned",
     "rdeps",
     "resolve",
     "untested",
@@ -308,6 +310,31 @@ def missing(idx: Index, target: str) -> dict[str, Any]:
             }
         )
     return {"root": target, "missing": rows}
+
+
+def planned(idx: Index, target: str) -> list[dict[str, Any]]:
+    """Symbols still planned for issue `target` (stub symbols + skeleton code).
+
+    `partial` marks existing code that plans only a part (a `todo(N)` guard for a
+    new parameter / branch). An issue is implemented when this list is empty.
+    """
+    g = idx.g
+    rows = []
+    for e in idx.inc.get(target, ()):
+        if e.type != "part_of":
+            continue
+        n = g.nodes[e.source]
+        rows.append(
+            {
+                "id": n.id,
+                "kind": n.kind,
+                "where": "stub" if (n.file or "").endswith(".pyi") else "code",
+                "partial": n.status != "planned",
+                "file": n.file,
+                "line": n.line,
+            }
+        )
+    return sorted(rows, key=lambda r: (r["file"] or "", r["line"] or 0, r["id"]))
 
 
 def untested(

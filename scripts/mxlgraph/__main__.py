@@ -6,7 +6,8 @@
     build                      rebuild graph/build/graph.json
     check                      validate stubs + capabilities (exit 1 on problems)
     lint [--all] [--update-baseline]
-    query node X | deps X | rdeps X | path A B | impact X | missing X | untested [PREFIX]
+    query node X | deps X | rdeps X | path A B | impact X | missing X | planned #N
+                               | untested [PREFIX]
     issues [--mermaid] [--gh OWNER/REPO]
     serve [--out FILE] [--no-open]
 
@@ -111,6 +112,8 @@ def cmd_query(args: argparse.Namespace) -> int:
         )
     elif name == "missing":
         out = q.missing(idx, _one(g, args.args[0]))
+    elif name == "planned":
+        out = q.planned(idx, _one(g, args.args[0]))
     elif name == "untested":
         out = q.untested(
             idx, args.args[0] if args.args else "", include_private=args.private
@@ -136,6 +139,12 @@ def cmd_query(args: argparse.Namespace) -> int:
             print(f"    providers:   {prov}")
             if row["issues"]:
                 print(f"    issues:      {', '.join(f'#{i}' for i in row['issues'])}")
+    elif name == "planned":
+        for row in out:
+            loc = f"{row['file']}:{row['line']}" if row["line"] else row["file"] or ""
+            tag = " (partial)" if row["partial"] else ""
+            print(f"{row['kind']:>9} {row['id']}{tag}  {loc}")
+        print(f"{len(out)} planned")
     elif name == "untested":
         for nid in out:
             print(_label(g, nid))
@@ -292,7 +301,16 @@ def main(argv: list[str] | None = None) -> int:
     pq = sub.add_parser("query")
     pq.add_argument(
         "name",
-        choices=["node", "deps", "rdeps", "path", "impact", "missing", "untested"],
+        choices=[
+            "node",
+            "deps",
+            "rdeps",
+            "path",
+            "impact",
+            "missing",
+            "planned",
+            "untested",
+        ],
     )
     pq.add_argument("args", nargs="*")
     pq.add_argument("--edge", help="comma-separated edge types or `all`")
