@@ -2690,8 +2690,56 @@ def design_scores(
         Figure and Axes objects.
 
     """
-    fig, ax = _default_fig_ax(ax=ax, grid=grid)
-    todo(260, fig, ax, design.table)
+    table = design.table
+    table = table.loc[~table["failed"].astype(bool)] if "failed" in table else table
+    gain = table["gain"].to_numpy(dtype=float)
+    # Without gains (e.g. only scheduled rows) show the score
+    use_gain = bool(np.isfinite(gain).any())
+    values = gain if use_gain else table["score"].to_numpy(dtype=float)
+    keep = np.isfinite(values)
+    table, values = table.loc[keep], values[keep]
+    new_figure = ax is None
+    fig, ax = _default_fig_ax(
+        ax=ax, grid=grid, figsize=(6, max(2.0, 0.35 * len(values) + 1))
+    )
+    y = np.arange(len(values))
+    chosen = table["chosen"].to_numpy(dtype=float) > 0
+    scheduled = table["scheduled"].to_numpy(dtype=bool)
+    colors = [
+        "C1" if c else ("0.6" if s else "C0")
+        for c, s in zip(chosen, scheduled, strict=True)
+    ]
+    se = table["se"].to_numpy(dtype=float) if "se" in table else None
+    ax.barh(y, values, color=colors, xerr=se)
+    for yi, (v, cost, n) in enumerate(
+        zip(values, table["cost"].to_numpy(dtype=float), table["chosen"], strict=True)
+    ):
+        label = f"cost {cost:.3g}" + (f", chosen x{int(n)}" if n > 1 else "")
+        ax.annotate(
+            label,
+            (v, yi),
+            xytext=(3, 0),
+            textcoords="offset points",
+            va="center",
+            fontsize="small",
+        )
+    ax.set_yticks(y, [str(i) for i in table.index])
+    ax.invert_yaxis()
+    ax.axvline(0, color="0.4", linewidth=1)
+    name = type(design.criterion).__name__
+    ax.set(xlabel=f"{'gain' if use_gain else 'score'} of {name}")
+    ax.legend(
+        handles=[
+            Patch(color="C1", label="chosen"),
+            Patch(color="C0", label="not chosen"),
+            Patch(color="0.6", label="scheduled"),
+        ],
+        fontsize="small",
+        loc="lower right",
+    )
+    if new_figure:
+        fig.tight_layout()
+    return fig, ax
 
 
 def confidence_sets(

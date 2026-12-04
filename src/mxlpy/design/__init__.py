@@ -1,6 +1,6 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Optimal experimental design (planned, MxlPy #260 to #271).
+"""Optimal experimental design (MxlPy #260 to #271).
 
 Which experiment should be done next to learn the most about a mechanism?
 
@@ -19,8 +19,10 @@ Which experiment should be done next to learn the most about a mechanism?
   gradient-based EIG bounds `Pce` / `Ace` and adaptive policies
   (`train_policy`)
 
-The API exists as typed skeleton code; calling it raises
-`NotImplementedError("planned: MxlPy #N")` until the issue is implemented.
+Candidates, `information`, the FIM criteria and `next_experiment` /
+`batch` are implemented (#260). The rest of the API exists as typed
+skeleton code; calling it raises `NotImplementedError("planned: MxlPy #N")`
+until its issue is implemented. See `docs/optimal-experimental-design.ipynb`.
 """
 
 from __future__ import annotations

@@ -43,8 +43,6 @@ def _sampler_with_covariance() -> object:
 @pytest.mark.parametrize(
     ("call", "issue"),
     [
-        (lambda: design.Candidate(name="a", observables=["x"]), 260),
-        (lambda: design.DOptimal()(np.eye(2)), 260),
         (lambda: select.posterior_probabilities({}), 265),
         (_sampler_with_covariance, 265),
         (lambda: select.CorrectionLibrary().names(), 267),

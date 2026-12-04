@@ -21,7 +21,6 @@ import pandas as pd
 from scipy import stats
 
 from mxlpy import fit
-from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis._conditions import (
     check_condition,
@@ -375,7 +374,26 @@ class _Problem:
         model = deepcopy(model)
         runner = default_runner(model) if runner is None else runner
         precompile(runner, model)
-        todo(260, model, runner, transform)
+        part = Part(
+            name="",
+            data=pd.DataFrame(),
+            loss_fn=GaussianNll(1.0),
+            y0=None,
+            protocol=None,
+            parameters={},
+            local={},
+        )
+        return cls(
+            model=model,
+            parts=[part],
+            minimizer=fit.LeastSquaresMinimizer(),
+            runner=runner,
+            bounds={},
+            penalties=[],
+            transform=transform,
+            postprocess_fn=None,
+            standard_scale=False,
+        )
 
     @property
     def y0(self) -> dict[str, float] | None:

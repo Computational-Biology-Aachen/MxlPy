@@ -4,30 +4,59 @@
 
 from __future__ import annotations
 
+import itertools as it
+import math
+import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from functools import reduce
+from typing import TYPE_CHECKING, Any, cast
 
-from mxlpy._planned import planned, todo
-from mxlpy.design._criteria import _prior_matrix
-from mxlpy.design._information import Allocation, CandidateInformation, information
+import numpy as np
+import pandas as pd
+
+from mxlpy.design._criteria import _RTOL, _prior_matrix
+from mxlpy.design._information import (
+    Allocation,
+    CandidateInformation,
+    _grid,
+    _nominal,
+    _run_cost,
+    _sample_count,
+    _unique,
+    information,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
-
-    import pandas as pd
 
     from mxlpy import fit, identify
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import DesignCriterion
     from mxlpy.distributions import Prior
+    from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
     from mxlpy.select import Selection
     from mxlpy.types import AnyModel
 
 __all__ = ["Design", "batch", "next_experiment"]
 
+# Brute force over all k-multisets of the pool up to this many
+_TINY = 200
+# Fedorov exchange: relative improvement that counts, maximum passes
+_IMPROVEMENT = 1e-9
+_MAX_PASSES = 20
+# Vague ridge added to singular base information, relative to the largest
+# eigenvalue of all information together
+_VAGUE = 1e-6
 
-@planned(260)
+type _Key = tuple[int, float]
+"""Ranking key of an option, larger is better: (class, value).
+
+Class 1: zero cost and positive gain (ranked by gain), class 0: positive
+gain per cost, class -1: no positive gain (never added).
+"""
+
+
 @dataclass(kw_only=True)
 class Design:
     """Result of `next_experiment` / `batch` / `discriminate` / `optimise`.
@@ -39,14 +68,23 @@ class Design:
     best
         The best (first chosen) candidate
     candidates
-        The chosen candidates in order (`optimise`: the distinct local optima)
+        The chosen candidates in order, one entry per run (a candidate chosen
+        twice is done twice; `optimise`: the distinct local optima)
     allocation
-        The chosen samples per candidate
+        The chosen samples per candidate (replicates of repeated runs added up)
     table
-        One row per candidate: score, gain, cost, gain per cost, chosen,
-        scheduled (and `se` for stochastic criteria)
+        One row per candidate: score (base information plus that candidate
+        alone), gain over the base, cost, gain per cost, times chosen,
+        scheduled, number of samples, failed, prefiltered (left out by
+        `prefilter`; and `se` for stochastic criteria). Scheduled, failed and
+        prefiltered rows have no score. It ranks the candidates for the first pick, so a
+        candidate redundant with an earlier pick can rank high and stay
+        unchosen
     history
         Criterion per iteration and start (continuous `optimise`), else None
+    ridge
+        Ridge τ added to the prior information (given or, for singular
+        prior information, the automatic vague one)
 
     """
 
@@ -56,6 +94,7 @@ class Design:
     allocation: Allocation
     table: pd.DataFrame
     history: pd.DataFrame | None = None
+    ridge: float = 0.0
 
 
 def batch(
@@ -79,12 +118,30 @@ def batch(
     select_samples: bool = True,
     exchange: bool = True,
     runner: Any | None = None,
+    transform: Transform | None = "log",
 ) -> Design:
-    """Batch of k experiments: greedy by gain per cost + Fedorov exchange (brute force if tiny).
+    """Batch of k experiments: greedy by gain per cost + Fedorov exchange.
+
+    The k runs are chosen one by one, each the candidate with the best gain
+    of the criterion per cost given the runs before (a candidate may be
+    chosen more than once: a repeated experiment). Fedorov exchange then
+    swaps runs for other candidates while the criterion improves, within
+    the cost of the greedy design.
+
+    With a `budget` the design maximises the criterion within it: up to k
+    runs, by enumeration if the pool has at most 200 multisets of k
+    candidates, else the better of the greedy by gain per cost and a greedy
+    by gain alone, improved by exchange within the budget.
+
+    If the prior information plus the scheduled experiments is singular and
+    `ridge` is 0, a vague ridge (1e-6 times the largest eigenvalue of all
+    information together) is added with a warning, so the criteria rank the
+    first experiment too. Candidates whose simulation fails are left out
+    with a warning (`failed` in the table).
 
     Parameters
     ----------
-    model, parameters, model_weights, wrt, noise, runner
+    model, parameters, model_weights, wrt, noise, runner, transform
         As in `design.information`
     candidates
         Candidate experiments to choose from
@@ -94,7 +151,8 @@ def batch(
         Design criterion (larger is better)
     prior_information
         Information already available: a `FisherInformation`, a labelled
-        matrix or priors (converted to their information)
+        matrix (in the design's units) or priors (converted to their
+        information). Names outside `wrt` are marginalised out
     ridge
         τ added to the diagonal of the prior information
     scheduled
@@ -106,13 +164,29 @@ def batch(
         `(cheap, n)`: keep the n best candidates by `cheap` before scoring with
         an expensive `criterion` (profile criteria, `Eig`)
     select_samples
-        Choose the time points / observables within a candidate (relaxed
-        weights + rounding); False measures every sample of a candidate
+        Choose the time points / observables within a candidate: from every
+        sample once, drop samples while that raises gain per cost (or the
+        candidate exceeds the budget), keeping `min_spacing`, then add
+        replicates while that raises gain per cost. False measures every
+        sample of a candidate once
     exchange
         Improve the greedy batch by Fedorov exchange
 
+    Examples
+    --------
+        >>> d = design.batch(model, fitted, candidates, k=2,
+        ...                  criterion=design.DOptimal(), budget=10.0,
+        ...                  prior_information=identify.fisher_information(...))
+        >>> d.candidates, d.table
+
     """
-    pool = list(candidates)
+    if k < 1:
+        msg = f"k must be at least 1, not {k}"
+        raise ValueError(msg)
+    if budget is not None and not (math.isfinite(budget) and budget >= 0):
+        msg = f"budget must be finite and non-negative, not {budget}"
+        raise ValueError(msg)
+    pool = _unique(candidates)
     fixed = _scheduled(scheduled)
     info = information(
         model,
@@ -122,20 +196,43 @@ def batch(
         wrt=wrt,
         noise=noise,
         runner=runner,
+        transform=transform,
     )
+    nominal = _nominal_values(info)
     info.prior = _prior_matrix(
         prior_information,
         info.wrt,
-        info.parameters(info.models[0]).iloc[0],
+        nominal,
         ridge=ridge,
+        log=info.log_parameters,
     )
-    base = Allocation.whole(fixed)
+    base = _scheduled_allocation(scheduled, fixed)
+    requires = criterion.requires | (
+        frozenset() if prefilter is None else prefilter[0].requires
+    )
+    info.prefetch(requires)
+    pool = _without_failed(info, pool, fixed)
+    unfiltered = pool
+    used_ridge = ridge
+    # Rival models have different parameters: no shared ridge for them
+    if "jacobian" in requires and ridge == 0 and len(info.models) == 1:
+        used_ridge = _vague_ridge(info, base, pool)
     if prefilter is not None:
         # Same information, prior and scheduled experiments as the main pass
         pool = _apply_prefilter(info, pool, prefilter, base=base)
     info.prefetch(criterion.requires)
-    if _is_tiny(pool, k):
-        chosen = _brute_force(info, criterion, pool, k, base=base, budget=budget)
+    # With a budget the design maximises the criterion within it (exact for
+    # small pools); without one, greedy ranks by gain per cost
+    if budget is not None and _is_tiny(pool, k):
+        chosen = _brute_force(
+            info,
+            criterion,
+            pool,
+            k,
+            base=base,
+            budget=budget,
+            select_samples=select_samples,
+        )
     else:
         chosen = _greedy(
             info,
@@ -146,9 +243,56 @@ def batch(
             budget=budget,
             select_samples=select_samples,
         )
-        if exchange:
-            chosen = _exchange(info, criterion, pool, chosen, base=base, budget=budget)
-    todo(260, _design(info, criterion, chosen, base, fixed))
+        if budget is not None:
+            by_gain = _greedy(
+                info,
+                criterion,
+                pool,
+                k,
+                base=base,
+                budget=budget,
+                select_samples=select_samples,
+                ratio=False,
+            )
+            if _score(info, criterion, base, by_gain) > _score(
+                info, criterion, base, chosen
+            ):
+                chosen = by_gain
+        if exchange and chosen:
+            chosen = _exchange(
+                info,
+                criterion,
+                pool,
+                chosen,
+                base=base,
+                budget=_merged(Allocation(samples={}, cost=0.0), chosen).cost
+                if budget is None
+                else budget,
+                select_samples=select_samples,
+            )
+    if not chosen:
+        msg = "No candidate adds information" + (
+            "" if budget is None else " within the budget"
+        )
+        raise ValueError(msg)
+    if len(chosen) < k:
+        warnings.warn(
+            f"Only {len(chosen)} of {k} experiments add information"
+            + ("" if budget is None else " within the budget"),
+            stacklevel=2,
+        )
+    return _design(
+        info,
+        criterion,
+        chosen,
+        base,
+        fixed,
+        pool=pool,
+        prefiltered=[c for c in unfiltered if c not in pool],
+        budget=budget,
+        select_samples=select_samples,
+        ridge=used_ridge,
+    )
 
 
 def next_experiment(
@@ -170,36 +314,124 @@ def next_experiment(
     prefilter: tuple[DesignCriterion, int] | None = None,
     select_samples: bool = True,
     runner: Any | None = None,
+    transform: Transform | None = "log",
 ) -> Design:
-    """The single best next experiment (`batch(k=1)` without exchange)."""
-    todo(
-        260,
-        batch(
-            model,
-            parameters,
-            candidates,
-            model_weights=model_weights,
-            k=1,
-            criterion=criterion,
-            wrt=wrt,
-            noise=noise,
-            prior_information=prior_information,
-            ridge=ridge,
-            scheduled=scheduled,
-            budget=budget,
-            prefilter=prefilter,
-            select_samples=select_samples,
-            exchange=False,
-            runner=runner,
-        ),
+    """The single best next experiment (`batch(k=1)` without exchange).
+
+    Examples
+    --------
+        >>> d = design.next_experiment(model, fitted, candidates,
+        ...                            criterion=design.DOptimal())
+        >>> d.best, d.allocation.samples[d.best.name]
+
+    """
+    return batch(
+        model,
+        parameters,
+        candidates,
+        model_weights=model_weights,
+        k=1,
+        criterion=criterion,
+        wrt=wrt,
+        noise=noise,
+        prior_information=prior_information,
+        ridge=ridge,
+        scheduled=scheduled,
+        budget=budget,
+        prefilter=prefilter,
+        select_samples=select_samples,
+        exchange=False,
+        runner=runner,
+        transform=transform,
     )
 
 
 def _scheduled(scheduled: Sequence[Candidate] | Design | None) -> list[Candidate]:
     """Committed candidates (of a previous design or given)."""
+    if scheduled is None:
+        return []
     if isinstance(scheduled, Design):
-        todo(260, scheduled.candidates)
-    todo(260, scheduled)
+        return _unique(scheduled.candidates)
+    return _unique(scheduled)
+
+
+def _scheduled_allocation(
+    scheduled: Sequence[Candidate] | Design | None, fixed: Sequence[Candidate]
+) -> Allocation:
+    """Samples of the scheduled experiments, at zero cost.
+
+    A previous design's chosen samples, else every sample of the candidates.
+    """
+    if isinstance(scheduled, Design):
+        return Allocation(samples=dict(scheduled.allocation.samples), cost=0.0)
+    return Allocation(samples=Allocation.whole(fixed).samples, cost=0.0)
+
+
+def _nominal_values(info: CandidateInformation) -> pd.Series:
+    """Nominal value of every `wrt` name (first sample, else the model's)."""
+    models = {m: (info._models[m], info._samples[m]) for m in info.models}  # noqa: SLF001
+    return pd.Series(_nominal(models, info.wrt))
+
+
+def _without_failed(
+    info: CandidateInformation, pool: list[Candidate], fixed: Sequence[Candidate]
+) -> list[Candidate]:
+    """The pool without failed candidates; raises if a scheduled one or all failed."""
+    if not info.failed:
+        return pool
+    if failed := sorted({c.name for c in fixed} & set(info.failed)):
+        msg = f"The simulation of the scheduled experiments {failed} failed"
+        raise ValueError(msg)
+    out = [c for c in pool if c.name not in info.failed]
+    if not out:
+        msg = f"The simulation of every candidate failed: {info.failed}"
+        raise ValueError(msg)
+    warnings.warn(
+        f"Left out candidates whose simulation failed: {info.failed}", stacklevel=3
+    )
+    return out
+
+
+def _vague_ridge(
+    info: CandidateInformation, base: Allocation, pool: Sequence[Candidate]
+) -> float:
+    """Add a vague ridge to singular prior (+ scheduled) information, return τ (0: none).
+
+    Needed if prior + scheduled information is singular (the criteria can't
+    rank the first experiment), or if given prior information is singular on
+    its own (`DOptimal` reports the information gain over the prior). τ =
+    1e-6 times the largest eigenvalue of the information of prior, scheduled
+    and every candidate together (nominal sample).
+    """
+    model = info.models[0]
+    prior = (
+        np.zeros((len(info.wrt), len(info.wrt)))
+        if info.prior is None
+        else info.prior.to_numpy()
+    )
+    base_ok = _positive_definite(info._fisher(base, 0, model) + prior)  # noqa: SLF001
+    if base_ok and (info.prior is None or _positive_definite(prior)):
+        return 0.0
+    total = base.add(Allocation.whole(pool))
+    largest = float(np.linalg.eigvalsh(info._fisher(total, 0, model) + prior)[-1])  # noqa: SLF001
+    if not largest > 0:
+        msg = f"No candidate carries information about {info.wrt}"
+        raise ValueError(msg)
+    tau = _VAGUE * largest
+    eye = pd.DataFrame(np.eye(len(info.wrt)), index=info.wrt, columns=info.wrt)
+    info.prior = tau * eye if info.prior is None else info.prior + tau * eye
+    warnings.warn(
+        "The prior information (with the scheduled experiments) is singular: added a "
+        f"vague ridge {tau:.3g} so the criteria can rank the candidates; "
+        "pass ridge= to set it",
+        stacklevel=3,
+    )
+    return tau
+
+
+def _positive_definite(matrix: np.ndarray) -> bool:
+    ev = np.linalg.eigvalsh(matrix)
+    return bool(ev[-1] > 0 and ev[0] > _RTOL * ev[-1])
 
 
 def _apply_prefilter(
@@ -215,15 +447,33 @@ def _apply_prefilter(
     single candidate's singular information doesn't tie the ranking.
     """
     cheap, n = prefilter
+    if n < 1:
+        msg = f"The prefilter must keep at least one candidate, not {n}"
+        raise ValueError(msg)
     info.prefetch(cheap.requires)
-    options = [Allocation.whole([c]) for c in pool]
-    scores = [_gain(info, cheap, base, a) / max(a.cost, 1e-300) for a in options]
-    todo(260, scores, n)
+    current = cheap.score(info, base)
+    keys = [
+        _key(cheap.score(info, base.add(a)) - current, a.cost)
+        for a in (Allocation.whole([c]) for c in pool)
+    ]
+    order = sorted(range(len(pool)), key=lambda i: keys[i], reverse=True)
+    return [pool[i] for i in sorted(order[:n])]
 
 
 def _is_tiny(pool: Sequence[Candidate], k: int) -> bool:
-    """Whether brute force over all k-subsets is cheap enough."""
-    todo(260, pool, k)
+    """Whether brute force over all k-multisets of the pool is cheap enough."""
+    return math.comb(len(pool) + k - 1, k) <= _TINY
+
+
+def _key(gain: float, cost: float, *, ratio: bool = True) -> _Key:
+    """Ranking key of an option (see `_Key`); `ratio=False` ranks by gain alone."""
+    if not (math.isfinite(gain) and gain > 0):
+        return (-1, gain if not math.isnan(gain) else -math.inf)
+    if not ratio:
+        return (0, gain)
+    if cost <= 0:
+        return (1, gain)
+    return (0, gain / cost)
 
 
 def _gain(
@@ -233,10 +483,25 @@ def _gain(
     added: Allocation,
 ) -> float:
     """Criterion gain of adding `added` to `current`."""
-    todo(
-        260,
-        criterion.score(info, current.add(added)) - criterion.score(info, current),
-    )
+    return criterion.score(info, current.add(added)) - criterion.score(info, current)
+
+
+def _merged(base: Allocation, runs: Sequence[Allocation]) -> Allocation:
+    """`base` plus every run."""
+    return reduce(Allocation.add, runs, base)
+
+
+def _score(
+    info: CandidateInformation,
+    criterion: DesignCriterion,
+    base: Allocation,
+    runs: Sequence[Allocation],
+) -> float:
+    return criterion.score(info, _merged(base, runs))
+
+
+def _fits(cost: float, remaining: float) -> bool:
+    return cost <= remaining + 1e-12 * max(1.0, abs(remaining))
 
 
 def _select_samples(
@@ -246,12 +511,110 @@ def _select_samples(
     current: Allocation,
     *,
     budget: float | None,
-) -> Allocation:
-    """Samples (times x observables) within one candidate: relaxed weights + rounding.
+    ratio: bool = True,
+) -> Allocation | None:
+    """Samples (times x observables) within one candidate: backward elimination + replicates.
 
-    Respects `replicates`, `min_spacing` and the remaining budget.
+    From every sample once: drop the less informative time of the closest
+    pair closer than `min_spacing` until none is; then drop single samples
+    while that raises gain per cost (`ratio=False`: never, unless over the
+    budget) or the run exceeds the remaining budget; then add replicates (up
+    to `replicates` per sample) while that raises gain per cost (gain) and the
+    budget allows. None if no sample fits into the budget. `current` holds
+    the scheduled experiments (zero cost) and the runs chosen so far.
     """
-    todo(260, info, criterion, candidate, current, budget)
+    remaining = math.inf if budget is None else budget - current.cost
+    if not _fits(candidate.setup_cost, remaining):
+        return None
+    grid = _grid(candidate, 1.0)
+    w = grid.to_numpy(dtype=float).copy()
+    s_cur = criterion.score(info, current)
+
+    def evaluate(weights: np.ndarray) -> tuple[Allocation, float, _Key]:
+        """Run with these weights, its gain and ranking key."""
+        samples = pd.DataFrame(weights, index=grid.index, columns=grid.columns)
+        a = Allocation(
+            samples={candidate.name: samples}, cost=_run_cost(candidate, samples)
+        )
+        g = criterion.score(info, current.add(a)) - s_cur
+        return a, g, _key(g, a.cost, ratio=ratio)
+
+    if candidate.min_spacing and len(grid.index) > 1:
+        times = grid.index.to_numpy(dtype=float)
+        while True:
+            active = np.flatnonzero(w.sum(axis=1) > 0)
+            gaps = np.diff(times[active])
+            if not len(gaps) or gaps.min() >= candidate.min_spacing:
+                break
+            i = int(np.argmin(gaps))
+            options = []
+            for row in active[i : i + 2]:
+                trial = w.copy()
+                trial[row] = 0.0
+                options.append((evaluate(trial)[1], row))
+            # Drop the time whose removal keeps more information
+            _, drop = max(options, key=lambda o: (_nan_low(o[0]), -o[1]))
+            w[drop] = 0.0
+
+    a, _, key = evaluate(w)
+    while True:
+        over = not _fits(a.cost, remaining)
+        best: tuple[_Key, Allocation, np.ndarray] | None = None
+        for r, c in zip(*np.nonzero(w), strict=True):
+            trial = w.copy()
+            trial[r, c] -= 1.0
+            if not trial.any():
+                continue
+            ta, _, tk = evaluate(trial)
+            if best is None or tk > best[0]:
+                best = (tk, ta, trial)
+        if best is None:
+            break
+        if over or best[0] > key:
+            key, a, w = best
+            continue
+        break
+    if not _fits(a.cost, remaining):
+        return None
+    if candidate.replicates > 1:
+        while True:
+            best = None
+            for r, c in zip(
+                *np.nonzero((w > 0) & (w < candidate.replicates)), strict=True
+            ):
+                trial = w.copy()
+                trial[r, c] += 1.0
+                ta, _, tk = evaluate(trial)
+                if _fits(ta.cost, remaining) and (best is None or tk > best[0]):
+                    best = (tk, ta, trial)
+            if best is None or not best[0] > key:
+                break
+            key, a, w = best
+    return a
+
+
+def _nan_low(x: float) -> float:
+    return -math.inf if math.isnan(x) else x
+
+
+def _option(
+    info: CandidateInformation,
+    criterion: DesignCriterion,
+    candidate: Candidate,
+    current: Allocation,
+    *,
+    budget: float | None,
+    select_samples: bool,
+    ratio: bool = True,
+) -> Allocation | None:
+    """One run of a candidate given `current`, None if it doesn't fit the budget."""
+    if select_samples:
+        return _select_samples(
+            info, criterion, candidate, current, budget=budget, ratio=ratio
+        )
+    a = Allocation.whole([candidate])
+    remaining = math.inf if budget is None else budget - current.cost
+    return a if _fits(a.cost, remaining) else None
 
 
 def _greedy(
@@ -263,30 +626,96 @@ def _greedy(
     base: Allocation,
     budget: float | None,
     select_samples: bool,
-) -> Allocation:
-    """Add the candidate with the best gain per cost k times."""
-    current = base
-    options = [
-        _select_samples(info, criterion, c, current, budget=budget)
-        if select_samples
-        else Allocation.whole([c])
-        for c in pool
-    ]
-    gains = [_gain(info, criterion, current, a) / max(a.cost, 1e-300) for a in options]
-    todo(260, gains, k)
+    ratio: bool = True,
+) -> list[Allocation]:
+    """Add the candidate with the best gain per cost (gain) up to k times.
+
+    The first run is the best option even without a positive gain (ranked by
+    gain then); later runs stop early when no candidate fits the remaining
+    budget or adds to the criterion. Raises if no candidate fits the budget
+    at all.
+    """
+    runs: list[Allocation] = []
+    for step in range(k):
+        current = _merged(base, runs)
+        s_cur = criterion.score(info, current)
+        best: tuple[_Key, Allocation] | None = None
+        affordable = False
+        for c in pool:
+            a = _option(
+                info,
+                criterion,
+                c,
+                current,
+                budget=budget,
+                select_samples=select_samples,
+                ratio=ratio,
+            )
+            if a is None:
+                continue
+            affordable = True
+            key = _key(
+                criterion.score(info, current.add(a)) - s_cur, a.cost, ratio=ratio
+            )
+            # The first run is always chosen (non-monotone criteria such
+            # as ModifiedE can lose with every experiment), later ones only
+            # with a positive gain
+            if (key[0] >= 0 or step == 0) and (best is None or key > best[0]):
+                best = (key, a)
+        if step == 0 and not affordable:
+            msg = f"No candidate fits into the budget {budget}"
+            raise ValueError(msg)
+        if best is None:
+            break
+        runs.append(best[1])
+    return runs
 
 
 def _exchange(
     info: CandidateInformation,
     criterion: DesignCriterion,
     pool: Sequence[Candidate],
-    chosen: Allocation,
+    chosen: list[Allocation],
     *,
     base: Allocation,
     budget: float | None,
-) -> Allocation:
-    """Fedorov exchange: swap chosen for unchosen candidates while the criterion improves."""
-    todo(260, info, criterion, pool, chosen, base, budget)
+    select_samples: bool,
+) -> list[Allocation]:
+    """Fedorov exchange: swap chosen runs for pool candidates while the criterion improves.
+
+    The new run's samples are chosen given the other runs, within the budget.
+    """
+    runs = list(chosen)
+    best = _score(info, criterion, base, runs)
+    for _ in range(_MAX_PASSES):
+        improved = False
+        for i in range(len(runs)):
+            others = _merged(base, runs[:i] + runs[i + 1 :])
+            for c in pool:
+                a = _option(
+                    info,
+                    criterion,
+                    c,
+                    others,
+                    budget=budget,
+                    select_samples=select_samples,
+                )
+                if a is None:
+                    continue
+                value = criterion.score(info, others.add(a))
+                if _improves(value, best):
+                    runs[i], best, improved = a, value, True
+                    others = _merged(base, runs[:i] + runs[i + 1 :])
+        if not improved:
+            break
+    return runs
+
+
+def _improves(value: float, best: float) -> bool:
+    """Whether `value` beats `best` by more than the relative tolerance."""
+    if not math.isfinite(best):
+        return value > best
+    return value > best + _IMPROVEMENT * max(1.0, abs(best))
 
 
 def _brute_force(
@@ -297,17 +726,122 @@ def _brute_force(
     *,
     base: Allocation,
     budget: float | None,
-) -> Allocation:
-    """Best k-subset within the budget by enumeration."""
-    todo(260, info, criterion, pool, k, base, budget)
+    select_samples: bool,
+) -> list[Allocation]:
+    """Best multiset of at most k runs within the budget, by enumeration.
+
+    Every candidate's samples are chosen once, against `base`. Fewer than k
+    runs can win under a budget (one expensive, informative experiment over
+    several cheap ones). Runs are ordered by their gain alone.
+    """
+    options = [
+        _option(info, criterion, c, base, budget=budget, select_samples=select_samples)
+        for c in pool
+    ]
+    feasible = [a for a in options if a is not None]
+    if not feasible:
+        msg = f"No candidate fits into the budget {budget}"
+        raise ValueError(msg)
+    single = [_nan_low(_score(info, criterion, base, [a])) for a in feasible]
+    s_base = criterion.score(info, base)
+    best: tuple[float, tuple[int, ...]] | None = None
+    for size in range(1, k + 1):
+        for subset in it.combinations_with_replacement(range(len(feasible)), size):
+            if budget is not None and not _fits(
+                sum(feasible[i].cost for i in subset), budget
+            ):
+                continue
+            value = _score(info, criterion, base, [feasible[i] for i in subset])
+            # Strictly better: of equal designs, the one with fewer runs
+            if value > s_base and (best is None or value > best[0]):
+                best = (value, subset)
+    if best is None:
+        # Nothing adds to the criterion (non-monotone criteria): the best single run
+        return [feasible[int(np.argmax(single))]]
+    order = sorted(best[1], key=lambda i: single[i], reverse=True)
+    return [feasible[i] for i in order]
 
 
 def _design(
     info: CandidateInformation,
     criterion: DesignCriterion,
-    chosen: Allocation,
+    chosen: list[Allocation],
     base: Allocation,
     scheduled: Sequence[Candidate],
+    *,
+    pool: Sequence[Candidate],
+    prefiltered: Sequence[Candidate],
+    budget: float | None,
+    select_samples: bool,
+    ridge: float,
 ) -> Design:
-    """The result with its per-candidate table (score, gain, cost, chosen, scheduled, se)."""
-    todo(260, info, criterion, chosen, base, scheduled)
+    """The result with its per-candidate table (score, gain, cost, chosen, scheduled, se).
+
+    Candidates the prefilter left out, failed and scheduled ones get rows
+    without a score.
+    """
+    names = [next(iter(run.samples)) for run in chosen]
+    s_base = criterion.score(info, base)
+    stochastic = callable(getattr(criterion, "score_se", None))
+    rows: dict[str, dict[str, Any]] = {}
+    for c in pool:
+        a = _option(
+            info, criterion, c, base, budget=budget, select_samples=select_samples
+        )
+        row: dict[str, Any] = {
+            "score": math.nan,
+            "gain": math.nan,
+            "cost": math.nan,
+            "gain_per_cost": math.nan,
+            "chosen": names.count(c.name),
+            "scheduled": False,
+            "samples": 0.0,
+            "failed": False,
+            "prefiltered": False,
+        }
+        if a is not None:
+            if stochastic:
+                value, se = cast(Any, criterion).score_se(info, base.add(a))
+                row["se"] = se
+            else:
+                value = criterion.score(info, base.add(a))
+            gain = value - s_base
+            row |= {
+                "score": value,
+                "gain": gain,
+                "cost": a.cost,
+                "gain_per_cost": _per_cost(gain, a.cost),
+                "samples": _sample_count(a),
+            }
+        rows[c.name] = row
+    empty = {"chosen": 0, "scheduled": False, "samples": 0.0, "failed": False}
+    for c in prefiltered:
+        rows[c.name] = empty | {"prefiltered": True}
+    for name in info.failed:
+        rows.setdefault(name, empty | {"failed": True})
+    for c in scheduled:
+        if c.name not in rows:
+            own = Allocation(samples={c.name: base.samples[c.name]}, cost=0.0)
+            rows[c.name] = empty | {"samples": _sample_count(own)}
+        rows[c.name] |= {"scheduled": True}
+    table = pd.DataFrame.from_dict(rows, orient="index")
+    table["prefiltered"] = table["prefiltered"].fillna(value=False).astype(bool)
+    table.index.name = "candidate"
+    table = table.sort_values("gain_per_cost", ascending=False, na_position="last")
+    candidates = [info._candidate(n) for n in names]  # noqa: SLF001
+    return Design(
+        criterion=criterion,
+        best=candidates[0],
+        candidates=candidates,
+        allocation=_merged(Allocation(samples={}, cost=0.0), chosen),
+        table=table,
+        ridge=ridge,
+    )
+
+
+def _per_cost(gain: float, cost: float) -> float:
+    if math.isnan(gain):
+        return math.nan
+    if cost <= 0:
+        return math.inf if gain > 0 else (0.0 if gain == 0 else -math.inf)
+    return gain / cost
