@@ -45,6 +45,17 @@ independent devil's-advocate review. The signature changes are marked.
     gets s/σ capped at 1e3, so open cells rank first (Steiert) and tie with each other (ties go by cost and
     order).
   - A *failed* side gives a NaN gain, which `_key` ranks last. A fit failure must not rank first.
+  - Implementation review (2026-12-04), two amendments:
+    - A `bound` side of a *prediction* profile or band is finite: the most extreme reachable prediction
+      (`PredictionProfile.ci`), e.g. a product that can't exceed its substrate (the notebook's P → S₀ at late
+      times). It is a closed interval, not unbounded uncertainty, so only infinite sides (`max_steps`) get the cap.
+      Capping `bound` would rank the saturated cells first.
+    - A failed cell (and a candidate whose simulation failed) contributes 0 instead of NaN. NaN poisoned every
+      comparison `score(base + a) − score(base)` once the scheduled or base allocation held a failed cell. With
+      0, the cell still ranks last (`_key` puts gains ≤ 0 behind every positive one) and is never chosen.
+    - An infinite side whose status says it crossed the threshold (`prediction_band` returned this at the end of
+      a saturating band in the notebook) counts as failed, not capped: only infinite sides that stopped open
+      (`max_steps`, `bound`) get the cap, else an inconsistent profile ranks first.
 - **SIGNATURE: `targets` is removed.** A target that the allocation does not measure cannot change with the
   allocation, so it would contribute a constant and no gain. The planned helper `_target_predictions` becomes
   the Predictions of a candidate's cells.
@@ -58,8 +69,12 @@ independent devil's-advocate review. The signature changes are marked.
 - **Draws are made per target, from a defined measure.**
   - For each target t: n_draws parameter vectors from t's own profile (a `profile_likelihood` for a parameter
     name, a `prediction_profile` for a `Prediction`).
-  - Weights: w_i ∝ exp(−δ_i/2)·Δx_i (trapezoid spacing in the target coordinate). This is the profile-likelihood
-    confidence density of the target, with the nuisance parameters at their conditional optima.
+  - Weights: w_i ∝ exp(−δ_i)·Δx_i (trapezoid spacing in the target coordinate, log10 for a log-transformed
+    parameter). This is the profile-likelihood confidence density of the target, with the nuisance parameters at
+    their conditional optima.
+  - Implementation note (2026-12-04): the grill wrote exp(−δ_i/2), which is right for δ on the deviance scale
+    (−2 log LR). MxlPy's profile δ is the increase of the negative log-likelihood (threshold χ²/2), so the
+    likelihood ratio is exp(−δ).
   - The spacing factor removes the bias from step density. Pooling the profiles of different targets would have
     weighted by step density as well, so it is dropped.
 - **Common random numbers:**
@@ -89,12 +104,21 @@ independent devil's-advocate review. The signature changes are marked.
 
 - **A likelihood is required:** `is_likelihood(condition_losses(data, loss_fn))` in `__post_init__`, as in
   `RobustMaxMin`. The thresholds come from α.
+- **SIGNATURE (additive, implementation): an `alpha` field** (default 0.95, checked like `RobustMaxMin`'s), the
+  α of the thresholds and of the χ²₁(α) in `PredictionWidth`'s half width.
+- **Both reject a single data set with settings** (y0, protocol, parameters, local, scenario; found in
+  implementation). In the identify calls, predictions inherit the settings of the only data set, while the
+  design's predictions (`design.information` is data-free) don't, and for `ExpectedShrinkage` the inheritance
+  would stop once the outcome conditions are added for the refits, so bands, targets and simulated candidates
+  would change meaning. Settings belong in the model then, or the data has several sets.
 - **SIGNATURE (additive): `bounds`, `prior`, `penalty`, `transform` fields**, passed through to the
   identify calls.
   - Without them the criterion profiles a different problem than the one the user fitted. Fit bounds or a prior
     close intervals that would otherwise rank as open.
   - Follow-up (TODO §11): the same fields for `RobustMaxMin`.
-- **Single model, single sample**, checked at the first `score` call before any profile is computed.
+- **Single model, single sample**, checked at the first `score` call before any profile is computed. Also
+  rejected: per-sample views (`Expected(...)`, or a prefilter that wraps the criterion over several samples),
+  which would recompute the same profiles at the same optimum once per sample (implementation review).
   `prediction_profile` refits to the optimum first, so profiling at several posterior samples would be
   redundant.
 - **Cache in `info._cache`** (the `RobustMaxMin` pattern, keyed by the criterion identity), not on the criterion.
@@ -123,8 +147,10 @@ of an absolute width. No separate function.
   - Named targets are evaluated at `time_points` (None means the steady state).
   - `Prediction` targets use their own settings and time.
 - **`parameter_set`** holds the boundary points with a `pair` column and an `open` flag.
-  - A side that stopped at `max_steps` or `failed` is flagged `open` and counted in a warning. `bound` is closed
-    by the fit bounds.
+  - A side that stopped at `max_steps` or `failed` is flagged `open` and counted in a warning. The grill had
+    `bound` closed by the fit bounds; `profile_wise_prediction` takes no fit bounds, so `bound` is the end of the
+    profiled range (unbounded) and is flagged `open` too (implementation review). Follow-up (TODO §11):
+    `bounds` / `prior` / `transform` pass-through for `profile_wise_prediction`, then `bound` is closed again.
   - The band stays finite, and the docs call it an inner approximation on open directions.
 - The union over pairs of pairwise χ²₂ sets has no simultaneous coverage. This is documented as approximate
   (Simpson & Maclaren 2023).

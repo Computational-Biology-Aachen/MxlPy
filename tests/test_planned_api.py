@@ -90,7 +90,7 @@ def _flow_criteria(
         design.RobustMaxMin(data=data),
         design.Expected(criterion=design.DOptimal(), aggregate=0.1),
         design.PredictionWidth(data=data),
-        design.ExpectedShrinkage(data=data),
+        design.ExpectedShrinkage(data=data, targets=[target]),
         design.Eig(target=target),
         design.ModelEig(),
         design.PredictiveDivergence(),
@@ -102,7 +102,7 @@ def _flow_criteria(
 
 def _flow_stochastic(data: pd.DataFrame) -> list[design.StochasticCriterion]:
     return [
-        design.ExpectedShrinkage(data=data),
+        design.ExpectedShrinkage(data=data, targets=["k"]),
         design.Eig(),
         design.ModelEig(),
         design.PredictiveDivergence(),
