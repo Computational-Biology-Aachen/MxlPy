@@ -496,11 +496,14 @@ def _vague_ridge(
 ) -> float:
     """Add a vague ridge to singular prior (+ scheduled) information, return τ (0: none).
 
-    Needed if prior + scheduled information is singular (the criteria can't
-    rank the first experiment), or if given prior information is singular on
-    its own (`DOptimal` reports the information gain over the prior). τ =
-    1e-6 times the largest eigenvalue of the information of prior, scheduled
-    and every candidate together (nominal sample).
+    Needed if prior + scheduled information is singular at some parameter
+    sample with positive weight (the criteria can't rank the first
+    experiment there), or if given prior information is singular on its own
+    (`DOptimal` reports the information gain over the prior). τ = 1e-6 times
+    the weighted median over those samples of the largest eigenvalue of the
+    information of prior, scheduled and every candidate together; one τ for
+    every sample (the prior is a fixed belief), so an extreme sample doesn't
+    make the ridge non-vague at the typical ones.
     """
     model = info.models[0]
     prior = (
@@ -508,15 +511,35 @@ def _vague_ridge(
         if info.prior is None
         else info.prior.to_numpy()
     )
-    base_ok = _positive_definite(info._fisher(base, 0, model) + prior)  # noqa: SLF001
+    weights = info.sample_weights[model].to_numpy(dtype=float)
+    samples = [int(i) for i in np.flatnonzero(weights > 0)]
+    base_fim = {i: info._fisher(base, i, model) for i in samples}  # noqa: SLF001
+    base_ok = all(_positive_definite(f + prior) for f in base_fim.values())
     if base_ok and (info.prior is None or _positive_definite(prior)):
         return 0.0
     total = base.add(Allocation.whole(pool))
-    largest = float(np.linalg.eigvalsh(info._fisher(total, 0, model) + prior)[-1])  # noqa: SLF001
-    if not largest > 0:
+    largest = np.array(
+        [
+            np.linalg.eigvalsh(info._fisher(total, i, model) + prior)[-1]  # noqa: SLF001
+            for i in samples
+        ]
+    )
+    typical = _weighted_median(largest, weights[samples])
+    if not typical > 0:
         msg = f"No candidate carries information about {info.wrt}"
+        if len(samples) > 1:
+            msg += " at most of the (weighted) parameter samples"
         raise ValueError(msg)
-    tau = _VAGUE * largest
+    tau = _VAGUE * typical
+    ridged = prior + tau * np.eye(len(info.wrt))
+    for i, f in base_fim.items():
+        sign, logdet = np.linalg.slogdet(f + ridged)
+        if not (sign > 0 and math.isfinite(logdet)):
+            msg = (
+                f"The vague ridge {tau:.3g} doesn't make the prior (+ scheduled) "
+                f"information positive definite at parameter sample {i}; pass ridge="
+            )
+            raise ValueError(msg)
     eye = pd.DataFrame(np.eye(len(info.wrt)), index=info.wrt, columns=info.wrt)
     info.prior = tau * eye if info.prior is None else info.prior + tau * eye
     warnings.warn(
@@ -526,6 +549,13 @@ def _vague_ridge(
         stacklevel=3,
     )
     return tau
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    """Lower weighted median: the smallest value with at least half the weight at or below it."""
+    order = np.argsort(values, kind="stable")
+    cumulative = np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(cumulative, 0.5 * cumulative[-1])])
 
 
 def _positive_definite(matrix: np.ndarray) -> bool:

@@ -15,6 +15,7 @@ import pytest
 from mxlpy import KineticModelBuilder, Simulator, design, fit, fns, identify
 from mxlpy.design._information import CandidateInformation
 from mxlpy.design._robust import _aggregate, _at_sample
+from mxlpy.design._select import _weighted_median
 
 T = np.linspace(0.5, 6.0, 12)
 A = 2.0
@@ -381,6 +382,33 @@ def test_sigma_points_from_a_fim() -> None:
 ###############################################################################
 # Selection over samples: vague ridge, prefilter, the parameter-design flow
 ###############################################################################
+
+
+def test_vague_ridge_uses_the_weighted_median_over_samples() -> None:
+    samples = pd.DataFrame({"k1": [0.5, 1.0, 2.0], "k2": [0.5, 0.5, 0.5]})
+    weights = pd.Series([0.0, 0.5, 0.5])
+    posterior = _Posterior(samples, weights)
+    with pytest.warns(UserWarning, match="vague ridge"):
+        d = design.next_experiment(
+            _chain(),
+            posterior,
+            _candidates(),
+            criterion=design.Expected(criterion=design.DOptimal()),
+            noise=NOISE,
+        )
+    info = design.information(_chain(), posterior, _candidates(), noise=NOISE)
+    total = design.Allocation.whole(_candidates())
+    largest = np.array([np.linalg.eigvalsh(info._fisher(total, i))[-1] for i in (1, 2)])
+    assert d.ridge == pytest.approx(1e-6 * largest.min(), rel=1e-8)
+    assert np.isfinite(d.table["score"].to_numpy(dtype=float)).any()
+
+
+def test_weighted_median() -> None:
+    v = np.array([3.0, 1.0, 2.0])
+    assert _weighted_median(v, np.array([1.0, 1.0, 1.0])) == 2.0
+    assert _weighted_median(v, np.array([0.1, 0.1, 0.8])) == 2.0
+    assert _weighted_median(v, np.array([0.6, 0.2, 0.2])) == 3.0
+    assert _weighted_median(v, np.array([0.25, 0.25, 0.5])) == 2.0
 
 
 class _Posterior:
