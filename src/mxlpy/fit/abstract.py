@@ -35,10 +35,15 @@ __all__ = [
     "InitialGuess",
     "JointFit",
     "LOGGER",
+    "M",
     "MixedSettings",
     "Posterior",
     "PostprocessFn",
     "Setting",
+    "WEIGHT_BOUNDS",
+    "as_conditions",
+    "with_weight_bounds",
+    "without_weights",
 ]
 
 

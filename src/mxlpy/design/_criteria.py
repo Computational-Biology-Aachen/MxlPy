@@ -27,6 +27,7 @@ __all__ = [
     "EOptimal",
     "FimCriterion",
     "ModifiedE",
+    "Requirement",
     "StochasticCriterion",
 ]
 
