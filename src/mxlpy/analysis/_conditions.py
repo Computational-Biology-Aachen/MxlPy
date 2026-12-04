@@ -72,6 +72,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "check_condition",
+    "check_hidden_states",
     "check_parameters",
     "output_window",
     "overridden",
@@ -263,6 +264,25 @@ def check_parameters(
     """
     _check_overlap(
         name, s, model, parameters, what="the parameters {} it sets itself", reads=False
+    )
+
+
+def check_hidden_states(
+    name: str, s: Scenario, model: DynamicModel, hidden: Iterable[str]
+) -> None:
+    """Raise if a scenario sets or edits hidden states whose h(0) is fitted.
+
+    The fitted h(0) of an augmented fit (`fit_h0`) is where the chain's
+    hidden states start, so a scenario setting or editing them would
+    silently override it. Reading them is fine: their derivatives are carried.
+    """
+    _check_overlap(
+        f"Condition {name!r}",
+        s,
+        model,
+        hidden,
+        what="the hidden states {}, whose h(0) is fitted (fit_h0)",
+        reads=False,
     )
 
 
@@ -580,7 +600,8 @@ def _key(run: _Run, prefix: Scenario, wrt: list[str] | None) -> tuple[Any, ...]:
     return (
         id(prefix),
         m._structure,  # noqa: SLF001
-        tuple(sorted(m.get_parameter_values().items())),
+        # weights of hidden-state blocks change the prefix's trajectory too
+        tuple(sorted(m.get_addressable_values().items())),
         tuple(sorted(m.get_initial_conditions().items())),
         None if wrt is None else tuple(wrt),
         repr(run.integrator),
