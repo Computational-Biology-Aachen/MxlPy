@@ -625,11 +625,7 @@ class Skewnorm:
     scale: float
     a: float
 
-    def sample(
-        self,
-        num: int,
-        rng: np.random.Generator | None = None,  # noqa: ARG002
-    ) -> Array:
+    def sample(self, num: int, rng: np.random.Generator | None = None) -> Array:
         """Generate random samples from the skewed normal distribution.
 
         Parameters
@@ -637,11 +633,16 @@ class Skewnorm:
         num
             Number of samples to generate
         rng
-            The random generator argument is unused but required for API compatibility
+            Random number generator
 
         """
+        if rng is None:
+            rng = RNG
         return cast(
-            Array, stats.skewnorm(self.a, loc=self.loc, scale=self.scale).rvs(num)
+            Array,
+            stats.skewnorm.rvs(
+                self.a, loc=self.loc, scale=self.scale, size=num, random_state=rng
+            ),
         )
 
     def log_pdf(self, x: float) -> float:
@@ -726,11 +727,7 @@ class GaussianKde:
         ax.set_frame_on(False)
         return fig, ax
 
-    def sample(
-        self,
-        num: int,
-        rng: np.random.Generator | None = None,  # noqa: ARG002
-    ) -> Array:
+    def sample(self, num: int, rng: np.random.Generator | None = None) -> Array:
         """Generate random samples from the kde.
 
         Parameters
@@ -738,10 +735,12 @@ class GaussianKde:
         num
             Number of samples to generate
         rng
-            Random number generator. Unused but required for API compatibility
+            Random number generator
 
         """
-        return cast(Array, self.kde.resample(num)[0])
+        if rng is None:
+            rng = RNG
+        return cast(Array, self.kde.resample(num, seed=rng)[0])
 
     def log_pdf(self, x: float) -> float:
         """Log probability density at `x` (-inf outside the support)."""

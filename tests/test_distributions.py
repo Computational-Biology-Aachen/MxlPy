@@ -200,3 +200,45 @@ def test_penalty_of_prior_without_residual() -> None:
 def test_beta_with_unbounded_density_has_no_penalty() -> None:
     with pytest.raises(ValueError, match="unbounded density"):
         Beta(0.5, 2.0).penalty_residual(0.3)
+
+
+_PRIORS = [
+    Beta(2, 3),
+    Uniform(1, 3),
+    Uniform(-1, 1),
+    LogUniform(0.1, 10),
+    Normal(1, 2),
+    LogNormal(0, 1),
+    Laplace(0.5, 2),
+    SoftBounds(1, 3, 0.5),
+    SoftBounds(0.1, 10, 0.3, log=True),
+    Skewnorm(0, 1, 2),
+    GaussianKde.from_data(
+        np.random.default_rng(3).normal([0.0, 4.0], 1.0, (50, 2)).ravel()
+    ),
+]
+
+
+@pytest.mark.parametrize("dist", _PRIORS, ids=lambda d: type(d).__name__)
+def test_samples_follow_the_normalised_log_pdf(dist: Normal) -> None:
+    # fit.smc draws its particles with `sample` and moves them with `log_pdf`,
+    # and its evidence needs the density to be normalised: both have to agree.
+    # Integrate on the scale the samplers use (log x for positive supports).
+    draws = dist.sample(4000, np.random.default_rng(0))
+    log = dist.positive_support
+    assert (draws > 0).all() or not log
+    t = np.log(draws) if log else draws
+    pad = 6 * float(np.std(t))
+    grid = np.linspace(t.min() - pad, t.max() + pad, 40_001)
+    x = np.exp(grid) if log else grid
+    density = np.exp([dist.log_pdf(float(v)) for v in x]) * (x if log else 1.0)
+    cdf = integrate.cumulative_trapezoid(density, grid, initial=0.0)
+    assert cdf[-1] == pytest.approx(1.0, abs=2e-3)
+    assert stats.kstest(np.interp(t, grid, cdf), "uniform").pvalue > 1e-3
+
+
+@pytest.mark.parametrize("dist", _PRIORS, ids=lambda d: type(d).__name__)
+def test_sample_uses_the_rng(dist: Normal) -> None:
+    a = dist.sample(5, np.random.default_rng(1))
+    b = dist.sample(5, np.random.default_rng(1))
+    np.testing.assert_array_equal(a, b)
