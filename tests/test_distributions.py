@@ -219,6 +219,8 @@ _PRIORS = [
 ]
 
 
+# 40 001 scalar log_pdf calls: the KDE alone takes ~50 s (near the default 60 s)
+@pytest.mark.timeout(240)
 @pytest.mark.parametrize("dist", _PRIORS, ids=lambda d: type(d).__name__)
 def test_samples_follow_the_normalised_log_pdf(dist: Normal) -> None:
     # fit.smc draws its particles with `sample` and moves them with `log_pdf`,
