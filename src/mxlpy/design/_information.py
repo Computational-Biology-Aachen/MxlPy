@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import weakref
 from collections.abc import Mapping
@@ -71,6 +72,16 @@ def _grid(candidate: Candidate, value: float) -> pd.DataFrame:
         index=index,
         columns=columns,
     )
+
+
+def _cell_hash(candidate: str, time: float, observable: str) -> int:
+    """Stable 64-bit hash of a cell (independent of the process and its hash seed).
+
+    Keys the common random numbers of the stochastic criteria, so a cell's
+    noise doesn't depend on which other cells an allocation holds.
+    """
+    raw = f"{candidate}\0{float(time)!r}\0{observable}".encode()
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "little")
 
 
 def _sample_count(allocation: Allocation) -> float:
@@ -444,6 +455,66 @@ class CandidateInformation:
         )
         # Holding the targets keeps their ids from being reused
         self._targets[key] = (targets, out)
+        return out
+
+    def target_predictions(
+        self,
+        target: Prediction | Sequence[Prediction],
+        sample: int | None = None,
+        model_name: str | None = None,
+    ) -> pd.DataFrame:
+        """Values of target predictions per parameter sample (goal-oriented Bayesian criteria).
+
+        Rows are the parameter samples (all, or only `sample`), one column
+        per target. One simulation per sample and target, cached like
+        `target_jacobian`. Raises if a target can't be simulated at a sample.
+        """
+        name = self._model_name(model_name)
+        targets = [target] if isinstance(target, Prediction) else list(target)
+        key = ("target-predictions", name, tuple(id(t) for t in targets))
+        cached = self._cache.get(key)
+        if cached is None or not all(
+            a is b for a, b in zip(cached[0], targets, strict=True)
+        ):
+            # Holding the targets keeps their ids from being reused
+            cached = (targets, {})
+            self._cache[key] = cached
+        values: dict[int, Array] = cached[1]
+        samples = range(self._n_samples(name)) if sample is None else [sample]
+        rows = []
+        for i in samples:
+            row = self._row(name, i)
+            if row not in values:
+                values[row] = self._target_values(name, i, targets)
+            rows.append(values[row])
+        return pd.DataFrame(
+            np.vstack(rows),
+            index=pd.Index(list(samples), name="sample"),
+            columns=pd.Index([t.target for t in targets], name="target"),
+        )
+
+    def _target_values(
+        self, name: str, sample: int, targets: Sequence[Prediction]
+    ) -> Array:
+        """Target predictions at one parameter sample of a model."""
+        pars = self._samples[name].iloc[sample]
+        at_sample = _with_sample(self._models[name], pars)
+        problem = replace(self._problems[name], model=at_sample)
+        local = tuple(v for t in targets for v in (t.local or {}).values())
+        values = _evaluation_values(at_sample, pars, self._wrt(name), extra=local)
+        out = np.empty(len(targets))
+        for j, t in enumerate(targets):
+            try:
+                pred = problem.predict(t, problem.condition(t), values)
+            except ArithmeticError as e:
+                msg = (
+                    f"The target {t.target!r} failed at parameter sample {sample}: {e}"
+                )
+                raise ValueError(msg) from e
+            if pred is None:
+                msg = f"The target {t.target!r} failed at parameter sample {sample}"
+                raise ValueError(msg)
+            out[j] = float(np.asarray(pred, dtype=float).ravel()[0])
         return out
 
     def prefetch(self, requires: frozenset[Literal["predictions", "jacobian"]]) -> None:

@@ -7,7 +7,6 @@ Design notes: `docs/design/profile-design.md`.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import warnings
 from dataclasses import dataclass, field, replace
@@ -26,6 +25,7 @@ from mxlpy.design._information import (
     STEADY,
     _aligned,
     _axes,
+    _cell_hash,
     _evaluation_values,
     _local_names,
     _predict,
@@ -746,12 +746,6 @@ def _profile_rows(p: _TargetProfile) -> pd.DataFrame:
     if isinstance(p, Profile) and p.log:
         xs = np.log10(xs)
     return rows.iloc[np.argsort(xs, kind="stable")]
-
-
-def _cell_hash(candidate: str, time: float, observable: str) -> int:
-    """Stable 64-bit hash of a cell (independent of the process and its hash seed)."""
-    raw = f"{candidate}\0{float(time)!r}\0{observable}".encode()
-    return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "little")
 
 
 def _simulate_outcomes(
