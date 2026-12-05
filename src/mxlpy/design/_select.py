@@ -107,7 +107,9 @@ class Design:
 
 
 def batch(
-    model: AnyModel | Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    model: AnyModel
+    | Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]]
+    | Selection,
     parameters: Mapping[str, float] | fit.Fit | pd.DataFrame | fit.Posterior | None,
     candidates: Sequence[Candidate],
     *,
@@ -312,7 +314,9 @@ def batch(
 
 
 def next_experiment(
-    model: AnyModel | Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    model: AnyModel
+    | Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]]
+    | Selection,
     parameters: Mapping[str, float] | fit.Fit | pd.DataFrame | fit.Posterior | None,
     candidates: Sequence[Candidate],
     *,

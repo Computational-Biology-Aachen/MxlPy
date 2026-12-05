@@ -375,7 +375,7 @@ class RobustMaxMin(DiscriminationCriterion):
 
 
 def discriminate(
-    models: Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    models: Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]] | Selection,
     candidates: Sequence[Candidate],
     *,
     criterion: DesignCriterion | None = None,
@@ -397,7 +397,8 @@ def discriminate(
     Parameters
     ----------
     models
-        Rival models with their fits, or a `select.Selection`
+        Rival models with their fits (or posteriors, e.g. `SmcResult`s, for
+        `ModelEig` / `PredictiveDivergence`), or a `select.Selection`
     candidates
         Candidate experiments; every rival needs their observables and
         settings

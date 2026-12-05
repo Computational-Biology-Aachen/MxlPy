@@ -148,8 +148,8 @@ class CandidateInformation:
 
     Accessors compute on first use; `batch` prefetches the union of the criteria's
     `requires` in parallel (a hint: missing parts are computed lazily, never wrong).
-    Several models (a mapping of (model, fit) or a `select.Selection`) add the
-    model axis used by discrimination criteria.
+    Several models (a mapping of (model, fit or posterior) or a
+    `select.Selection`) add the model axis used by discrimination criteria.
 
     Jacobian columns of the `log_parameters` are derivatives w.r.t. their log10
     (`θ ln10 ∂y/∂θ`), as in `identify.fisher_information`.
@@ -535,7 +535,9 @@ def _task(
 
 
 def information(
-    model: AnyModel | Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    model: AnyModel
+    | Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]]
+    | Selection,
     parameters: Mapping[str, float] | fit.Fit | pd.DataFrame | fit.Posterior | None,
     candidates: Sequence[Candidate],
     *,
@@ -555,7 +557,10 @@ def information(
     ----------
     model
         One model, a mapping of names to (model, fit) or a `select.Selection`
-        (the model axis of discrimination designs)
+        (the model axis of discrimination designs). In a mapping a model may
+        take a `fit.Posterior` (e.g. an `SmcResult`) instead of a fit: its
+        weighted samples (for `ModelEig` / `PredictiveDivergence`; local
+        criteria then need `design.Expected`)
     parameters
         Parameter values or samples: values / a fit (one sample), a DataFrame
         (one row per sample) or a `fit.Posterior` (weighted samples). None:
@@ -585,7 +590,8 @@ def information(
 
     """
     unique = _unique(candidates)
-    models = _as_models(model, parameters)
+    axes = _as_models(model, parameters)
+    models = {k: (m, samples) for k, (m, samples, _) in axes.items()}
     if len(models) > 1:
         _check_rivals({k: m for k, (m, _) in models.items()}, unique)
     weights = _model_weights(model, models, model_weights)
@@ -598,11 +604,7 @@ def information(
         name: _Problem.data_free(m, runner=runner, transform=transform)
         for name, (m, _) in models.items()
     }
-    sample_weights = (
-        {"": _sample_axis(parameters)[1]}
-        if parameters is not None
-        else {name: pd.Series([1.0]) for name in models}
-    )
+    sample_weights = {k: w for k, (_, _, w) in axes.items()}
     return CandidateInformation(
         candidates=unique,
         models=list(models),
@@ -664,10 +666,16 @@ def _check_rivals(
 
 
 def _as_models(
-    model: AnyModel | Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    model: AnyModel
+    | Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]]
+    | Selection,
     parameters: Mapping[str, float] | fit.Fit | pd.DataFrame | fit.Posterior | None,
-) -> dict[str, tuple[AnyModel, pd.DataFrame]]:
-    """Every model with its parameter samples (one row per sample)."""
+) -> dict[str, tuple[AnyModel, pd.DataFrame, pd.Series]]:
+    """Every model with its parameter samples (one row per sample) and their weights.
+
+    Rival models in a mapping take a fit (one sample) or a `fit.Posterior`
+    (its weighted samples, e.g. an `SmcResult`).
+    """
     if isinstance(model, Selection | Mapping) and parameters is not None:
         msg = (
             "Several models take their parameters from their fits; pass parameters=None"
@@ -675,19 +683,20 @@ def _as_models(
         raise ValueError(msg)
     if isinstance(model, Selection):
         return {
-            k: (c.model, pd.DataFrame([dict(c.best_pars)], dtype=float))
+            k: (
+                c.model,
+                pd.DataFrame([dict(c.best_pars)], dtype=float),
+                pd.Series([1.0]),
+            )
             for k, c in model.candidates.items()
         }
     if isinstance(model, Mapping):
-        return {
-            k: (m, pd.DataFrame([start_values(f)], dtype=float))
-            for k, (m, f) in cast(Mapping[str, tuple[Any, fit.Fit]], model).items()
-        }
+        rivals = cast("Mapping[str, tuple[Any, fit.Fit | fit.Posterior]]", model)
+        return {k: (m, *_sample_axis(f)) for k, (m, f) in rivals.items()}
     if parameters is None:
         msg = "Pass the parameter values (or samples) of the model"
         raise ValueError(msg)
-    samples, _ = _sample_axis(parameters)
-    return {"": (model, samples)}
+    return {"": (model, *_sample_axis(parameters))}
 
 
 def _sample_axis(
@@ -722,7 +731,9 @@ def _sample_axis(
 
 
 def _model_weights(
-    model: AnyModel | Mapping[str, tuple[AnyModel, fit.Fit]] | Selection,
+    model: AnyModel
+    | Mapping[str, tuple[AnyModel, fit.Fit | fit.Posterior]]
+    | Selection,
     models: Mapping[str, tuple[AnyModel, pd.DataFrame]],
     model_weights: Mapping[str, float] | None,
 ) -> pd.Series:

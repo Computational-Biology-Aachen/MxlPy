@@ -141,8 +141,10 @@ def _flow_discrimination(
     }
     probabilities = select.posterior_probabilities(smc)
     first = design.discriminate(models, candidates)
+    # Each rival's posterior cloud gives its predictive distribution
+    clouds = {k: (m, smc[k]) for k, (m, _) in models.items()}
     return design.batch(
-        models,
+        clouds,
         None,
         candidates,
         k=1,

@@ -123,7 +123,7 @@
   "model": [
    "Any",
    "AnyModel",
-   "AnyModel|Mapping[str,tuple[AnyModel,Fit]]|Selection",
+   "AnyModel|Mapping[str,tuple[AnyModel,Fit|Posterior]]|Selection",
    "DynamicModel",
    "JaxModel",
    "KineticModelBuilder",
@@ -143,7 +143,7 @@
   "models": [
    "Iterable[KineticModelBuilder|OdeModelBuilder|SteadyStateModelBuilder]",
    "Mapping[str,M]",
-   "Mapping[str,tuple[AnyModel,Fit]]|Selection",
+   "Mapping[str,tuple[AnyModel,Fit|Posterior]]|Selection",
    "list[T]"
   ],
   "name": [
