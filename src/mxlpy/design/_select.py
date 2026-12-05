@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
     from mxlpy.select import Selection
-    from mxlpy.types import AnyModel
+    from mxlpy.types import AnyModel, Array
 
 __all__ = ["Design", "batch", "next_experiment"]
 
@@ -85,7 +85,10 @@ class Design:
         One row per candidate: score (base information plus that candidate
         alone), gain over the base, cost, gain per cost, times chosen,
         scheduled, number of samples, failed, prefiltered (left out by
-        `prefilter`; and `se` for stochastic criteria). Scheduled, failed and
+        `prefilter`; and for stochastic criteria `se`, the Monte Carlo
+        standard error, and `tied`, whether the score is within 2 standard
+        errors of the difference of the best candidate's, paired under common
+        random numbers; `Eig` adds `saturated`). Scheduled, failed and
         prefiltered rows have no score. It ranks the candidates for the first pick, so a
         candidate redundant with an earlier pick can rank high and stay
         unchosen
@@ -342,7 +345,7 @@ def next_experiment(
         >>> d.best, d.allocation.samples[d.best.name]
 
     """
-    return batch(
+    out = batch(
         model,
         parameters,
         candidates,
@@ -361,6 +364,15 @@ def next_experiment(
         runner=runner,
         transform=transform,
     )
+    if tied := _flagged(out.table, "tied"):
+        warnings.warn(
+            f"The chosen candidate {out.best.name!r} is tied with {tied} (score "
+            "difference within 2 Monte Carlo standard errors); increase the "
+            "criterion's draws (n_outer / n_draws) to separate them",
+            stacklevel=2,
+            skip_file_prefixes=(_PACKAGE,),
+        )
+    return out
 
 
 def _scheduled(scheduled: Sequence[Candidate] | Design | None) -> list[Candidate]:
@@ -920,6 +932,9 @@ def _design(
     names = [next(iter(run.samples)) for run in chosen]
     s_base = criterion.score(info, base)
     stochastic = callable(getattr(criterion, "score_se", None))
+    outer_terms = getattr(criterion, "_outer_terms", None)
+    saturated = getattr(criterion, "_saturated", None)
+    terms: dict[str, Any] = {}
     rows: dict[str, dict[str, Any]] = {}
     for c in pool:
         a = _option(
@@ -940,6 +955,10 @@ def _design(
             if stochastic:
                 value, se = cast(Any, criterion).score_se(info, base.add(a))
                 row["se"] = se
+                if callable(outer_terms):
+                    terms[c.name] = outer_terms(info, base.add(a))
+                if callable(saturated):
+                    row["saturated"] = bool(saturated(info, base.add(a)))
             else:
                 value = criterion.score(info, base.add(a))
             inner, inner_info = _unwrapped(criterion, info)
@@ -964,8 +983,21 @@ def _design(
             own = Allocation(samples={c.name: base.samples[c.name]}, cost=0.0)
             rows[c.name] = empty | {"samples": _sample_count(own)}
         rows[c.name] |= {"scheduled": True}
+    if stochastic:
+        _mark_ties(rows, terms, names[0])
     table = pd.DataFrame.from_dict(rows, orient="index")
-    table["prefiltered"] = table["prefiltered"].fillna(value=False).astype(bool)
+    if saturated_rows := _flagged(table, "saturated"):
+        warnings.warn(
+            f"{type(criterion).__name__} is saturated for candidates "
+            f"{saturated_rows}: their information gain "
+            "reaches log(ESS) of the parameter samples, which are too few to "
+            "resolve the design; increase the number of samples (e.g. the SMC N)",
+            stacklevel=3,
+            skip_file_prefixes=(_PACKAGE,),
+        )
+    for column in ("prefiltered", "saturated", "tied"):
+        if column in table.columns:
+            table[column] = table[column].fillna(value=False).astype(bool)
     table.index.name = "candidate"
     table = table.sort_values("gain_per_cost", ascending=False, na_position="last")
     candidates = [info._candidate(n) for n in names]  # noqa: SLF001
@@ -977,6 +1009,52 @@ def _design(
         table=table,
         ridge=ridge,
     )
+
+
+def _flagged(table: pd.DataFrame, column: str) -> list[str]:
+    """Candidates whose boolean `column` is True (none if the table has no such column)."""
+    if column not in table.columns:
+        return []
+    mask = table[column].to_numpy(dtype=object) == True  # noqa: E712, NaN rows are False
+    return [str(n) for n, m in zip(table.index, mask, strict=True) if m]
+
+
+def _mark_ties(
+    rows: dict[str, dict[str, Any]], terms: dict[str, Any], best: str
+) -> None:
+    """Set `tied` of every scored row: |score - best score| <= 2 SE of their difference.
+
+    With per-outer-draw terms of both (common random numbers) the SE is
+    that of the paired differences; otherwise sqrt(se² + se_best²)
+    (conservative under common random numbers). The best row isn't tied.
+    Ties are about the score, not the gain per cost the table is sorted by.
+    """
+    ref = rows.get(best)
+    for name, row in rows.items():
+        if "se" not in row:
+            continue
+        if ref is None or "se" not in ref or name == best:
+            row["tied"] = False
+            continue
+        if name in terms and best in terms:
+            delta, se = _paired_difference(terms[name], terms[best])
+        else:
+            delta = row["score"] - ref["score"]
+            se = math.hypot(row["se"], ref["se"])
+        row["tied"] = bool(abs(delta) <= 2 * se)
+
+
+def _paired_difference(
+    a: list[tuple[float, Array]], b: list[tuple[float, Array]]
+) -> tuple[float, float]:
+    """Difference of two stratified estimates Σ p_g mean(t_g) with paired terms, and its SE."""
+    delta = 0.0
+    var = 0.0
+    for (p, ta), (_, tb) in zip(a, b, strict=True):
+        d = ta - tb
+        delta += p * float(np.mean(d))
+        var += p * p * float(np.var(d, ddof=1)) / d.size
+    return delta, math.sqrt(var)
 
 
 def _per_cost(gain: float, cost: float) -> float:

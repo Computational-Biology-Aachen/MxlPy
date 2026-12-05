@@ -5,4 +5,8 @@ Title: oed_continuous_design
 Blocked-by: 260, 221
 
 The API is skeleton code in src/mxlpy (`graph.py query planned '#270'`).
+From #266 (2026-12-05, docs/design/bayesian-design.md): `Eig` / `ModelEig` / `PredictiveDivergence` are
+deterministic for a fixed `seed` (fixed in `__post_init__`), `score_se` gives (value, MC se), per-outer-draw terms
+via private `_outer_terms` (stratified: list of (weight, terms)). Fractional replicates are allowed; the score is
+smooth in n only without detection limits (Tobit clipping).
 """
