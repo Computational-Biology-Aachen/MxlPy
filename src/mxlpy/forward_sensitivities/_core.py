@@ -73,6 +73,8 @@ class ForwardSensitivities:
 
     def to_array(self) -> Array:
         """Derivatives as array of shape (time, column, parameter)."""
+        if not self.derivatives:
+            return np.zeros((*self.simulated.shape, 0))
         return np.stack([s.to_numpy() for s in self.derivatives.values()], axis=-1)
 
 
@@ -496,7 +498,7 @@ def _python_time_course(
     if isinstance(tc := res.value, Exception):
         return tc
     z = np.asarray(tc.values, dtype=float)
-    return np.asarray(tc.time, dtype=float), z[:, :n], z[:, n:].reshape(-1, n, m)
+    return np.asarray(tc.time, dtype=float), z[:, :n], z[:, n:].reshape(len(z), n, m)
 
 
 def _resume(
@@ -543,7 +545,7 @@ def _resume(
         return tc
     z = np.asarray(tc.values, dtype=float)
     time = np.asarray(tc.time, dtype=float) + t0
-    return time, z[:, :n], z[:, n:].reshape(-1, n, m)
+    return time, z[:, :n], z[:, n:].reshape(len(z), n, m)
 
 
 def _steady_state_sensitivities(

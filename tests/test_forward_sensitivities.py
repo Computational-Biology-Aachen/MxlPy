@@ -121,6 +121,15 @@ def test_time_course_matches_analytic(method: str) -> None:
     assert sens.to_array().shape == (len(T), 4, 3)
 
 
+def test_time_course_without_wrt_simulates() -> None:
+    sens = forward_sensitivities.time_course(
+        _chain(), T, [], method="forward"
+    ).unwrap_or_err()
+    assert sens.wrt == []
+    assert sens.to_array().shape == (len(T), 4, 0)
+    np.testing.assert_allclose(sens.simulated["x"], 2.0 * np.exp(-0.5 * T), atol=1e-6)
+
+
 def test_time_course_outputs_subset() -> None:
     sens = forward_sensitivities.time_course(
         _chain(), T, ["k1"], outputs=["v2"]
