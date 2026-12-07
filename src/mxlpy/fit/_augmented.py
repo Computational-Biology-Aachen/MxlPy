@@ -342,6 +342,33 @@ def _local_h0(
     return out
 
 
+def penalty_observations(
+    data: pd.DataFrame,
+    noise: Noise,
+    scales: Mapping[str, float],
+    correction_penalty: float,
+) -> tuple[pd.DataFrame, Noise]:
+    """The data with the correction penalty as pseudo observations, and their noise.
+
+    Every block term (scale s, the RMS of its target's mechanistic value) is
+    observed as zero at the data's time points with sigma s / sqrt(2
+    penalty), so its Gaussian NLL is `penalty * Σ (Δ / s)²`.
+    """
+    observed = data.copy()
+    for t in scales:
+        observed[t] = 0.0
+    merged = _merge_noise(
+        noise,
+        data,
+        observed,
+        {
+            (slice(None), t): s / math.sqrt(2 * correction_penalty)
+            for t, s in scales.items()
+        },
+    )
+    return observed, merged
+
+
 @dataclass(kw_only=True, eq=False)
 class _Part:
     """One data set of the fits: its model, data with pseudo observations and loss.
@@ -592,17 +619,8 @@ def _augmented(
         observed = df.copy()
         data_noise = noises[name] = cast(Noise, cond.noise)
         if correction_penalty > 0:
-            # the corrections as pseudo observations of zero
-            for t in terms:
-                observed[t] = 0.0
-            data_noise = _merge_noise(
-                data_noise,
-                df,
-                observed,
-                {
-                    (slice(None), t): scales[t] / math.sqrt(2 * correction_penalty)
-                    for t in terms
-                },
+            observed, data_noise = penalty_observations(
+                df, data_noise, {t: scales[t] for t in terms}, correction_penalty
             )
         parts.append(
             _Part(

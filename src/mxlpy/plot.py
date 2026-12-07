@@ -45,7 +45,6 @@ from matplotlib.patches import Patch, Rectangle
 from mpl_toolkits.mplot3d import Axes3D
 from wadler_lindig import pformat
 
-from mxlpy._planned import todo
 from mxlpy.label_map import LabelMapper
 from mxlpy.types import Derived
 
@@ -2847,4 +2846,82 @@ def adequacy(
         sharex=False,
         sharey=False,
     )
-    todo(267, fig, axs, adequacy.triggered, adequacy.table, adequacy.best)
+    trig_ax, rank_ax, corr_ax = list(axs)
+
+    # 1. residual triggers of the base fit
+    checks = adequacy._checks  # noqa: SLF001
+    if checks is not None:
+        residuals, gof = checks
+        table = residuals.table
+        p_values = pd.Series(
+            {
+                "whiteness": float(np.min(table["ljung_box_p"].to_numpy(dtype=float))),
+                "runs": float(np.min(table["runs_p"].to_numpy(dtype=float))),
+                "chi2": gof.p_value,
+            }
+        )
+        thresholds = [residuals.threshold, residuals.threshold, 0.05]
+        floor = np.finfo(float).tiny
+        trig_ax.bar(
+            p_values.index,
+            p_values.clip(lower=floor),
+            color=[f"C{3 if t else 0}" for t in adequacy.triggered[p_values.index]],
+        )
+        for i, t in enumerate(thresholds):
+            trig_ax.hlines(t, i - 0.4, i + 0.4, colors="k", linestyles="--")
+        trig_ax.set_yscale("log")
+    trig_ax.set_ylabel("p-value (smallest)")
+    trig_ax.set_title("Residual triggers")
+
+    # 2. corrections ranked by held-out NLL
+    table = adequacy.table.drop(index="base")
+    ranked = table.sort_values(["delta_nll", "nll"], na_position="last")
+    delta = ranked["delta_nll"]
+    if bool(np.isfinite(delta.to_numpy(dtype=float)).any()):
+        values, label = delta, "held-out ΔNLL vs base"
+    else:
+        values, label = (
+            ranked["nll"] - adequacy.table.loc["base", "nll"],
+            "ΔNLL vs base",
+        )
+    positions = np.arange(len(ranked))
+    rank_ax.barh(
+        positions,
+        values.fillna(0.0),
+        xerr=ranked["delta_nll_se"].fillna(0.0) if values is delta else None,
+        color=[f"C{1 if n == adequacy.best else 0}" for n in ranked.index],
+    )
+    for y, (value, p) in enumerate(zip(values, ranked["lrt_p"], strict=True)):
+        if math.isfinite(p):
+            rank_ax.annotate(
+                f"p={p:.2g}",
+                (0.0 if not math.isfinite(value) else value, y),
+                xytext=(3, 0),
+                textcoords="offset points",
+                va="center",
+                fontsize="small",
+            )
+    rank_ax.axvline(0.0, color="k", linewidth=0.8)
+    rank_ax.set_yticks(positions, list(ranked.index))
+    rank_ax.invert_yaxis()
+    rank_ax.set_xlabel(label)
+    rank_ax.set_title(f"Corrections (best: {adequacy.best})")
+
+    # 3. the best (or top-ranked) correction over time
+    # the re-profiled correction: `best`, or the top-ranked one
+    shown = adequacy.best if adequacy.best != "base" else adequacy._profiled  # noqa: SLF001
+    if shown is not None:
+        correction = adequacy.correction(shown)
+        for data_set in correction.index.unique(level=0):
+            part = correction.xs(data_set, level=0)
+            for term in part.columns:
+                corr_ax.plot(
+                    np.asarray(part.index, dtype=float),
+                    part[term],
+                    label=f"{data_set}: {term}",
+                )
+        corr_ax.legend(fontsize="small")
+        corr_ax.set_title(f"Correction {shown}")
+    corr_ax.set_xlabel("time")
+    corr_ax.set_ylabel("contribution")
+    return fig, axs
