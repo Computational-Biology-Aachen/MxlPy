@@ -16,8 +16,8 @@ Which experiment should be done next to learn the most about a mechanism?
   `ModelEig`, `PredictiveDivergence`; misspecification with
   `CorrectionDetection`
 - Continuous designs: `Free` variables in candidates, `optimise`;
-  gradient-based EIG bounds `Pce` / `Ace` and adaptive policies
-  (`train_policy`)
+  the gradient-based EIG bound `Pce` and adaptive policies
+  (`train_policy`, experimental)
 
 Candidates, `information`, the FIM criteria and `next_experiment` /
 `batch` (#260), the frequentist discrimination criteria with
@@ -51,7 +51,7 @@ from mxlpy.design._discrimination import (
     discriminate,
 )
 from mxlpy.design._free import Free
-from mxlpy.design._gradient_eig import Ace, Pce, Policy, train_policy
+from mxlpy.design._gradient_eig import Pce, Policy, train_policy
 from mxlpy.design._information import Allocation, CandidateInformation, information
 from mxlpy.design._misspecification import CorrectionDetection
 from mxlpy.design._profile import ExpectedShrinkage, PredictionWidth
@@ -60,7 +60,6 @@ from mxlpy.design._select import Design, batch, next_experiment
 
 __all__ = [
     "AOptimal",
-    "Ace",
     "Allocation",
     "BoxHill",
     "BuzziFerraris",

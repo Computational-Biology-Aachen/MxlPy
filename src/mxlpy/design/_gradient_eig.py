@@ -1,50 +1,153 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Stochastic-gradient EIG bounds (PCE / ACE) and deep adaptive design (experimental) (#271)."""
+"""Stochastic-gradient EIG bound (PCE) and deep adaptive design (experimental) (#271).
+
+`Pce` is the prior contrastive estimation lower bound of Foster et al.
+(2020) on the weighted parameter samples of the design (e.g. an
+`SmcResult`) and their cached predictions, with the conventions of the
+nested-MC `Eig` (outcomes, detection limits, common random numbers; see
+`design._bayesian`). `design.optimise` differentiates it analytically
+(`_pce_gradient`).
+
+`train_policy` fits a deep adaptive design policy (Foster et al. 2021): a
+numpy MLP from the history of (design, outcome) pairs to the next design,
+trained on the sequential PCE bound by Adam, with gradients through the
+simulations of every rollout (`adjoint_sensitivities.time_course_pullback`
+for free initial values / parameters, finite differences on the same
+simulation for free times).
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+import math
+import warnings
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
+import pandas as pd
+from scipy.special import expit, log_ndtr
 
-from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities import time_course_pullback
+from mxlpy.design._bayesian import (
+    _LOG_2PI,
+    _cell_log_density,
+    _Cells,
+    _cells,
+    _check_sizes,
+    _log_likelihood_own,
+    _logsumexp,
+    _multinomial,
+    _noise,
+    _random_seed,
+    _row_ids,
+    _value_se,
+)
 from mxlpy.design._candidate import _times
-from mxlpy.design._continuous import _start_values, _with_values
+from mxlpy.design._continuous import (
+    _TIME_FLOOR,
+    _Block,
+    _blocks,
+    _start_values,
+    _time_steps,
+    _unit,
+    _values,
+    _with_values,
+)
+from mxlpy.design._discrimination import _signature
+from mxlpy.design._free import Free, _free_paths
+from mxlpy.design._information import (
+    Allocation,
+    _SimulationFailedError,
+    _with_sample,
+)
+from mxlpy.design._select import _PACKAGE
+from mxlpy.fit.losses import Noise, as_noise
+from mxlpy.simulator import Simulator
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import pandas as pd
+    from numpy.typing import NDArray
 
+    from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import Requirement
-    from mxlpy.design._information import Allocation, CandidateInformation
+    from mxlpy.design._information import CandidateInformation
     from mxlpy.distributions import Prior
     from mxlpy.types import Array, DynamicModel
 
-__all__ = ["Ace", "Pce", "Policy", "train_policy"]
+__all__ = ["Pce", "Policy", "train_policy"]
+
+type _Bound = Literal["sPCE", "sNMC"]
+
+# Pce._saturated: margin (nats) below the cap log(L + 1) that already counts as saturated
+_CAP_MARGIN = math.log(2)
+# Policy network: hidden width, embedding size
+_HIDDEN = 32
+_EMBEDDING = 16
+# Adam (Kingma & Ba 2015); the learning rate decays exponentially to this fraction
+_LR = 1e-3
+_LR_FINAL = 0.1
+_BETAS = (0.9, 0.999)
+_EPS = 1e-8
+# Prior draws of the outcome standardisation at initialisation
+_N_STANDARDISE = 64
+# Clipping of the initial output (scaled start values) away from 0 and 1
+_U_CLIP = 1e-6
+# Training: fraction of failed rollouts in a step that raises; overall that warns;
+# fraction of skipped (non-finite) steps that raises
+_MAX_DROPPED_STEP = 0.5
+_WARN_DROPPED = 0.01
+_MAX_SKIPPED = 0.1
+# Policy.__call__: relative tolerance of an outcome's times against the round's times
+_TIME_RTOL = 1e-9
+# _pce_gradient: relative agreement of a pullback's simulation with the cached predictions
+_REPRODUCE_RTOL = 1e-4
 
 
-@planned(271)
+###############################################################################
+# PCE bound
+###############################################################################
+
+
 @dataclass(kw_only=True)
 class Pce:
-    """Prior contrastive estimation lower bound on the EIG (Foster et al. 2020).
+    """Prior contrastive estimation lower bound on the EIG (Foster et al. 2020), in nats.
 
-    A lower bound that is cheap to differentiate: gradients w.r.t. the
-    design variables flow through Native pullbacks (#256), so it drives
-    `design.optimise` for large design spaces.
+    The parameter samples of the design (`parameters=`, e.g. an
+    `SmcResult`, weighted) are the prior. For outer draws θ0_n and outcomes
+    y_n simulated from them (with the conventions of `Eig`: multinomial
+    draws from the weighted samples, the design's noise, censoring at
+    detection limits, common random numbers), and L = `n_contrastive`
+    contrastive samples θ_nl drawn independently per outer draw (also
+    multinomially by weight), the estimate is
+
+        mean_n [log p(y_n | θ0_n) - log (p(y_n | θ0_n) + Σ_l p(y_n | θ_nl)) / (L + 1)]
+
+    Every term is at most log(L + 1), so the bound can't exceed that cap:
+    choose L well above exp(expected EIG). `score_se` gives the Monte Carlo
+    standard error of the outer draws; `Design.table` shows it (`se`),
+    whether a candidate is tied with the best one (`tied`) and whether the
+    estimate is saturated (`saturated`: within log 2 of the cap, or above
+    log(ESS) of the distinct parameter samples; a heuristic margin).
+
+    On a cached cloud, `Pce` is a downward-biased (it is a lower bound),
+    cheaper (L much smaller than the number of samples) relative of `Eig`.
+    Its point is an analytic gradient w.r.t. the design variables
+    (`design.optimise` uses it for free times, initial values and
+    parameters; see `optimise`) and sampled priors (`train_policy`).
+    Experimental.
 
     Parameters
     ----------
     n_outer
-        Outer samples
+        Outer (outcome) draws
     n_contrastive
-        Contrastive samples per outer sample
+        Contrastive samples L per outer draw
     seed
-        Seed of the common random numbers
+        Seed of the common random numbers, drawn once if None
 
     """
 
@@ -56,38 +159,545 @@ class Pce:
     )
     uses_samples: bool = field(default=True, init=False, repr=False)
 
+    def __post_init__(self) -> None:
+        """Check the sample sizes and fix the seed."""
+        _check_sizes(self.n_outer)
+        if self.n_contrastive < 1:
+            msg = f"n_contrastive has to be at least 1, got {self.n_contrastive}"
+            raise ValueError(msg)
+        if self.seed is None:
+            self.seed = _random_seed()
+
     def score(self, info: CandidateInformation, allocation: Allocation) -> float:
         """The bound in nats."""
-        todo(271, self.score_se(info, allocation)[0])
+        return self.score_se(info, allocation)[0]
 
     def score_se(
         self, info: CandidateInformation, allocation: Allocation
     ) -> tuple[float, float]:
         """The bound and its Monte Carlo standard error."""
-        rng = np.random.default_rng(self.seed)
-        todo(271, _contrastive_bound(self, info, allocation, rng))
+        rng = np.random.default_rng([cast("int", self.seed), 3])
+        return _contrastive_bound(self, info, allocation, rng)
+
+    def _outer_terms(
+        self, info: CandidateInformation, allocation: Allocation
+    ) -> list[tuple[float, Array]]:
+        """Per-outer-draw terms (one stratum) of the estimate."""
+        return [(1.0, _pce_draws(self, info, allocation).terms)]
+
+    def _saturated(self, info: CandidateInformation, allocation: Allocation) -> bool:
+        """Whether the estimate is close to log(L + 1) or above log(ESS) of the samples."""
+        draws = _pce_draws(self, info, allocation)
+        if draws.cells is None:
+            return False
+        value = float(np.mean(draws.terms))
+        cap = math.log(self.n_contrastive + 1) - _CAP_MARGIN
+        return value >= min(cap, draws.log_ess)
 
 
-@planned(271)
-@dataclass(kw_only=True)
-class Ace(Pce):
-    """Adaptive contrastive estimation bound (contrastive samples from an amortised proposal)."""
+@dataclass(frozen=True)
+class _PceDraws:
+    """Draws and terms of one `Pce` estimate (`cells` None: nothing allocated).
+
+    `outer` (n_outer) and `contrastive` (n_outer x L) are sample indices,
+    `z` the standard normal noise and `y` the (censored) outcomes
+    (n_outer x cells).
+    """
+
+    terms: Array
+    log_ess: float
+    cells: _Cells | None = None
+    outer: NDArray[np.intp] | None = None
+    contrastive: NDArray[np.intp] | None = None
+    z: Array | None = None
+    y: Array | None = None
 
 
-@planned(271)
+def _contrastive_bound(
+    criterion: Pce,
+    info: CandidateInformation,
+    allocation: Allocation,
+    rng: np.random.Generator,
+) -> tuple[float, float]:
+    """PCE estimate and its standard error over the parameter samples of `info`."""
+    return _value_se([(1.0, _pce_draws(criterion, info, allocation, rng).terms)])
+
+
+def _pce_draws(
+    criterion: Pce,
+    info: CandidateInformation,
+    allocation: Allocation,
+    rng: np.random.Generator | None = None,
+) -> _PceDraws:
+    """The draws and terms of `criterion` (cached per criterion and allocation in `info`).
+
+    `rng` draws the contrastive indices (`default_rng([seed, 3])` if None).
+    """
+    name = info._model_name(None)  # noqa: SLF001
+    key = ("bayes-pce", id(criterion), _signature(allocation))
+    if (cached := info._cache.get(key)) is not None and cached[0] is criterion:  # noqa: SLF001
+        return cached[1]
+    seed = cast("int", criterion.seed)  # fixed in __post_init__
+    w = info.sample_weights[name].to_numpy(dtype=float)
+    rows = _row_ids(info, name)
+    if np.unique(rows).size == 1:
+        msg = (
+            "Pce needs a cloud of parameter samples (e.g. an SmcResult), "
+            "got a single parameter vector"
+        )
+        raise ValueError(msg)
+    w_rows = np.bincount(rows, weights=w)
+    log_ess = float(2 * np.log(w_rows.sum()) - np.log(np.sum(w_rows**2)))
+    cells = _cells(info, name, allocation)
+    if cells is None:
+        out = _PceDraws(terms=np.zeros(criterion.n_outer), log_ess=log_ess)
+    else:
+        rng = np.random.default_rng([seed, 3]) if rng is None else rng
+        outer = _multinomial(np.random.default_rng([seed, 0]), w, criterion.n_outer)
+        contrastive = np.asarray(
+            rng.choice(
+                len(w), size=(criterion.n_outer, criterion.n_contrastive), p=w / w.sum()
+            ),
+            dtype=np.intp,
+        )
+        z = np.column_stack([_noise(info, criterion, (seed,), h) for h in cells.hashes])
+        y = np.clip(cells.mean[outer] + cells.sd[outer] * z, cells.lower, cells.upper)
+        own = _log_likelihood_own(y, cells, outer)
+        other = _log_likelihood_paired(y, cells, contrastive)
+        out = _PceDraws(
+            terms=_contrastive_terms(own, other, "sPCE"),
+            log_ess=log_ess,
+            cells=cells,
+            outer=outer,
+            contrastive=contrastive,
+            z=z,
+            y=y,
+        )
+    info._cache[key] = (criterion, out)  # noqa: SLF001
+    return out
+
+
+def _log_likelihood_paired(y: Array, cells: _Cells, index: NDArray[np.intp]) -> Array:
+    """Log p(y_n | θ_{index[n, l]}) (n_outer x L), summed over the cells."""
+    out = np.zeros(index.shape)
+    for c in range(y.shape[1]):
+        out += _cell_log_density(
+            y[:, c][:, None],
+            cells.mean[index, c],
+            cells.sd[index, c],
+            cells.lower[c],
+            cells.upper[c],
+        )
+    return out
+
+
+def _contrastive_terms(own: Array, other: Array, bound: _Bound) -> Array:
+    """Per-draw terms of the contrastive bounds from log p(y | θ0) and log p(y | θ_l).
+
+    sPCE: own - log[(e^own + Σ_l e^other_l) / (L + 1)] (a lower bound, at
+    most log(L + 1)); sNMC: own - log[Σ_l e^other_l / L] (an upper bound).
+    """
+    n_contrastive = other.shape[1]
+    if bound == "sNMC":
+        return own - (_logsumexp(other, axis=1) - math.log(n_contrastive))
+    both = np.column_stack([own, other])
+    return own - (_logsumexp(both, axis=1) - math.log(n_contrastive + 1))
+
+
+def _term_weights(own: Array, other: Array, bound: _Bound) -> tuple[Array, Array]:
+    """Derivatives of the terms w.r.t. log p(y | θ0) (n) and log p(y | θ_l) (n x L)."""
+    if bound == "sNMC":
+        top = _logsumexp(other, axis=1, keepdims=True)
+        return np.ones(len(own)), -np.exp(other - top)
+    both = np.column_stack([own, other])
+    p = np.exp(both - _logsumexp(both, axis=1, keepdims=True))
+    return 1 - p[:, 0], -p[:, 1:]
+
+
+def _cell_partials(
+    y: Array, mu: Array, sd: Array, lower: Array, upper: Array
+) -> tuple[Array, Array, Array]:
+    """Derivatives of `_cell_log_density` w.r.t. y, mu and sd (broadcast shapes).
+
+    Dense: d/dy = -r/sd, d/dmu = r/sd, d/dsd = (r² - 1)/sd with r = (y - mu)/sd.
+    Censored at a limit (y fixed there): log Φ(a), a = ±(limit - mu)/sd, with
+    the inverse Mills ratio λ = φ(a)/Φ(a): d/dmu = ∓λ/sd, d/dsd = -λa/sd.
+    """
+    r = (y - mu) / sd
+    d_y = -r / sd
+    d_mu = r / sd
+    d_sd = (r * r - 1) / sd
+    shape = np.broadcast_shapes(y.shape, mu.shape, sd.shape)
+    d_y, d_mu, d_sd = (np.broadcast_to(a, shape).copy() for a in (d_y, d_mu, d_sd))
+    for limit, sign in ((lower, -1.0), (upper, 1.0)):
+        finite = np.isfinite(limit)
+        if not finite.any():
+            continue
+        at = np.where(finite, limit, 0.0)
+        hit = finite & ((y <= at) if sign < 0 else (y >= at))
+        hit = np.broadcast_to(hit, shape)
+        if not hit.any():
+            continue
+        a = sign * (mu - at) / sd
+        mills = np.exp(-0.5 * a * a - 0.5 * _LOG_2PI - log_ndtr(a))
+        d_y = np.where(hit, 0.0, d_y)
+        d_mu = np.where(hit, sign * mills / sd, d_mu)
+        d_sd = np.where(hit, -mills * a / sd, d_sd)
+    return d_y, d_mu, d_sd
+
+
+###############################################################################
+# PCE gradient (design.optimise)
+###############################################################################
+
+
+def _pce_gradient(
+    info: CandidateInformation,
+    candidate: Candidate,
+    criterion: Pce,
+    blocks: list[_Block],
+) -> Array | None:
+    """Gradient of `Pce` w.r.t. the natural free values of a fixed candidate (None: not available).
+
+    `blocks` are those of the candidate's template (`_blocks`); the result
+    is in the order of their values. Chain rule of every term through the
+    predictions ŷ(θ, d) of every sample it uses (outer and contrastive),
+    with the pathwise derivative of uncensored outcomes, dy/dŷ = 1 +
+    dsigma/dŷ·z, and sigma(ŷ) of prediction-dependent noise in every density.
+    Censored outcomes are fixed at the limit (the derivative of the
+    censoring boundary itself is ignored). dŷ/dt of free times are central
+    differences on shifted grids (as `_time_gradient`), free initial values
+    / parameters a `time_course_pullback` per sample used. None (the caller
+    then takes finite differences) for free protocol cells, candidates with
+    a protocol, scenario or condition-specific parameters, steady states,
+    or a simulation the pullback doesn't reproduce.
+    """
+    if any(b.path.startswith("protocol.") for b in blocks):
+        return None
+    if candidate.protocol is not None or candidate.scenario is not None:
+        return None
+    if candidate.local:
+        return None
+    times = _times(candidate)
+    if not times.size:
+        return None
+    name = info._model_name(None)  # noqa: SLF001
+    draws = _pce_draws(criterion, info, Allocation.whole([candidate]))
+    size = sum(b.size for b in blocks)
+    if draws.cells is None:
+        return np.zeros(size)
+    n_obs = len(candidate.observables)
+    try:
+        g_pred = _prediction_cotangents(info, name, candidate, draws, criterion)
+    except _SimulationFailedError:
+        return None
+    used = np.flatnonzero(np.abs(g_pred).sum(axis=1) > 0)
+    g_pred = g_pred.reshape(len(g_pred), len(times), n_obs)
+    names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
+    by_name: dict[str, float] = {}
+    if names:
+        found = _pullback_gradient(info, name, candidate, g_pred, used, names=names)
+        if found is None:
+            return None
+        by_name = found
+    out: list[Array] = []
+    for b in blocks:
+        if b.kind == "times":
+            floor = _TIME_FLOOR * (b.free.bounds[1] - b.free.bounds[0])
+            dt = _pce_time_gradient(info, name, candidate, g_pred, used, floor=floor)
+            if dt is None:
+                return None
+            out.append(dt)
+        else:
+            out.append(np.array([by_name[b.path.split(".", 1)[1]]]))
+    return np.concatenate(out)
+
+
+def _prediction_cotangents(
+    info: CandidateInformation,
+    name: str,
+    candidate: Candidate,
+    draws: _PceDraws,
+    criterion: Pce,
+) -> Array:
+    """Gradient of `Pce` w.r.t. the predictions (samples x cells of `Allocation.whole([candidate])`)."""
+    cells = cast("_Cells", draws.cells)
+    outer = cast("NDArray[np.intp]", draws.outer)
+    contrastive = cast("NDArray[np.intp]", draws.contrastive)
+    y, z = cast("Array", draws.y), cast("Array", draws.z)
+    n_cells = y.shape[1]
+    own = _log_likelihood_own(y, cells, outer)
+    other = _log_likelihood_paired(y, cells, contrastive)
+    w_own, w_other = _term_weights(own, other, "sPCE")
+    lower, upper = cells.lower, cells.upper
+    a_y, a_mu, a_sd = _cell_partials(
+        y, cells.mean[outer], cells.sd[outer], lower, upper
+    )
+    b_y, b_mu, b_sd = _cell_partials(
+        y[:, None, :], cells.mean[contrastive], cells.sd[contrastive], lower, upper
+    )
+    g_y = w_own[:, None] * a_y + np.einsum("nl,nlc->nc", w_other, b_y)
+    free = (y > lower) & (y < upper)
+    g_own_mu = w_own[:, None] * a_mu + np.where(free, g_y, 0.0)
+    g_own_sd = w_own[:, None] * a_sd + np.where(free, g_y * z, 0.0)
+    n_samples = cells.mean.shape[0]
+    g_mu = np.zeros((n_samples, n_cells))
+    g_sd = np.zeros((n_samples, n_cells))
+    np.add.at(g_mu, outer, g_own_mu)
+    np.add.at(g_sd, outer, g_own_sd)
+    np.add.at(
+        g_mu, contrastive.ravel(), (w_other[:, :, None] * b_mu).reshape(-1, n_cells)
+    )
+    np.add.at(
+        g_sd, contrastive.ravel(), (w_other[:, :, None] * b_sd).reshape(-1, n_cells)
+    )
+    # sd = sigma(ŷ) / sqrt(r) with r = 1 (Allocation.whole)
+    noise = info.noise if candidate.noise is None else as_noise(candidate.noise)
+    used = np.flatnonzero(np.abs(g_sd).sum(axis=1) > 0)
+    d_sd = np.zeros((n_samples, n_cells))
+    for s in used:
+        frame = info._get((name, int(s), candidate.name), jacobian=False)[0]  # noqa: SLF001
+        d_sd[s] = noise.d_sigma(frame).to_numpy(dtype=float).ravel()
+    return (g_mu + g_sd * d_sd) / criterion.n_outer
+
+
+def _pce_time_gradient(
+    info: CandidateInformation,
+    name: str,
+    candidate: Candidate,
+    g_pred: Array,
+    used: NDArray[np.intp],
+    *,
+    floor: float,
+) -> Array | None:
+    """Σ_s Σ_o g_pred[s, k, o] dŷ_s(t_k, o)/dt_k by differences on shifted grids.
+
+    Steps and stencils as `_time_gradient` (h = 1e-3 t + `floor`, second
+    order one-sided where t - h < 0). None if a shifted grid isn't a valid
+    candidate or fails to simulate.
+    """
+    times = _times(candidate)
+    cname = candidate.name
+    h, central = _time_steps(times, floor)
+    shifts: dict[str, Array] = {"+": times + h}
+    if central.any():
+        shifts["-"] = (times - h)[central]
+    if not central.all():
+        shifts["++"] = times + 2 * h
+    try:
+        shifted = {
+            k: replace(candidate, name=f"{cname}\0{k}", times=t, _crn_times=None)
+            for k, t in shifts.items()
+        }
+    except ValueError:
+        return None
+    ext = replace(info, candidates=[*info.candidates, *shifted.values()])
+    out = np.zeros(len(times))
+    one = ~central
+    for s in used:
+        try:
+            p0 = ext._get((name, int(s), cname), jacobian=False)[0].to_numpy(float)  # noqa: SLF001
+            rows = {
+                k: ext._get((name, int(s), c.name), jacobian=False)[0].to_numpy(float)  # noqa: SLF001
+                for k, c in shifted.items()
+            }
+        except _SimulationFailedError:
+            return None
+        dy = np.empty_like(p0)
+        if "-" in rows:
+            dy[central] = (rows["+"][central] - rows["-"]) / (2 * h[central, None])
+        if "++" in rows:
+            dy[one] = (-3 * p0[one] + 4 * rows["+"][one] - rows["++"][one]) / (
+                2 * h[one, None]
+            )
+        out += np.sum(g_pred[s] * dy, axis=1)
+    return out
+
+
+def _pullback_gradient(
+    info: CandidateInformation,
+    name: str,
+    candidate: Candidate,
+    g_pred: Array,
+    used: NDArray[np.intp],
+    *,
+    names: list[str],
+) -> dict[str, float] | None:
+    """Σ_s pullback_s(g_pred[s]) w.r.t. the free initial values / parameters `names`.
+
+    One `time_course_pullback` per sample used, in a copy of the model with
+    the sample's values and the candidate's parameters / initial values.
+    None if a simulation fails or doesn't reproduce the cached predictions.
+    """
+    times = _times(candidate)
+    observables = list(candidate.observables)
+    samples = info.parameters(name)
+    base = cast("DynamicModel", info._models[name])  # noqa: SLF001
+    total = dict.fromkeys(names, 0.0)
+    for s in used:
+        model = _model_at(base, samples.iloc[int(s)].to_dict(), candidate)
+        res = time_course_pullback(model, times, names, columns=observables)
+        if isinstance(res.value, Exception):
+            return None
+        pullback = res.value
+        cached = info._get((name, int(s), candidate.name), jacobian=False)[0]  # noqa: SLF001
+        sim = pullback.simulated.loc[:, observables].to_numpy(dtype=float)
+        ref = cached.to_numpy(dtype=float)
+        scale = float(np.max(np.abs(ref))) or 1.0
+        if sim.shape != ref.shape or not np.allclose(
+            sim, ref, rtol=_REPRODUCE_RTOL, atol=_REPRODUCE_RTOL * scale
+        ):
+            return None
+        cot = pd.DataFrame(
+            g_pred[s], index=pullback.simulated.index, columns=observables
+        )
+        grad = pullback(cot)
+        if isinstance(grad.value, Exception):
+            return None
+        for k in names:
+            total[k] += float(grad.value.gradient.loc[k])
+    return total
+
+
+def _model_at(
+    base: DynamicModel, values: Mapping[str, float], candidate: Candidate
+) -> DynamicModel:
+    """A copy of `base` with a parameter sample and the candidate's settings.
+
+    The sample is set as by `design.information` (`_with_sample`: every
+    model name, e.g. estimated initial values; condition-specific names left
+    out), then the candidate's parameters and initial values win. Initial
+    values go into the model (not a `y0` dict of every variable), so
+    initial assignments of the other variables stay differentiated.
+    """
+    model = cast("DynamicModel", _with_sample(base, pd.Series(dict(values))))
+    if candidate.parameters:
+        model.update_parameters(
+            {k: float(cast("float", v)) for k, v in candidate.parameters.items()}
+        )
+    if candidate.y0:
+        model.update_variables(
+            {k: float(cast("float", v)) for k, v in candidate.y0.items()}
+        )
+    return model
+
+
+###############################################################################
+# Adaptive design policy
+###############################################################################
+
+
 @dataclass(kw_only=True)
 class Policy:
-    """Amortised design policy: history of (design, outcome) → next design.
+    """Amortised design policy: history of (design, outcome) → next design (experimental).
 
-    A numpy MLP over the encoded history; `train_policy` fits it.
+    A numpy MLP over the encoded history (see `train_policy`). Calling it
+    with the experiments run so far and their outcomes returns the next
+    experiment, a fixed copy of `candidate` (same name) with its
+    `design.Free` fields set.
+
+    Attributes
+    ----------
+    candidate
+        The template whose `design.Free` fields the policy sets
+    weights
+        Network weights
+    horizon
+        Number of experiments the policy was trained for
+
     """
 
     candidate: Candidate
     weights: list[Array]
+    horizon: int
 
     def __call__(self, history: Sequence[tuple[Candidate, pd.DataFrame]]) -> Candidate:
-        """The next experiment given the experiments and outcomes so far."""
-        todo(271, _mlp(self.weights, _encode(history)), self.candidate)
+        """The next experiment given the experiments and outcomes so far.
+
+        Parameters
+        ----------
+        history
+            (experiment, outcome) pairs in the order they were run: each
+            experiment has the template's free fields fixed, each outcome is
+            indexed by that experiment's times with a column per observable
+
+        """
+        if len(history) >= self.horizon:
+            msg = (
+                f"The policy was trained for {self.horizon} experiments, the history "
+                f"already has {len(history)}"
+            )
+            raise ValueError(msg)
+        rounds = [_history_round(self.candidate, c, data) for c, data in history]
+        x = _encode(rounds, horizon=self.horizon)
+        u = _mlp(self.weights, x, horizon=self.horizon)
+        values = _values(_blocks(self.candidate), u)
+        return replace(_with_values(self.candidate, values), _crn_times=None)
+
+    def evaluate(
+        self,
+        model: DynamicModel,
+        prior: Mapping[str, Prior],
+        *,
+        n_rollouts: int = 256,
+        n_contrastive: int = 1023,
+        seed: int | None = None,
+    ) -> pd.Series:
+        """Sequential PCE (lower) and NMC (upper) bounds on the policy's total EIG.
+
+        Forward simulations only: per rollout a θ0 and `n_contrastive`
+        contrastive values drawn from the prior, the policy's experiments
+        run on θ0 with simulated outcomes, and every θ simulated at each
+        experiment. Pick `n_contrastive` well above exp(expected EIG), the
+        sPCE bound can't exceed log(n_contrastive + 1). Compare with the
+        static `design.optimise` design (a policy ignoring the history) and
+        random designs.
+
+        Parameters
+        ----------
+        model
+            The model
+        prior
+            Parameter priors (as in `train_policy`)
+        n_rollouts
+            Rollouts (outer draws)
+        n_contrastive
+            Contrastive prior draws per rollout
+        seed
+            Seed of the draws (random if None)
+
+        Returns
+        -------
+            `sPCE`, `sPCE_se`, `sNMC`, `sNMC_se` (nats) and `dropped`
+            (rollouts whose simulation failed, left out)
+
+        """
+        _check_sizes(n_rollouts)
+        if n_contrastive < 1:
+            msg = f"n_contrastive has to be at least 1, got {n_contrastive}"
+            raise ValueError(msg)
+        setup = _Setup.of(model, prior, self.candidate, horizon=self.horizon)
+        rng = np.random.default_rng(seed)
+        terms: dict[_Bound, list[float]] = {"sPCE": [], "sNMC": []}
+        dropped = 0
+        for _ in range(n_rollouts):
+            rollout = _rollout(setup, self.weights, n_contrastive, rng, gradient=False)
+            if rollout is None:
+                dropped += 1
+                continue
+            for bound in ("sPCE", "sNMC"):
+                own, other = rollout.own[None], rollout.other[None, :]
+                terms[bound].append(float(_contrastive_terms(own, other, bound)[0]))
+        if len(terms["sPCE"]) < 2:  # noqa: PLR2004
+            msg = f"{dropped} of {n_rollouts} rollouts failed to simulate"
+            raise ValueError(msg)
+        out: dict[str, float] = {}
+        for bound in ("sPCE", "sNMC"):
+            value, se = _value_se([(1.0, np.asarray(terms[bound]))])
+            out[bound] = value
+            out[f"{bound}_se"] = se
+        out["dropped"] = float(dropped)
+        return pd.Series(out)
 
 
 def train_policy(
@@ -99,83 +709,504 @@ def train_policy(
     bound: Literal["sPCE", "sNMC"] = "sPCE",
     n_steps: int = 2000,
     seed: int | None = None,
+    batch_size: int = 16,
+    n_contrastive: int = 31,
 ) -> Policy:
-    """Deep adaptive design: numpy MLP policy trained through Native pullbacks (in-house Adam).
+    """Deep adaptive design: numpy MLP policy trained through solver gradients (in-house Adam).
+
+    Experimental. The policy maps the history of experiments and outcomes
+    to the next experiment's free values (Foster et al. 2021): each round's
+    scaled design u, outcomes and round fraction are embedded (2 x 32 tanh
+    → 16) and summed over the rounds; a head (2 x 32 tanh → sigmoid) maps
+    that sum and the next round's fraction to u ∈ [0, 1]^d (the scaled box
+    of `design.optimise`). The untrained policy proposes the template's
+    start values; outcomes are standardised by the prior predictive at the
+    start design (folded into the first layer at initialisation).
+
+    Each step draws `batch_size` rollouts (θ0 and `n_contrastive` values
+    from the prior, outcomes simulated on θ0 with the candidate's noise,
+    else sigma 1) and takes an Adam step (learning rate 1e-3 decaying
+    exponentially to 1e-4) on the sequential bound, with the gradient back
+    through every design (directly and through the outcomes entering later
+    rounds) and the simulations: free times by central differences on extra
+    points of the same simulation, free initial values / parameters by
+    `adjoint_sensitivities.time_course_pullback`.
+
+    Cost: batch_size · (n_contrastive + 1) · horizon simulations and
+    pullbacks per step (about 4 million over the defaults at horizon 4);
+    the sPCE bound is capped at log(n_contrastive + 1) (3.47 nats for the
+    default). Check the result with `Policy.evaluate`.
 
     Parameters
     ----------
     model
         The model
     prior
-        Parameter priors
+        Parameter priors (with `.sample(num, rng)`), keyed by model parameters
     candidate
-        Candidate with `design.Free` fields the policy sets
+        Candidate with `design.Free` fields (times, initial values,
+        parameters) the policy sets; no free protocol cells, protocol,
+        scenario, condition-specific parameters or detection limits
     horizon
         Number of sequential experiments
     bound
-        Training objective (sequential PCE or NMC bound)
+        Training objective: `"sPCE"` (lower bound) or `"sNMC"` (upper bound,
+        unstable for training: warns)
     n_steps
-        Optimisation steps
+        Optimisation steps; 0 returns the untrained policy, which proposes
+        the template's start values in every round (a static baseline for
+        `Policy.evaluate`)
     seed
-        Seed
+        Seed (random if None)
+    batch_size
+        Rollouts per step
+    n_contrastive
+        Contrastive prior draws per rollout
+
+    Returns
+    -------
+        The trained `Policy`
 
     """
-    rng = np.random.default_rng(seed)
-    weights = _init_mlp(candidate, rng)
-    state = _AdamState.start(weights)
-    for _ in range(n_steps):
-        grad = _bound_gradient(
-            model, prior, candidate, weights, horizon=horizon, bound=bound, rng=rng
+    if horizon < 1:
+        msg = f"horizon has to be at least 1, got {horizon}"
+        raise ValueError(msg)
+    if n_steps < 0:
+        msg = f"n_steps has to be non-negative, got {n_steps}"
+        raise ValueError(msg)
+    if batch_size < 1 or n_contrastive < 1:
+        msg = "batch_size and n_contrastive have to be at least 1"
+        raise ValueError(msg)
+    if bound not in ("sPCE", "sNMC"):
+        msg = f"Unknown bound {bound!r}, use 'sPCE' or 'sNMC'"
+        raise ValueError(msg)
+    if bound == "sNMC":
+        warnings.warn(
+            "train_policy(bound='sNMC') trains on an upper bound, which is unstable; "
+            "use it for evaluation (Policy.evaluate) rather than training",
+            stacklevel=2,
+            skip_file_prefixes=(_PACKAGE,),
         )
-        weights, state = _adam(weights, grad, state)
-    todo(271, weights)
+    setup = _Setup.of(model, prior, candidate, horizon=horizon)
+    seed = _random_seed() if seed is None else seed
+    rng = np.random.default_rng([seed, 0])
+    mean, sd = _outcome_scale(setup, rng)
+    weights = _init_mlp(candidate, rng, mean=mean, sd=sd)
+    state = _AdamState.start(weights)
+    skipped = dropped = 0
+    warned = False
+    for step in range(n_steps):
+        lr = _LR * _LR_FINAL ** (step / max(n_steps - 1, 1))
+        _, grad, n_dropped = _batch_bound(
+            setup,
+            weights,
+            bound=bound,
+            batch_size=batch_size,
+            n_contrastive=n_contrastive,
+            rng=np.random.default_rng([seed, 1, step]),
+        )
+        dropped += n_dropped
+        if not warned and dropped > _WARN_DROPPED * (step + 1) * batch_size:
+            warned = True
+            warnings.warn(
+                f"train_policy: {dropped} rollouts failed to simulate so far and were "
+                "dropped (the bound is then over the region that simulates)",
+                stacklevel=2,
+                skip_file_prefixes=(_PACKAGE,),
+            )
+        if grad is None or not all(np.isfinite(g).all() for g in grad):
+            skipped += 1
+            if skipped > _MAX_SKIPPED * n_steps:
+                msg = (
+                    f"train_policy: {skipped} of {step + 1} steps had a non-finite "
+                    "gradient"
+                )
+                raise ArithmeticError(msg)
+            continue
+        weights, state = _adam(weights, grad, state, lr=lr)
+    return Policy(candidate=candidate, weights=weights, horizon=horizon)
 
 
-def _contrastive_bound(
-    criterion: Pce,
-    info: CandidateInformation,
-    allocation: Allocation,
-    rng: np.random.Generator,
-) -> tuple[float, float]:
-    """PCE (or ACE) estimate over the parameter samples of `info`."""
-    todo(271, criterion, info.predictions(), allocation, rng)
+@dataclass(frozen=True, kw_only=True)
+class _Setup:
+    """What a rollout needs: model, priors, template, its blocks and noise."""
 
+    model: DynamicModel
+    prior: dict[str, Prior]
+    candidate: Candidate
+    blocks: list[_Block]
+    noise: Noise
+    horizon: int
+    # free initial values / parameters (model names) in block order
+    names: list[str]
 
-def _encode(history: Sequence[tuple[Candidate, pd.DataFrame]]) -> Array:
-    """Permutation-invariant encoding of the (design, outcome) history."""
-    todo(271, history)
+    @property
+    def n_values(self) -> int:
+        return sum(b.size for b in self.blocks)
 
-
-def _mlp(weights: list[Array], x: Array) -> Array:
-    """Forward pass of the policy network."""
-    todo(271, weights, x)
-
-
-def _init_mlp(candidate: Candidate, rng: np.random.Generator) -> list[Array]:
-    """Initial weights sized by the candidate's free variables."""
-    todo(271, candidate, rng)
-
-
-@planned(271)
-@dataclass(kw_only=True)
-class _AdamState:
-    """First / second moment estimates of Adam."""
-
-    m: list[Array]
-    v: list[Array]
-    step: int = 0
+    @property
+    def n_outcomes(self) -> int:
+        return len(_round_times(self, np.zeros(self.n_values))) * len(
+            self.candidate.observables
+        )
 
     @classmethod
-    def start(cls, weights: list[Array]) -> _AdamState:
-        """Zero moments for `weights`."""
-        todo(271, weights)
+    def of(
+        cls,
+        model: DynamicModel,
+        prior: Mapping[str, Prior],
+        candidate: Candidate,
+        *,
+        horizon: int,
+    ) -> _Setup:
+        """Validate the inputs of `train_policy` / `Policy.evaluate`."""
+        if not prior:
+            msg = "The policy needs a prior for at least one parameter"
+            raise ValueError(msg)
+        for k, p in prior.items():
+            if not callable(getattr(p, "sample", None)):
+                msg = f"The prior of {k!r} has no .sample(num, rng)"
+                raise TypeError(msg)
+        if bad := sorted(set(prior) - set(model.get_parameter_names())):
+            msg = f"The priors {bad} aren't parameters of the model"
+            raise ValueError(msg)
+        blocks = _blocks(candidate)
+        if not blocks:
+            msg = f"Candidate {candidate.name!r} has no design.Free variables"
+            raise ValueError(msg)
+        if any(b.path.startswith("protocol.") for b in blocks):
+            msg = (
+                "The policy can't set free protocol cells (only times, y0, parameters)"
+            )
+            raise ValueError(msg)
+        if candidate.protocol is not None or candidate.scenario is not None:
+            msg = "The policy doesn't support candidates with a protocol or scenario"
+            raise ValueError(msg)
+        if candidate.local:
+            msg = "The policy doesn't support condition-specific parameters (local)"
+            raise ValueError(msg)
+        noise = as_noise(1.0 if candidate.noise is None else candidate.noise)
+        if noise.lower_limit is not None or noise.upper_limit is not None:
+            msg = "The policy doesn't support detection limits (v1)"
+            raise ValueError(msg)
+        names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
+        if clash := sorted(set(names) & set(prior)):
+            msg = f"The free parameters {clash} also have a prior"
+            raise ValueError(msg)
+        setup = cls(
+            model=cast("DynamicModel", deepcopy(model)),
+            prior=dict(prior),
+            candidate=candidate,
+            blocks=blocks,
+            noise=noise,
+            horizon=horizon,
+            names=names,
+        )
+        if not _times(_with_values(candidate, _start_values(candidate))).size:
+            msg = f"Candidate {candidate.name!r} is a steady state: the policy needs times"
+            raise ValueError(msg)
+        return setup
 
 
-def _adam(
-    weights: list[Array], grad: list[Array], state: _AdamState, *, lr: float = 1e-3
-) -> tuple[list[Array], _AdamState]:
-    """One Adam step (in-house, numpy)."""
-    todo(271, weights, grad, state, lr)
+def _round_times(setup: _Setup, values: Array) -> Array:
+    """Measurement times of one round (fixed candidate times or the free ones)."""
+    i = 0
+    for b in setup.blocks:
+        if b.kind == "times":
+            return values[i : i + b.size]
+        i += b.size
+    return _times(setup.candidate)
+
+
+@dataclass(frozen=True)
+class _Sim:
+    """One simulation of a round: predictions, sigma and what their derivatives need.
+
+    `pred`, `sigma`, `d_sigma`: (times x observables); `rows`: the rows of
+    the simulated grid holding the round's times; `d_time`: dŷ/dt at the
+    round's times (free times only); `pullback`: of the free initial values
+    / parameters (if any), on the whole grid.
+    """
+
+    pred: Array
+    sigma: Array
+    d_sigma: Array
+    rows: NDArray[np.intp]
+    d_time: Array | None = None
+    pullback: Pullback | None = None
+
+
+def _simulate(
+    setup: _Setup, theta: Mapping[str, float], values: Array, *, gradient: bool
+) -> _Sim | None:
+    """Simulate a round at parameters `theta` and free values (None if it fails)."""
+    fixed = _with_values(setup.candidate, values)
+    times = _round_times(setup, values)
+    observables = list(setup.candidate.observables)
+    time_block = next((b for b in setup.blocks if b.kind == "times"), None)
+    grid, rows = times, np.arange(len(times))
+    h = central = None
+    stencil: dict[str, NDArray[np.intp]] = {}
+    if gradient and time_block is not None:
+        lo, hi = time_block.free.bounds
+        h, central = _time_steps(times, _TIME_FLOOR * (hi - lo))
+        # second point: t - h where central, else t + 2h (one-sided stencil)
+        points = {
+            "0": times,
+            "+": times + h,
+            "-": np.where(central, times - h, times + 2 * h),
+        }
+        grid = np.unique(np.concatenate(list(points.values())))
+        stencil = {k: np.searchsorted(grid, p) for k, p in points.items()}
+        rows = stencil["0"]
+    model = _model_at(setup.model, theta, fixed)
+    pullback = None
+    try:
+        if gradient and setup.names:
+            res = time_course_pullback(model, grid, setup.names, columns=observables)
+            if isinstance(res.value, Exception):
+                return None
+            pullback = res.value
+            sim = pullback.simulated.loc[:, observables].to_numpy(dtype=float)
+        else:
+            sim = _plain(model, grid, observables)
+            if sim is None:
+                return None
+    except (ArithmeticError, ValueError):
+        return None
+    if not np.isfinite(sim).all():
+        return None
+    pred = sim[rows]
+    d_time = None
+    if h is not None and central is not None:
+        up, other = sim[stencil["+"]], sim[stencil["-"]]
+        step = 2 * h[:, None]
+        d_time = np.where(
+            central[:, None], (up - other) / step, (-3 * pred + 4 * up - other) / step
+        )
+    frame = pd.DataFrame(pred, columns=observables)
+    sigma = setup.noise.sigma(frame).to_numpy(dtype=float)
+    if not (np.isfinite(sigma).all() and (sigma > 0).all()):
+        return None
+    d_sigma = setup.noise.d_sigma(frame).to_numpy(dtype=float)
+    return _Sim(
+        pred=pred,
+        sigma=sigma,
+        d_sigma=d_sigma,
+        rows=rows,
+        d_time=d_time,
+        pullback=pullback,
+    )
+
+
+def _plain(
+    model: DynamicModel,
+    grid: Array,
+    observables: list[str],
+) -> Array | None:
+    """Simulated observables at `grid` (None if the simulation fails)."""
+    res = Simulator(model).simulate_time_course(grid).get_result()
+    if isinstance(res.value, Exception):
+        return None
+    frame = res.value.get_args()
+    rows = frame.index.get_indexer(pd.Index(grid), method="nearest")
+    return frame.iloc[rows].loc[:, observables].to_numpy(dtype=float)
+
+
+@dataclass
+class _Rollout:
+    """One rollout: log p(h | θ0), log p(h | θ_l) and the cache of its backward pass."""
+
+    own: Array
+    other: Array
+    rounds: list[_Round]
+
+
+@dataclass
+class _Round:
+    """One round of a rollout: the network input / output and the simulations."""
+
+    x: Array
+    u: Array
+    cache: _Forward
+    eps: Array
+    sims: list[_Sim]
+
+
+def _draw_prior(
+    setup: _Setup, n: int, rng: np.random.Generator
+) -> list[dict[str, float]]:
+    """`n` parameter vectors from the prior."""
+    columns = {
+        k: np.asarray(p.sample(n, rng), dtype=float).ravel()  # pyright: ignore[reportAttributeAccessIssue]
+        for k, p in setup.prior.items()
+    }
+    return [{k: float(v[i]) for k, v in columns.items()} for i in range(n)]
+
+
+def _rollout(
+    setup: _Setup,
+    weights: list[Array],
+    n_contrastive: int,
+    rng: np.random.Generator,
+    *,
+    gradient: bool,
+) -> _Rollout | None:
+    """Simulate one rollout of the policy (None if a simulation fails).
+
+    The draws (prior, then the noise of each round) come from `rng` in a
+    fixed order, also when the rollout fails.
+    """
+    thetas = _draw_prior(setup, n_contrastive + 1, rng)
+    n_y = setup.n_outcomes
+    eps_all = rng.standard_normal((setup.horizon, n_y))
+    rounds: list[_Round] = []
+    history: list[tuple[Array, Array]] = []
+    own = 0.0
+    other = np.zeros(n_contrastive)
+    for t in range(setup.horizon):
+        x = _encode(history, horizon=setup.horizon)
+        u, cache = _forward(weights, x, horizon=setup.horizon)
+        values = _values(setup.blocks, u)
+        sims: list[_Sim] = []
+        for theta in thetas:
+            sim = _simulate(setup, theta, values, gradient=gradient)
+            if sim is None:
+                return None
+            sims.append(sim)
+        eps = eps_all[t]
+        y = (sims[0].pred + sims[0].sigma * eps.reshape(sims[0].pred.shape)).ravel()
+        own += float(np.sum(_dense(y, sims[0])))
+        other += np.array([float(np.sum(_dense(y, s))) for s in sims[1:]])
+        history.append((u, y))
+        rounds.append(_Round(x=x, u=u, cache=cache, eps=eps, sims=sims))
+    return _Rollout(own=np.array(own), other=other, rounds=rounds)
+
+
+def _dense(y: Array, sim: _Sim) -> Array:
+    """Gaussian log density of the flat outcomes `y` under one simulation."""
+    mu, sd = sim.pred.ravel(), sim.sigma.ravel()
+    r = (y - mu) / sd
+    return -0.5 * r * r - np.log(sd) - 0.5 * _LOG_2PI
+
+
+def _rollout_gradient(
+    setup: _Setup, weights: list[Array], rollout: _Rollout, bound: _Bound
+) -> tuple[float, list[Array]]:
+    """The rollout's bound term and its gradient w.r.t. the weights.
+
+    Reverse mode over the rounds: d term / d (ŷ, sigma, y) of every round, then
+    from the last round back, the outcome's gradient (its own density and
+    the later rounds' policy inputs) flows pathwise into θ0's prediction,
+    every prediction into the round's free values (dŷ/dt on the extra
+    points of the simulation, pullbacks for initial values / parameters),
+    the free values into u and the network, and the network's input
+    gradient into the earlier rounds' u and y.
+    """
+    own, other = rollout.own[None], rollout.other[None, :]
+    value = float(_contrastive_terms(own, other, bound)[0])
+    w_own, w_other = (a[0] for a in _term_weights(own, other, bound))
+    grads = [np.zeros_like(w) for w in weights]
+    n_values = setup.n_values
+    rounds = rollout.rounds
+    g_u_later = [np.zeros(n_values) for _ in rounds]
+    g_y_later = [np.zeros(setup.n_outcomes) for _ in rounds]
+    for t in range(len(rounds) - 1, -1, -1):
+        rnd = rounds[t]
+        sims = rnd.sims
+        y = sims[0].pred.ravel() + sims[0].sigma.ravel() * rnd.eps
+        g_y = g_y_later[t].copy()
+        g_preds: list[Array] = []
+        for j, sim in enumerate(sims):
+            weight = w_own if j == 0 else float(w_other[j - 1])
+            mu, sd = sim.pred.ravel(), sim.sigma.ravel()
+            r = (y - mu) / sd
+            g_y += weight * (-r / sd)
+            g_preds.append(weight * (r / sd))
+            g_preds[-1] = (
+                g_preds[-1] + weight * ((r * r - 1) / sd) * sim.d_sigma.ravel()
+            )
+        # pathwise: y = ŷ0 + sigma(ŷ0) ε
+        g_preds[0] = g_preds[0] + g_y * (1 + sims[0].d_sigma.ravel() * rnd.eps)
+        g_values = np.zeros(n_values)
+        for sim, g_pred in zip(sims, g_preds, strict=True):
+            g_values += _values_vjp(setup, sim, g_pred.reshape(sim.pred.shape))
+        g_u = _blocks_vjp(setup.blocks, rnd.u, g_values) + g_u_later[t]
+        w_grads, g_x = _backward(weights, rnd.cache, g_u)
+        for i, g in enumerate(w_grads):
+            grads[i] += g
+        for k in range(t):
+            g_u_later[k] += g_x[k, :n_values]
+            g_y_later[k] += g_x[k, n_values : n_values + setup.n_outcomes]
+    return value, grads
+
+
+def _values_vjp(setup: _Setup, sim: _Sim, g_pred: Array) -> Array:
+    """g_pred · dŷ/d(free values) of one simulation, in block order."""
+    out: list[Array] = []
+    by_name: dict[str, float] = {}
+    if sim.pullback is not None:
+        cot = pd.DataFrame(
+            np.zeros((len(sim.pullback.simulated), g_pred.shape[1])),
+            index=sim.pullback.simulated.index,
+            columns=list(setup.candidate.observables),
+        )
+        cot.iloc[sim.rows] = g_pred
+        res = sim.pullback(cot)
+        if isinstance(res.value, Exception):
+            return np.full(setup.n_values, np.nan)
+        by_name = {k: float(res.value.gradient.loc[k]) for k in setup.names}
+    for b in setup.blocks:
+        if b.kind == "times":
+            out.append(np.sum(g_pred * cast("Array", sim.d_time), axis=1))
+        else:
+            out.append(np.array([by_name.get(b.path.split(".", 1)[1], 0.0)]))
+    return np.concatenate(out)
+
+
+def _blocks_vjp(blocks: list[_Block], u: Array, g_values: Array) -> Array:
+    """g_values · d(values)/du in the scaled box, block by block."""
+    out, i = [], 0
+    for b in blocks:
+        span = slice(i, i + b.size)
+        out.append(b.jacobian(u[span]).T @ g_values[span])
+        i += b.size
+    return np.concatenate(out)
+
+
+def _batch_bound(
+    setup: _Setup,
+    weights: list[Array],
+    *,
+    bound: _Bound,
+    batch_size: int,
+    n_contrastive: int,
+    rng: np.random.Generator,
+) -> tuple[float, list[Array] | None, int]:
+    """Mean bound over a batch of rollouts, the gradient of its negative, and the drops.
+
+    Rollouts are processed one at a time (their pullbacks are freed after
+    their backward pass). Raises if more than half of them fail.
+    """
+    total = 0.0
+    grads = [np.zeros_like(w) for w in weights]
+    kept = 0
+    for _ in range(batch_size):
+        rollout = _rollout(setup, weights, n_contrastive, rng, gradient=True)
+        if rollout is None:
+            continue
+        value, g = _rollout_gradient(setup, weights, rollout, bound)
+        total += value
+        for i, gi in enumerate(g):
+            grads[i] += gi
+        kept += 1
+    dropped = batch_size - kept
+    if dropped > _MAX_DROPPED_STEP * batch_size:
+        msg = f"train_policy: {dropped} of {batch_size} rollouts in a step failed to simulate"
+        raise ValueError(msg)
+    if not kept:
+        return math.nan, None, dropped
+    return total / kept, [-g / kept for g in grads], dropped
 
 
 def _bound_gradient(
@@ -187,9 +1218,254 @@ def _bound_gradient(
     horizon: int,
     bound: Literal["sPCE", "sNMC"],
     rng: np.random.Generator,
+    batch_size: int = 16,
+    n_contrastive: int = 31,
 ) -> list[Array]:
-    """Gradient of the sequential bound w.r.t. the policy weights (pullbacks through the ODE)."""
-    # the policy sets the free values: times of the fixed candidate
-    fixed = _with_values(candidate, _start_values(candidate))
-    pullback = time_course_pullback(model, list(_times(fixed)), list(prior))
-    todo(271, pullback, weights, horizon, bound, rng)
+    """Gradient of the NEGATIVE sequential bound w.r.t. the policy weights (a batch of rollouts)."""
+    setup = _Setup.of(model, prior, candidate, horizon=horizon)
+    _, grad, _ = _batch_bound(
+        setup,
+        weights,
+        bound=bound,
+        batch_size=batch_size,
+        n_contrastive=n_contrastive,
+        rng=rng,
+    )
+    if grad is None:
+        msg = "Every rollout failed to simulate"
+        raise ValueError(msg)
+    return grad
+
+
+###############################################################################
+# Network
+###############################################################################
+
+
+def _history_round(
+    template: Candidate, candidate: Candidate, data: pd.DataFrame
+) -> tuple[Array, Array]:
+    """(u, flat outcomes) of one past experiment (validated against the template)."""
+    values: list[float] = []
+    for path, free in _free_paths(template):
+        match path.split(".", 1):
+            case ["times"]:
+                times = _times(candidate)
+                if isinstance(candidate.times, Free) or len(times) != free.size:
+                    msg = (
+                        f"Experiment {candidate.name!r} needs {free.size} fixed times, "
+                        f"as the template's free times"
+                    )
+                    raise ValueError(msg)
+                values.extend(times.tolist())
+            case [field_name, key]:
+                mapping = getattr(candidate, field_name)
+                value = None if mapping is None else mapping.get(key)
+                if not isinstance(value, (int, float)):
+                    msg = (
+                        f"Experiment {candidate.name!r} needs a fixed value of {path}, "
+                        "as the template frees it"
+                    )
+                    raise ValueError(msg)  # noqa: TRY004  (a missing value)
+                lo, hi = free.bounds
+                if not lo <= value <= hi:
+                    msg = (
+                        f"{path} = {value} of experiment {candidate.name!r} is outside "
+                        f"the template's bounds {free.bounds}"
+                    )
+                    raise ValueError(msg)
+                values.append(float(value))
+            case _:  # pragma: no cover - protocol cells are rejected by train_policy
+                msg = f"Unsupported free field {path}"
+                raise ValueError(msg)
+    times = _times(candidate)
+    observables = list(template.observables)
+    index = data.index.to_numpy(dtype=float)
+    if len(index) != len(times) or not np.allclose(
+        index, times, rtol=_TIME_RTOL, atol=0.0
+    ):
+        msg = (
+            f"The outcome of {candidate.name!r} has to be indexed by its times "
+            f"{times.tolist()}, got {index.tolist()}"
+        )
+        raise ValueError(msg)
+    if missing := [o for o in observables if o not in data.columns]:
+        msg = f"The outcome of {candidate.name!r} misses the observables {missing}"
+        raise ValueError(msg)
+    y = data.loc[:, observables].to_numpy(dtype=float)
+    if not np.isfinite(y).all():
+        msg = f"The outcome of {candidate.name!r} has NaN or infinite values"
+        raise ValueError(msg)
+    return _unit(_blocks(template), np.asarray(values)), y.ravel()
+
+
+def _encode(history: Sequence[tuple[Array, Array]], *, horizon: int) -> Array:
+    """Network input per round: [u, flat outcomes, round fraction k / horizon] (rows)."""
+    if not history:
+        return np.zeros((0, 0))
+    return np.vstack(
+        [np.concatenate([u, y, [k / horizon]]) for k, (u, y) in enumerate(history)]
+    )
+
+
+@dataclass(frozen=True)
+class _Forward:
+    """Activations of one forward pass (for `_backward`)."""
+
+    x: Array
+    a1: Array
+    a2: Array
+    q: Array
+    b1: Array
+    b2: Array
+    u: Array
+
+
+def _forward(weights: list[Array], x: Array, *, horizon: int) -> tuple[Array, _Forward]:
+    """Forward pass: u of the next round and the activations.
+
+    Encoder per round 2 x 32 tanh → 16 (linear), summed over the rounds
+    (none: zeros); head [sum, (rounds + 1)/horizon] → 2 x 32 tanh → sigmoid.
+    """
+    e1, c1, e2, c2, e3, c3, h1, d1, h2, d2, h3, d3 = weights
+    if len(x):
+        a1 = np.tanh(x @ e1.T + c1)
+        a2 = np.tanh(a1 @ e2.T + c2)
+        s = (a2 @ e3.T + c3).sum(axis=0)
+    else:
+        a1 = np.zeros((0, len(c1)))
+        a2 = np.zeros((0, len(c2)))
+        s = np.zeros(len(c3))
+    q = np.concatenate([s, [(len(x) + 1) / horizon]])
+    b1 = np.tanh(h1 @ q + d1)
+    b2 = np.tanh(h2 @ b1 + d2)
+    u = expit(h3 @ b2 + d3)
+    return u, _Forward(x=x, a1=a1, a2=a2, q=q, b1=b1, b2=b2, u=u)
+
+
+def _backward(
+    weights: list[Array], cache: _Forward, g_u: Array
+) -> tuple[list[Array], Array]:
+    """Gradients w.r.t. the weights and the input rows of `g_u · du`."""
+    e1, _, e2, _, e3, _, h1, _, h2, _, h3, _ = weights
+    g_z = g_u * cache.u * (1 - cache.u)
+    g_h3, g_d3 = np.outer(g_z, cache.b2), g_z
+    g_p2 = (h3.T @ g_z) * (1 - cache.b2**2)
+    g_h2, g_d2 = np.outer(g_p2, cache.b1), g_p2
+    g_p1 = (h2.T @ g_p2) * (1 - cache.b1**2)
+    g_h1, g_d1 = np.outer(g_p1, cache.q), g_p1
+    g_s = (h1.T @ g_p1)[: e3.shape[0]]
+    k = len(cache.x)
+    if not k:
+        zeros = [np.zeros_like(w) for w in weights[:6]]
+        return [*zeros, g_h1, g_d1, g_h2, g_d2, g_h3, g_d3], np.zeros((0, 0))
+    g_e3 = np.outer(g_s, cache.a2.sum(axis=0))
+    g_c3 = k * g_s
+    g_q2 = (g_s @ e3)[None, :] * (1 - cache.a2**2)
+    g_e2, g_c2 = g_q2.T @ cache.a1, g_q2.sum(axis=0)
+    g_q1 = (g_q2 @ e2) * (1 - cache.a1**2)
+    g_e1, g_c1 = g_q1.T @ cache.x, g_q1.sum(axis=0)
+    g_x = g_q1 @ e1
+    return [g_e1, g_c1, g_e2, g_c2, g_e3, g_c3, g_h1, g_d1, g_h2, g_d2, g_h3, g_d3], g_x
+
+
+def _mlp(weights: list[Array], x: Array, *, horizon: int) -> Array:
+    """Forward pass of the policy network: u ∈ [0, 1]^d of the next round."""
+    return _forward(weights, x, horizon=horizon)[0]
+
+
+def _init_mlp(
+    candidate: Candidate, rng: np.random.Generator, *, mean: Array, sd: Array
+) -> list[Array]:
+    """Initial weights sized by the candidate's free variables and outcomes.
+
+    Xavier-uniform weights and zero biases, except the output layer: zero
+    weights and the logit of the template's scaled start values (clipped to
+    [1e-6, 1 - 1e-6]) as bias, so the untrained policy proposes exactly the
+    start values whatever the history (its weights get gradients at once,
+    the earlier layers from the second step on); and
+    the outcome columns of the first layer standardise by the prior
+    predictive `mean` / `sd` (sd 0 → 1).
+    """
+    blocks = _blocks(candidate)
+    n_values = sum(b.size for b in blocks)
+    n_y = len(mean)
+    n_in = n_values + n_y + 1
+
+    def xavier(n_out: int, n_in: int) -> Array:
+        limit = math.sqrt(6 / (n_in + n_out))
+        return rng.uniform(-limit, limit, (n_out, n_in))
+
+    e1 = xavier(_HIDDEN, n_in)
+    c1 = np.zeros(_HIDDEN)
+    scale = np.where(sd > 0, sd, 1.0)
+    cols = slice(n_values, n_values + n_y)
+    e1[:, cols] /= scale
+    c1 -= e1[:, cols] @ mean
+    start = np.clip(_unit(blocks, _start_values(candidate)), _U_CLIP, 1 - _U_CLIP)
+    return [
+        e1,
+        c1,
+        xavier(_HIDDEN, _HIDDEN),
+        np.zeros(_HIDDEN),
+        xavier(_EMBEDDING, _HIDDEN),
+        np.zeros(_EMBEDDING),
+        xavier(_HIDDEN, _EMBEDDING + 1),
+        np.zeros(_HIDDEN),
+        xavier(_HIDDEN, _HIDDEN),
+        np.zeros(_HIDDEN),
+        np.zeros((n_values, _HIDDEN)),
+        np.log(start / (1 - start)),
+    ]
+
+
+def _outcome_scale(setup: _Setup, rng: np.random.Generator) -> tuple[Array, Array]:
+    """Prior predictive mean and sd of the outcomes at the template's start values."""
+    values = _start_values(setup.candidate)
+    ys = []
+    for theta in _draw_prior(setup, _N_STANDARDISE, rng):
+        sim = _simulate(setup, theta, values, gradient=False)
+        if sim is not None:
+            eps = rng.standard_normal(sim.pred.shape)
+            ys.append((sim.pred + sim.sigma * eps).ravel())
+    if len(ys) < 2:  # noqa: PLR2004
+        msg = "The prior predictive at the start values failed to simulate"
+        raise ValueError(msg)
+    stack = np.vstack(ys)
+    return stack.mean(axis=0), stack.std(axis=0, ddof=1)
+
+
+@dataclass(kw_only=True)
+class _AdamState:
+    """First / second moment estimates of Adam."""
+
+    m: list[Array]
+    v: list[Array]
+    step: int = 0
+
+    @classmethod
+    def start(cls, weights: list[Array]) -> _AdamState:
+        """Zero moments for `weights`."""
+        return cls(
+            m=[np.zeros_like(w) for w in weights], v=[np.zeros_like(w) for w in weights]
+        )
+
+
+def _adam(
+    weights: list[Array], grad: list[Array], state: _AdamState, *, lr: float = _LR
+) -> tuple[list[Array], _AdamState]:
+    """One Adam step descending `grad` (bias-corrected, betas 0.9 / 0.999, eps 1e-8)."""
+    b1, b2 = _BETAS
+    step = state.step + 1
+    m: list[Array] = [
+        b1 * mi + (1 - b1) * g for mi, g in zip(state.m, grad, strict=True)
+    ]
+    v: list[Array] = [
+        b2 * vi + (1 - b2) * g * g for vi, g in zip(state.v, grad, strict=True)
+    ]
+    c1, c2 = 1 - b1**step, 1 - b2**step
+    new: list[Array] = [
+        w - lr * (mi / c1) / (np.sqrt(vi / c2) + _EPS)
+        for w, mi, vi in zip(weights, m, v, strict=True)
+    ]
+    return new, _AdamState(m=m, v=v, step=step)

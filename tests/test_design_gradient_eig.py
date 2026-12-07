@@ -1,0 +1,451 @@
+# Copyright 2026 Marvin van Aalst, Anna Matuszyńska
+
+"""PCE bound, its design gradient, and the deep adaptive design policy (#271)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mxlpy import KineticModelBuilder, design, distributions, fit, fns
+from mxlpy.design import _gradient_eig as ge
+from mxlpy.design._candidate import _times
+from mxlpy.design._continuous import _blocks, _start_values, _with_values
+
+SIGMA = 0.2
+PRIOR_MEAN = 1.0
+PRIOR_SD = 0.3
+
+
+def _rate(k: float) -> float:
+    return k
+
+
+def _linear() -> KineticModelBuilder:
+    """x(t) = x0 + k t: linear in k."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k": PRIOR_MEAN})
+        .add_variables({"x": 0.0})
+        .add_reaction("v", _rate, args=["k"], stoichiometry={"x": 1})
+    )
+
+
+def _decay() -> KineticModelBuilder:
+    """x(t) = x0 exp(-k t)."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k": 0.7})
+        .add_variables({"x": 2.0})
+        .add_reaction("v", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1})
+    )
+
+
+def _cloud(n: int, seed: int = 0, mean: float = PRIOR_MEAN) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame({"k": mean + PRIOR_SD * rng.standard_normal(n)})
+
+
+def _info(
+    model: KineticModelBuilder,
+    samples: pd.DataFrame,
+    candidates: list[design.Candidate],
+    **kwargs: Any,
+) -> design.CandidateInformation:
+    kwargs.setdefault("noise", SIGMA)
+    return design.information(model, samples, candidates, transform="linear", **kwargs)
+
+
+def _score(
+    criterion: design.Pce,
+    model: KineticModelBuilder,
+    samples: pd.DataFrame,
+    c: design.Candidate,
+    **kwargs: Any,
+) -> tuple[float, float]:
+    info = _info(model, samples, [c], **kwargs)
+    return criterion.score_se(info, design.Allocation.whole([c]))
+
+
+###############################################################################
+# Pce
+###############################################################################
+
+
+def test_pce_matches_linear_gaussian() -> None:
+    samples = _cloud(2000)
+    var = float(np.var(samples["k"].to_numpy()))
+    for t in (0.5, 1.0):
+        c = design.Candidate(name="c", observables=["x"], times=[t])
+        value, se = _score(
+            design.Pce(n_outer=2000, n_contrastive=1023, seed=1), _linear(), samples, c
+        )
+        exact = 0.5 * math.log1p(var * t * t / SIGMA**2)
+        assert exact < math.log(1024) / 4
+        assert abs(value - exact) < 3 * se + 0.02 * exact, (t, value, exact, se)
+
+
+def test_pce_is_capped_and_grows_with_contrastive_samples() -> None:
+    samples = _cloud(2000)
+    c = design.Candidate(name="c", observables=["x"], times=[3.0])
+    small, _ = _score(
+        design.Pce(n_outer=500, n_contrastive=3, seed=2), _linear(), samples, c
+    )
+    large, _ = _score(
+        design.Pce(n_outer=500, n_contrastive=255, seed=2), _linear(), samples, c
+    )
+    assert small <= math.log(4)
+    assert small < large
+
+
+def test_pce_ranks_like_eig_on_a_decay_model() -> None:
+    samples = _cloud(400, mean=0.7)
+    early = design.Candidate(name="early", observables=["x"], times=[0.05])
+    mid = design.Candidate(name="mid", observables=["x"], times=[1.5])
+    info = _info(_decay(), samples, [early, mid])
+    pce = design.Pce(n_outer=400, n_contrastive=63, seed=3)
+    eig = design.Eig(n_outer=400, seed=3)
+    scores = {}
+    for c in (early, mid):
+        a = design.Allocation.whole([c])
+        scores[c.name] = (pce.score(info, a), eig.score(info, a))
+        assert scores[c.name][0] <= math.log(64)
+    assert (scores["mid"][0] > scores["early"][0]) == (
+        scores["mid"][1] > scores["early"][1]
+    )
+
+
+def test_pce_checks_and_seed() -> None:
+    with pytest.raises(ValueError, match="n_contrastive"):
+        design.Pce(n_contrastive=0)
+    with pytest.raises(ValueError, match="n_outer"):
+        design.Pce(n_outer=1)
+    assert design.Pce().seed is not None
+    c = design.Candidate(name="c", observables=["x"], times=[1.0])
+    point = pd.DataFrame({"k": [1.0, 1.0]})
+    with pytest.raises(ValueError, match="single parameter vector"):
+        _score(design.Pce(seed=1), _linear(), point, c)
+
+
+def test_pce_saturation_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    samples = _cloud(2000)
+    c = design.Candidate(name="c", observables=["x"], times=[1.0])
+    info = _info(_linear(), samples, [c])
+    a = design.Allocation.whole([c])
+    criterion = design.Pce(n_outer=300, n_contrastive=15, seed=4)
+    value = criterion.score(info, a)
+    cap = math.log(16)
+    monkeypatch.setattr(ge, "_CAP_MARGIN", cap - value - 1e-6)
+    assert not criterion._saturated(info, a)
+    monkeypatch.setattr(ge, "_CAP_MARGIN", cap - value + 1e-6)
+    assert criterion._saturated(info, a)
+
+
+def test_pce_in_batch_table() -> None:
+    samples = _cloud(300)
+    candidates = [
+        design.Candidate(name=f"t{t}", observables=["x"], times=[t]) for t in (0.5, 2.0)
+    ]
+    d = design.batch(
+        _linear(),
+        samples,
+        candidates,
+        k=1,
+        criterion=design.Pce(n_outer=200, n_contrastive=31, seed=5),
+        noise=SIGMA,
+        transform="linear",
+    )
+    assert {"se", "tied", "saturated"} <= set(d.table.columns)
+    assert d.best.name == "t2.0"
+
+
+###############################################################################
+# Pce gradient
+###############################################################################
+
+
+def _template(**kwargs: Any) -> design.Candidate:
+    return design.Candidate(
+        name="tpl",
+        observables=["x"],
+        times=design.Free([0.5, 1.5], bounds=(0.0, 5.0)),
+        y0={"x": design.Free(2.0, bounds=(0.5, 4.0))},
+        min_spacing=0.1,
+        **kwargs,
+    )
+
+
+def _natural_fd(
+    criterion: design.Pce,
+    samples: pd.DataFrame,
+    template: design.Candidate,
+    values: np.ndarray,
+    *,
+    noise: fit.Noise,
+    rel: float = 1e-4,
+) -> np.ndarray:
+    out = np.zeros(len(values))
+    for i in range(len(values)):
+        h = rel * max(abs(values[i]), 1.0)
+        f = []
+        for sign in (1, -1):
+            v = values.copy()
+            v[i] += sign * h
+            c = _with_values(template, v)
+            f.append(_score(criterion, _decay(), samples, c, noise=noise)[0])
+        out[i] = (f[0] - f[1]) / (2 * h)
+    return out
+
+
+def test_pce_gradient_matches_finite_differences() -> None:
+    samples = _cloud(60, mean=0.7)
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    template = _template()
+    values = _start_values(template)
+    criterion = design.Pce(n_outer=50, n_contrastive=15, seed=6)
+    fixed = _with_values(template, values)
+    info = _info(_decay(), samples, [fixed], noise=noise)
+    g = ge._pce_gradient(info, fixed, criterion, _blocks(template))
+    assert g is not None
+    fd = _natural_fd(criterion, samples, template, values, noise=noise)
+    assert np.max(np.abs(g - fd)) / np.max(np.abs(fd)) < 1e-3, (g, fd)
+
+
+def test_pce_gradient_censored_is_finite_with_fd_sign() -> None:
+    samples = _cloud(60, mean=0.7)
+    # late times of a decay fall below the limit for some samples
+    noise = fit.Noise(absolute=0.05, relative=0.1, lower_limit=0.5)
+    template = _template()
+    values = np.array([0.5, 2.5, 2.0])
+    criterion = design.Pce(n_outer=50, n_contrastive=15, seed=7)
+    fixed = _with_values(template, values)
+    info = _info(_decay(), samples, [fixed], noise=noise)
+    g = ge._pce_gradient(info, fixed, criterion, _blocks(template))
+    assert g is not None
+    assert np.isfinite(g).all()
+    fd = _natural_fd(criterion, samples, template, values, noise=noise)
+    big = np.abs(fd) > 0.1 * np.max(np.abs(fd))
+    assert (np.sign(g[big]) == np.sign(fd[big])).all(), (g, fd)
+
+
+def test_pce_gradient_falls_back_for_protocol_cells() -> None:
+    samples = _cloud(20, mean=0.7)
+    c = design.Candidate(name="c", observables=["x"], times=[1.0])
+    info = _info(_decay(), samples, [c])
+    blocks = _blocks(_template())
+    fake = [*blocks, blocks[-1].__class__("protocol.k[0]", blocks[-1].free, "linear")]
+    assert ge._pce_gradient(info, c, design.Pce(seed=1), fake) is None
+
+
+def test_optimise_with_pce_rescores_out_of_sample() -> None:
+    samples = _cloud(40, mean=0.7)
+    template = design.Candidate(
+        name="tpl", observables=["x"], times=design.Free(0.3, bounds=(0.0, 5.0))
+    )
+    d = design.optimise(
+        _decay(),
+        samples,
+        template,
+        criterion=design.Pce(n_outer=40, n_contrastive=15, seed=8),
+        n_starts=2,
+        seed=0,
+        noise=0.1,
+        transform="linear",
+    )
+    assert {"score", "se", "in_sample"} <= set(d.table.columns)
+    assert d.best.name == "tpl"
+    assert d.table["score"].is_monotonic_decreasing
+    # the out-of-sample score uses other draws than the optimised one
+    assert not np.allclose(d.table["score"], d.table["in_sample"])
+
+
+###############################################################################
+# Policy
+###############################################################################
+
+
+def _policy_template() -> design.Candidate:
+    return design.Candidate(
+        name="round",
+        observables=["x"],
+        times=design.Free([0.5, 2.0], bounds=(0.0, 5.0)),
+        y0={"x": design.Free(2.0, bounds=(0.5, 4.0))},
+        min_spacing=0.1,
+        noise=fit.Noise(absolute=0.05, relative=0.1),
+    )
+
+
+def _prior() -> dict[str, Any]:
+    return {"k": distributions.LogNormal(math.log(0.7), 0.3)}
+
+
+def test_adam_minimises_a_quadratic() -> None:
+    w = [np.array([0.0, 5.0]), np.array([[1.0]])]
+    state = ge._AdamState.start(w)
+    for _ in range(3000):
+        grad = [2 * (w[0] - 3.0), 2 * (w[1] + 1.0)]
+        w, state = ge._adam(w, grad, state, lr=1e-2)
+    assert np.allclose(w[0], 3.0, atol=1e-3)
+    assert np.allclose(w[1], -1.0, atol=1e-3)
+    assert state.step == 3000
+
+
+@pytest.mark.parametrize("bound", ["sPCE", "sNMC"])
+def test_bound_gradient_matches_finite_differences(
+    bound: Literal["sPCE", "sNMC"],
+) -> None:
+    template = _policy_template()
+    setup = ge._Setup.of(_decay(), _prior(), template, horizon=2)
+    rng = np.random.default_rng(0)
+    mean, sd = ge._outcome_scale(setup, rng)
+    weights = ge._init_mlp(template, rng, mean=mean, sd=sd)
+    # move off the initialisation so every layer matters
+    weights = [w + 0.3 * rng.standard_normal(w.shape) for w in weights]
+
+    def batch(ws: list[np.ndarray]) -> tuple[float, list[np.ndarray] | None]:
+        value, grad, dropped = ge._batch_bound(
+            setup,
+            ws,
+            bound=bound,
+            batch_size=2,
+            n_contrastive=3,
+            rng=np.random.default_rng(1),
+        )
+        assert dropped == 0
+        return value, grad
+
+    _, grad = batch(weights)
+    assert grad is not None
+    direction = [rng.standard_normal(w.shape) for w in weights]
+    analytic = -sum(float(np.sum(g * v)) for g, v in zip(grad, direction, strict=True))
+    eps = 1e-5
+    up, _ = batch([w + eps * v for w, v in zip(weights, direction, strict=True)])
+    down, _ = batch([w - eps * v for w, v in zip(weights, direction, strict=True)])
+    fd = (up - down) / (2 * eps)
+    assert abs(analytic - fd) / abs(fd) < 1e-3, (analytic, fd)
+
+
+def test_train_policy_and_evaluate() -> None:
+    template = _policy_template()
+    policy = design.train_policy(
+        _decay(),
+        _prior(),
+        template,
+        horizon=2,
+        n_steps=3,
+        batch_size=2,
+        n_contrastive=3,
+        seed=0,
+    )
+    assert isinstance(policy, design.Policy)
+    first = policy([])
+    assert first.name == "round"
+    assert first._crn_times is None
+    # the untrained policy proposed the start values; three Adam steps move little
+    assert np.allclose(_times(first), [0.5, 2.0], atol=0.1)
+    outcome = pd.DataFrame({"x": [1.5, 0.6]}, index=_times(first))
+    second = policy([(first, outcome)])
+    assert len(_times(second)) == 2
+    result = policy.evaluate(_decay(), _prior(), n_rollouts=4, n_contrastive=7, seed=1)
+    assert set(result.index) == {"sPCE", "sPCE_se", "sNMC", "sNMC_se", "dropped"}
+    r: dict[str, float] = {str(k): float(v) for k, v in result.items()}
+    assert r["sPCE"] <= math.log(8)
+    assert r["sPCE"] <= r["sNMC"]
+    assert r["dropped"] == 0
+
+
+def test_untrained_policy_proposes_the_start_values() -> None:
+    template = _policy_template()
+    setup = ge._Setup.of(_decay(), _prior(), template, horizon=3)
+    rng = np.random.default_rng(2)
+    mean, sd = ge._outcome_scale(setup, rng)
+    weights = ge._init_mlp(template, rng, mean=mean, sd=sd)
+    policy = design.Policy(candidate=template, weights=weights, horizon=3)
+    first = policy([])
+    assert np.allclose(_times(first), [0.5, 2.0], rtol=1e-6)
+    assert first.y0 is not None
+    assert first.y0["x"] == pytest.approx(2.0, rel=1e-6)
+
+
+def test_policy_round_trips_values() -> None:
+    template = _policy_template()
+    blocks = _blocks(template)
+    values = np.array([0.7, 3.1, 1.3])
+    c = _with_values(template, values)
+    u, y = ge._history_round(
+        template, c, pd.DataFrame({"x": [1.0, 0.2]}, index=_times(c))
+    )
+    back = np.concatenate(
+        [b.values(u[i : i + b.size]) for i, b in zip((0, 2), blocks, strict=True)]
+    )
+    assert np.allclose(back, values)
+    assert np.allclose(y, [1.0, 0.2])
+
+
+def test_policy_validates_history() -> None:
+    template = _policy_template()
+    policy = design.Policy(candidate=template, weights=[], horizon=2)
+    c = _with_values(template, np.array([0.5, 2.0, 2.0]))
+    with pytest.raises(ValueError, match="NaN"):
+        policy([(c, pd.DataFrame({"x": [1.0, np.nan]}, index=_times(c)))])
+    with pytest.raises(ValueError, match="indexed by its times"):
+        policy([(c, pd.DataFrame({"x": [1.0, 2.0]}, index=[0.0, 1.0]))])
+    with pytest.raises(ValueError, match="misses the observables"):
+        policy([(c, pd.DataFrame({"y": [1.0, 2.0]}, index=_times(c)))])
+    no_y0 = design.Candidate(name="round", observables=["x"], times=_times(c))
+    with pytest.raises(ValueError, match=r"fixed value of y0\.x"):
+        policy([(no_y0, pd.DataFrame({"x": [1.0, 2.0]}, index=_times(c)))])
+    outside = _with_values(_policy_template(), np.array([0.5, 2.0, 2.0]))
+    outside = design.Candidate(
+        name="round", observables=["x"], times=_times(outside), y0={"x": 9.0}
+    )
+    with pytest.raises(ValueError, match="outside the template's bounds"):
+        policy([(outside, pd.DataFrame({"x": [1.0, 2.0]}, index=_times(c)))])
+    with pytest.raises(ValueError, match="trained for 2"):
+        policy([(c, pd.DataFrame({"x": [1.0, 2.0]}, index=_times(c)))] * 2)
+
+
+def test_train_policy_checks_inputs() -> None:
+    template = _policy_template()
+    with pytest.raises(ValueError, match="at least one parameter"):
+        design.train_policy(_decay(), {}, template, horizon=1)
+    with pytest.raises(TypeError, match="sample"):
+        design.train_policy(_decay(), {"k": object()}, template, horizon=1)  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="aren't parameters"):
+        design.train_policy(
+            _decay(), {"q": distributions.Normal(0, 1)}, template, horizon=1
+        )
+    limited = design.Candidate(
+        name="r",
+        observables=["x"],
+        times=design.Free([0.5], bounds=(0.0, 5.0)),
+        noise=fit.Noise(absolute=0.1, lower_limit=0.01),
+    )
+    with pytest.raises(ValueError, match="detection limits"):
+        design.train_policy(_decay(), _prior(), limited, horizon=1)
+    protocol = design.Candidate(
+        name="p",
+        observables=["x"],
+        times=[1.0, 2.0],
+        protocol=pd.DataFrame(
+            {"k": [design.Free(0.5, bounds=(0.1, 1.0))]}, index=[0.0]
+        ),
+    )
+    with pytest.raises(ValueError, match="protocol"):
+        design.train_policy(_decay(), _prior(), protocol, horizon=1)
+    with pytest.warns(UserWarning, match="unstable"):
+        design.train_policy(
+            _decay(),
+            _prior(),
+            template,
+            horizon=1,
+            bound="sNMC",
+            n_steps=1,
+            batch_size=1,
+            n_contrastive=1,
+            seed=0,
+        )

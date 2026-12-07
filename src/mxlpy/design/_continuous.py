@@ -20,7 +20,7 @@ m = `min_spacing` (else 1e-6 of the window) apart within the bounds.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -42,6 +42,8 @@ from mxlpy.design._information import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from numpy.typing import NDArray
 
     from mxlpy import fit
     from mxlpy.design._criteria import DesignCriterion
@@ -103,9 +105,18 @@ def optimise(
     ±(1e-3 t + 1e-6 of the time window) (two extra simulations, whatever the
     number of times). Every other derivative is a central finite difference of the
     criterion in the scaled box (step 1e-3, one-sided at the bounds).
-    Stochastic criteria (`Eig`, `Expected` with samples, ...) keep their
-    draws while the free times move (keyed by the time's index), so the
-    finite differences see a smooth function of the design.
+    `Pce` has an analytic gradient w.r.t. free times, initial values and
+    parameters (through every sample's predictions: shifted time grids, and
+    `adjoint_sensitivities.time_course_pullback` per sample); candidates
+    with a protocol (free cells or not), a scenario or condition-specific
+    parameters use finite differences. Stochastic criteria (`Eig`, `Pce`,
+    `Expected` with samples, ...) keep their draws while the free times
+    move (keyed by the time's index), so the optimiser sees a smooth
+    function of the design (sample-average approximation). The optimum of
+    fixed draws is biased upwards, so criteria with a `seed` (`Eig`, `Pce`,
+    ...) re-score the distinct optima with a fresh seed (drawn from `seed`)
+    and rank them by that out-of-sample score (one more evaluation per
+    optimum, e.g. refits and profiles for `ExpectedShrinkage`).
 
     Parameters
     ----------
@@ -141,7 +152,9 @@ def optimise(
         row per optimum: score, cost, template, start, iterations,
         converged, failed_starts (of its template) and one column per
         free variable (`y0.S`, `parameters.k`, `protocol.<column>[<row>]`,
-        `times[i]`). `history` holds the criterion per (template, start,
+        `times[i]`); seeded criteria add `se` and `in_sample` (the
+        optimised value, `score` being the out-of-sample one; `criterion`
+        and `history` are the optimised, in-sample ones). `history` holds the criterion per (template, start,
         iteration).
 
     Examples
@@ -216,6 +229,10 @@ def optimise(
             )
             raise ValueError(msg)
         optima.extend(_distinct_optima(template, blocks, runs, n_failed))
+    if (fresh := _reseeded(criterion, rng)) is not None:
+        optima = _rescored(
+            model, parameters, optima, fresh, evaluation=evaluation, templates=templates
+        )
     optima.sort(key=lambda o: -o[0])
     candidates = [c for _, c, _ in optima]
     table = pd.DataFrame(
@@ -340,6 +357,12 @@ def _objective(
     fd: list[int] = []
     offset = 0
     for (_, blocks), c in zip(layout, fixed, strict=True):
+        size = sum(b.size for b in blocks)
+        span = slice(offset, offset + size)
+        if (g := _analytic_gradient(info, c, criterion, blocks, x[span])) is not None:
+            grad[span] = g
+            offset += size
+            continue
         for block in blocks:
             span = slice(offset, offset + block.size)
             offset += block.size
@@ -363,6 +386,40 @@ def _objective(
             value=value,
         )
     return value, grad
+
+
+def _time_steps(times: Array, floor: float) -> tuple[Array, NDArray[np.bool_]]:
+    """Steps h = 1e-3 t + `floor` of the time differences, and where t - h >= 0.
+
+    Shared by every time derivative of the designs: central differences
+    (t ± h) where t - h >= 0, second-order one-sided (t, t + h, t + 2h)
+    elsewhere.
+    """
+    h = _TIME_STEP * times + floor
+    return h, times - h >= 0
+
+
+def _analytic_gradient(
+    info: CandidateInformation,
+    candidate: Candidate,
+    criterion: DesignCriterion,
+    blocks: list[_Block],
+    u: Array,
+) -> Array | None:
+    """Gradient of `Pce` w.r.t. all scaled variables of a candidate (None: not available)."""
+    from mxlpy.design._gradient_eig import Pce, _pce_gradient  # noqa: PLC0415
+
+    if not isinstance(criterion, Pce):
+        return None
+    g = _pce_gradient(info, candidate, criterion, blocks)
+    if g is None:
+        return None
+    out, i = np.zeros(len(u)), 0
+    for b in blocks:
+        span = slice(i, i + b.size)
+        out[span] = b.jacobian(u[span]).T @ g[span]
+        i += b.size
+    return out
 
 
 def _time_gradient(
@@ -395,8 +452,7 @@ def _time_gradient(
     fim = info._fisher(alloc)  # noqa: SLF001
     prior = None if info.prior is None else info.prior.to_numpy()
     g = cast("DOptimal | AOptimal", criterion)._gradient(fim, prior)  # noqa: SLF001
-    h = _TIME_STEP * times + floor
-    central = times - h >= 0
+    h, central = _time_steps(times, floor)
     shifts: dict[str, Array] = {"+": times + h}
     if central.any():
         shifts["-"] = (times - h)[central]
@@ -680,7 +736,12 @@ class _Block:
         return _stick_unit(np.maximum.accumulate(np.clip(s, 0.0, 1.0)))
 
     def jacobian(self, u: Array) -> Array:
-        """Derivative of a time block's values w.r.t. its u (n x n, upper triangular)."""
+        """Derivative of the block's values w.r.t. its u (n x n; times: upper triangular)."""
+        lo, hi = self.free.bounds
+        if self.kind == "linear":
+            return np.array([[hi - lo]])
+        if self.kind == "log":
+            return np.array([[float(self.values(u)[0]) * math.log(hi / lo)]])
         n = self.size
         out = np.zeros((n, n))
         for i in range(n):
@@ -784,6 +845,66 @@ def _check_free_parameters(
             "design variable can't be a parameter the design is about"
         )
         raise ValueError(msg)
+
+
+def _reseeded(
+    criterion: DesignCriterion, rng: np.random.Generator
+) -> DesignCriterion | None:
+    """A copy of a seeded stochastic criterion with a fresh seed (None if not seeded)."""
+    if not (
+        callable(getattr(criterion, "score_se", None))
+        and is_dataclass(criterion)
+        and "seed" in {f.name for f in fields(criterion) if f.init}
+    ):
+        return None
+    seed = int(rng.integers(2**63))
+    return cast("DesignCriterion", replace(cast("Any", criterion), seed=seed))
+
+
+def _rescored(
+    model: DynamicModel,
+    parameters: _Parameters,
+    optima: list[tuple[float, Candidate, dict[str, Any]]],
+    criterion: DesignCriterion,
+    *,
+    evaluation: _Evaluation,
+    templates: Sequence[Candidate],
+) -> list[tuple[float, Candidate, dict[str, Any]]]:
+    """The optima scored out of sample (by `criterion`, freshly seeded), renamed per template.
+
+    The optimised value of a fixed draw is biased upwards; the score with
+    independent draws ranks the optima instead (`score`, `se`), the
+    optimised value stays in `in_sample`. Optima of one template keep its
+    start times as the key of their common random numbers, so their new
+    scores are paired. Within a template, the best optimum by the new score
+    keeps the template's name.
+    """
+    crn = {
+        t.name: tuple(v if isinstance(v, list) else [v])
+        for t in templates
+        if isinstance(t.times, Free) and (v := t.times.value) is not None
+    }
+    scored: list[tuple[float, Candidate, dict[str, Any]]] = []
+    for value, candidate, row in optima:
+        fixed = replace(candidate, _crn_times=crn.get(row["template"]))
+        try:
+            info = evaluation.information(model, parameters, [fixed])
+            new, se = cast("Any", criterion).score_se(info, Allocation.whole([fixed]))
+        except _SimulationFailedError:
+            new, se = -math.inf, math.nan
+        new = float(new) if math.isfinite(new) else -math.inf
+        scored.append(
+            (new, candidate, row | {"score": new, "se": se, "in_sample": value})
+        )
+    out: list[tuple[float, Candidate, dict[str, Any]]] = []
+    for template in dict.fromkeys(row["template"] for _, _, row in scored):
+        group = sorted(
+            (o for o in scored if o[2]["template"] == template), key=lambda o: -o[0]
+        )
+        for rank, (new, candidate, row) in enumerate(group):
+            name = template if not rank else f"{template}#{rank}"
+            out.append((new, replace(candidate, name=name), row))
+    return out
 
 
 def _distinct_optima(

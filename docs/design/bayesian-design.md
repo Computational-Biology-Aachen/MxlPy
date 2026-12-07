@@ -67,3 +67,46 @@ no estimator needs extra simulations.
   prediction arrays are cached in the `CandidateInformation`, per criterion.
 - The private per-draw terms are `_outer_terms` (`DiscriminationCriterion._terms` already names the weighted pair
   terms).
+
+## Gradient-based bound and adaptive policies (`design.Pce`, `design.train_policy`, #271, experimental)
+
+**Status:** Accepted (2026-12-07, decisions made unsupervised by `/work-todo-plan auto`), MxlPy #271.
+
+- **`Pce`**: the prior contrastive estimation bound of Foster et al. (2020), with the weighted cloud as prior. Outer
+  draws θ0_n and outcomes as in `Eig` (CRN `[seed, 0]` / `[seed, 1, cell hash]`, censoring at limits); L
+  contrastive samples drawn **independently per outer draw** (multinomially by weight, `[seed, 3]`), so the per-draw
+  terms, `se` and the paired `tied` of `Design.table` include the contrastive sets' variance. term_n = log p(y_n|θ0_n)
+  − log[(p(y_n|θ0_n) + Σ_l p(y_n|θ_nl))/(L+1)] ≤ log(L+1). `seed=None` is fixed in `__post_init__`; a single distinct
+  parameter row raises. `saturated`: value ≥ min(log(L+1) − log 2, log ESS of the distinct rows), a heuristic margin.
+- **Cloud caveat**: on a cached cloud, `Pce` is a downward-biased (lower bound), cheaper (L ≪ N) relative of `Eig`.
+  Its point is the analytic design gradient and sampled priors (`train_policy`).
+- **No `Ace`** (removed from the planned API): ACE needs a prior density p(θ) and a proposal q(θ|y); an SMC cloud has
+  no prior density, and on a finite cloud the exact index posterior costs the same O(N) as `Eig`'s marginal.
+- **`optimise` + `Pce`**: sample-average approximation, fixed CRN and the existing L-BFGS-B (no Adam in
+  `optimise`). The gradient (`_pce_gradient`) is the chain rule of every term through ŷ(θ, d) of every sample used
+  (outer and contrastive), with the pathwise dy/dŷ = 1 + dσ/dŷ·z of uncensored outcomes and σ(ŷ) of
+  prediction-dependent noise in every density; censored outcomes stay at the limit (the boundary term is ignored).
+  dŷ/dt: central differences on shifted grids as `_time_gradient`; free y0 / parameters: one
+  `time_course_pullback` per sample used, checked against the cached predictions. Free protocol cells, candidates
+  with a protocol, scenario or `local`, steady states, or a pullback that doesn't reproduce the predictions: finite
+  differences.
+- **Out-of-sample re-scoring** (BREAKING, every criterion with a `seed` field: `Eig`, `Pce`, `ExpectedShrinkage`):
+  `optimise` re-scores its distinct optima with a fresh seed drawn from its own seed and ranks them by that score
+  (`score`, `se`; the optimised value is `in_sample`), so a fixed-draw optimum isn't reported inflated (Huan &
+  Marzouk 2014: SAA-BFGS designs ≈ SA designs, optimality gap on fresh samples).
+- **Policy network** (numpy): per round [scaled design u, outcomes, k/horizon] → 2×32 tanh → 16 (linear), summed over
+  rounds; head [sum, (rounds+1)/horizon] → 2×32 tanh → sigmoid → u ∈ [0,1]^d (the scaled box of `optimise`). Xavier
+  init; the output layer starts at zero weights with the logit of the template's start u as bias, so the untrained
+  policy proposes the start values (`n_steps=0`: a static baseline). Outcomes are standardised by the prior
+  predictive at the start design, folded into the first layer at initialisation.
+- **Training**: Adam (lr 1e-3 decaying to 1e-4, betas 0.9/0.999, eps 1e-8, bias-corrected) on the negative
+  sequential bound; fresh prior draws per step (`[seed, 1, step]`); `batch_size` rollouts of θ0 and L contrastive
+  prior draws, processed one at a time; full backprop through every design (directly and via the outcomes entering
+  later rounds). Free times: central differences on t ± h points of the same simulation; y0 / parameters:
+  pullbacks. Free protocol cells, protocols, scenarios, `local` and detection limits raise (v1). Failed rollouts are
+  dropped (more than half of a step raises, warns above 1 % overall); non-finite steps are skipped (more than 10 %
+  raises). `bound="sNMC"` (upper bound) warns: unstable for training.
+- **Cost**: batch_size·(L+1)·horizon simulations and pullbacks per step (≈ 4 million over the defaults at horizon
+  4); the sPCE cap is log(L+1) = 3.47 nats for L = 31. `Policy.evaluate` (forward only) reports sPCE and sNMC with
+  their se and the dropped rollouts; pick L well above exp(expected EIG) and compare with the static `optimise`
+  design.

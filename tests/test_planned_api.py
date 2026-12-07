@@ -2,7 +2,7 @@
 
 """The planned OED API (#260-#271) as type-checked skeleton code.
 
-The `_flow_*` functions are never run (the skeleton raises): pyright checks
+The `_flow_*` functions are never run: pyright checks
 that the results of each step fit the next one (criteria satisfy the
 protocols, posteriors are `fit.Posterior`s, the adequacy / proposal / SMC
 hand-offs are valid design inputs).
@@ -11,16 +11,13 @@ hand-offs are valid design inputs).
 from __future__ import annotations
 
 import pickle
-from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 
-from mxlpy import Model, design, fit, identify, plot, select
+from mxlpy import Model, design, distributions, fit, identify, plot, select
 from mxlpy._planned import planned, todo
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from mxlpy.design._candidate import _times
 
 
 def test_todo_and_planned_markers() -> None:
@@ -34,33 +31,12 @@ def test_todo_and_planned_markers() -> None:
     assert Plan.__name__ == "Plan"
 
 
-@pytest.mark.parametrize(
-    ("call", "issue"),
-    [
-        (
-            lambda: design.train_policy(
-                Model(),
-                {},
-                design.Candidate(
-                    name="c", observables=["x"], times=design.Free(1.0, (0.0, 2.0))
-                ),
-                horizon=1,
-            ),
-            271,
-        ),
-    ],
-)
-def test_planned_api_raises(call: Callable[[], object], issue: int) -> None:
-    with pytest.raises(NotImplementedError, match=rf"planned: MxlPy #{issue}$"):
-        call()
-
-
 def test_design_exports_resolve() -> None:
     for name in design.__all__:
         assert getattr(design, name) is not None
 
 
-def test_flow_continuous_runs_up_to_train_policy() -> None:
+def test_flow_continuous_runs_through_train_policy() -> None:
     model = (
         Model()
         .add_parameters({"k": 1.0})
@@ -68,15 +44,27 @@ def test_flow_continuous_runs_up_to_train_policy() -> None:
         .add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
     )
     candidate = design.Candidate(
-        name="c", observables=["x"], times=design.Free(0.3, (0.0, 5.0))
+        name="c", observables=["x"], times=design.Free(0.3, (0.0, 5.0)), noise=0.1
     )
     best = design.optimise(
         model, {"k": 1.0}, candidate, criterion=design.DOptimal(), n_starts=2
     )
     assert best.history is not None
     assert not best.history.empty
-    with pytest.raises(NotImplementedError, match=r"planned: MxlPy #271$"):
-        design.train_policy(model, {}, candidate, horizon=3)
+    policy = design.train_policy(
+        model,
+        {"k": distributions.LogNormal(0.0, 0.3)},
+        candidate,
+        horizon=2,
+        n_steps=2,
+        batch_size=2,
+        n_contrastive=3,
+        seed=0,
+    )
+    nxt = policy(
+        [(best.best, pd.DataFrame({"x": [0.5]}, index=list(_times(best.best))))]
+    )
+    assert nxt.name == "c"
 
 
 def test_condition_is_a_setting() -> None:
@@ -116,7 +104,6 @@ def _flow_criteria(
         design.PredictiveDivergence(),
         design.CorrectionDetection(weights=["w"], mode="learn"),
         design.Pce(),
-        design.Ace(),
     ]
 
 
@@ -213,4 +200,6 @@ def _flow_continuous(model: Model, candidate: design.Candidate) -> design.Policy
     ]
     plot.confidence_sets(sets)
     _ = best.history
-    return design.train_policy(model, {}, candidate, horizon=3)
+    return design.train_policy(
+        model, {"k": distributions.LogNormal(0.0, 0.3)}, candidate, horizon=3
+    )

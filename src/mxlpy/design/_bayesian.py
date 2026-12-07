@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from mxlpy.design._criteria import Requirement
+    from mxlpy.design._gradient_eig import Pce
     from mxlpy.design._information import Allocation, CandidateInformation
     from mxlpy.types import Array
 
@@ -601,7 +602,7 @@ def _candidate_arrays(
 
 def _outcomes(
     info: CandidateInformation,
-    criterion: Eig | ModelEig | PredictiveDivergence,
+    criterion: Eig | ModelEig | PredictiveDivergence | Pce,
     cells: _Cells,
     outer: _Index,
     stream: tuple[int, ...],
@@ -614,7 +615,7 @@ def _outcomes(
 
 def _noise(
     info: CandidateInformation,
-    criterion: Eig | ModelEig | PredictiveDivergence,
+    criterion: Eig | ModelEig | PredictiveDivergence | Pce,
     stream: tuple[int, ...],
     cell: int,
 ) -> Array:
