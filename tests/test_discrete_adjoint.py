@@ -330,6 +330,56 @@ def test_analytic_jacobian_with_non_finite_entries(method: str) -> None:
     )
 
 
+def _constant(a: float) -> float:
+    return a
+
+
+def _sqrt_rate(x: float, k: float) -> float:
+    return k * np.sqrt(x)
+
+
+def _sqrt_at_zero() -> KineticModelBuilder:
+    """dy/dt = k sqrt(x), x(0) = 0: the vjp d/dx is infinite at the initial state."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k": 1.0, "a": 1.0})
+        .add_variables({"x": 0.0, "y": 0.0})
+        .add_reaction("v0", _constant, args=["a"], stoichiometry={"x": 1})
+        .add_reaction("v1", _sqrt_rate, args=["x", "k"], stoichiometry={"y": 1})
+    )
+
+
+@pytest.mark.parametrize("method", ["LSODA", "CVODE_BDF"])
+def test_infinite_vjp_fails_loudly_instead_of_a_nan_gradient(method: str) -> None:
+    """`auto` continues after a failed / non-finite adjoint, then lists every method.
+
+    The continuous adjoint used to return a silent NaN / -inf gradient here.
+    Radau's discrete adjoint never evaluates the vjp at the initial state
+    and is exact.
+    """
+    model, wrt = _sqrt_at_zero(), ["k", "a"]
+    w = pd.DataFrame(1.0, index=[0.5, 1.0, 2.0], columns=["y"])
+    res = adjoint_sensitivities.time_course(
+        model, w, wrt, integrator=_native(method=method)
+    )
+    assert isinstance(res.value, ArithmeticError)
+    assert "discrete_adjoint, continuous_adjoint, forward" in str(res.value)
+    # a requested adjoint doesn't return a non-finite gradient either
+    for requested in ("discrete_adjoint", "continuous_adjoint"):
+        explicit = adjoint_sensitivities.time_course(
+            model, w, wrt, method=requested, integrator=_native(method=method)
+        )
+        assert isinstance(explicit.value, ArithmeticError), requested
+    radau = adjoint_sensitivities.time_course(
+        model, w, wrt, integrator=_native(method="Radau", rtol=1e-10, atol=1e-12)
+    ).unwrap_or_err()
+    assert radau.method == "discrete_adjoint"
+    # y(t) = k sqrt(a) (2/3) t^(3/2)
+    s = float(np.sum(np.asarray(w.index, dtype=float) ** 1.5))
+    exact = [2 / 3 * s, 1 / 3 * s]  # at k = a = 1
+    assert _relative_error(radau.gradient.loc[wrt], exact) < 1e-6
+
+
 def _offset_sqrt(x: float, c: float, k: float) -> float:
     return np.sqrt(c - 1) - k * x
 

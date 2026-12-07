@@ -41,7 +41,7 @@ from mxlpy.symbolic.jacobian import (
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from mxlpy.forward_sensitivities import ForwardMethod
     from mxlpy.integrators import IntegratorType
@@ -483,6 +483,7 @@ type _Backward = Callable[[pd.DataFrame | pd.Series], Result[AdjointSensitivitie
 type _Method = Literal[
     "discrete_adjoint", "continuous_adjoint", "adjoint", "forward", "finite_difference"
 ]
+_ADJOINTS: tuple[_Method, ...] = ("discrete_adjoint", "continuous_adjoint")
 
 
 @dataclass(eq=False)
@@ -517,6 +518,12 @@ class Pullback:
     _backward: _Backward = field(repr=False)
     # Protocol time courses ignore cotangents after the protocol's end
     _end: float | None = field(default=None, repr=False)
+    # Methods tried before this one, and the remaining ones (of an adjoint
+    # chosen by `auto` / `adjoint`), see `_first_pullback`
+    _tried: tuple[_Method, ...] = field(default=(), repr=False)
+    _fallback: Callable[[], Result[Pullback]] | None = field(default=None, repr=False)
+    _remaining: tuple[_Method, ...] = field(default=(), repr=False)
+    _next: Pullback | Exception | None = field(default=None, init=False, repr=False)
 
     def __call__(
         self, cotangents: pd.DataFrame | pd.Series
@@ -530,8 +537,46 @@ class Pullback:
             x columns of `simulated` for time courses, a Series of its index
             for steady states
 
+        An adjoint gradient that fails or isn't finite (e.g. of a vjp that
+        is infinite at the initial state) continues with the next method of
+        `auto` / `adjoint`; without one, or when every method failed, the
+        result is an error listing the methods tried.
+
         """
-        return self._backward(self._align(cotangents))
+        res = self._backward(self._align(cotangents))
+        # a requested forward / finite-difference / steady-state method is
+        # returned as computed; adjoints and fallbacks may not be non-finite
+        if not self._tried and self._fallback is None and self.method not in _ADJOINTS:
+            return res
+        if not isinstance(res.value, Exception) and bool(
+            np.isfinite(res.value.gradient.to_numpy(dtype=float)).all()
+        ):
+            return res
+        error = (
+            res.value
+            if isinstance(res.value, Exception)
+            else ArithmeticError(f"the {self.method} gradient isn't finite")
+        )
+        if self._fallback is None:
+            tried = ", ".join([*self._tried, self.method])
+            return Result(
+                ArithmeticError(f"Every derivative method failed ({tried}): {error}")
+            )
+        if self._next is None:
+            built = self._fallback().value
+            if not isinstance(built, Exception):
+                built._end = self._end  # noqa: SLF001
+            self._next = built
+        if isinstance(self._next, Exception):
+            tried = ", ".join([*self._tried, self.method, *self._remaining])
+            return Result(
+                ArithmeticError(
+                    f"Every derivative method failed ({tried}): {error}; then "
+                    f"{self._next}"
+                )
+            )
+        _fall_back(self.method, self._next.method, error)
+        return self._next(cotangents)
 
     def _align(self, cotangents: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
         sim = self.simulated
@@ -1248,33 +1293,63 @@ def _time_course_pullback(
         and (_discrete.supports(integrator) or len(wrt) >= PROTOCOL_ADJOINT_THRESHOLD)
     ):
         _warn_once("Using finite-difference sensitivities, as the model has events")
+    return _first_pullback(
+        candidates,
+        (),
+        functools.partial(
+            _build,
+            model=model,
+            times=times,
+            columns=columns,
+            wrt=wrt,
+            protocol=protocol,
+            y0=y0,
+            integrator=integrator,
+            displacement=displacement,
+            # Only a requested forward method raises instead of falling back
+            # to finite differences
+            forward_method="forward" if method == "forward" else "auto",
+        ),
+    )
+
+
+def _first_pullback(
+    candidates: Sequence[_Method],
+    tried: tuple[_Method, ...],
+    build: Callable[[_Method], Result[Pullback]],
+) -> Result[Pullback]:
+    """Pullback of the first candidate that builds; only the last one's errors propagate.
+
+    An adjoint pullback keeps the remaining candidates: when its gradient
+    fails or isn't finite (e.g. a vjp that is infinite at the initial state,
+    such as d sqrt(x)/dx at x = 0), it continues with them.
+    """
     for i, candidate in enumerate(candidates):
         last = i == len(candidates) - 1
         try:
-            res = _build(
-                candidate,
-                model,
-                times,
-                columns,
-                wrt,
-                protocol=protocol,
-                y0=y0,
-                integrator=integrator,
-                displacement=displacement,
-                # Only a requested forward method raises instead of falling
-                # back to finite differences
-                forward_method="forward" if method == "forward" else "auto",
-            )
+            res = build(candidate)
         except Exception as e:
             if last:
                 raise
             _fall_back(candidate, candidates[i + 1], e)
+            tried = (*tried, candidate)
             continue
         # A failed solve, e.g. of the discrete adjoint's tighter Newton
         # iterations, may still succeed with the next method
         if last or not isinstance(res.value, Exception):
+            if not isinstance(pullback := res.value, Exception):
+                pullback._tried = tried  # noqa: SLF001
+                if not last and candidate in _ADJOINTS:
+                    pullback._remaining = tuple(candidates[i + 1 :])  # noqa: SLF001
+                    pullback._fallback = functools.partial(  # noqa: SLF001
+                        _first_pullback,
+                        candidates[i + 1 :],
+                        (*tried, candidate),
+                        build,
+                    )
             return res
         _fall_back(candidate, candidates[i + 1], res.value)
+        tried = (*tried, candidate)
     msg = "unreachable"
     raise AssertionError(msg)
 
