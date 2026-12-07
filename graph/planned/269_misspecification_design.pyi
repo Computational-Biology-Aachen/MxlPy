@@ -47,7 +47,7 @@ Grill decisions (2026-12-07, auto):
   model_name, sample, candidate, blocks)` (the criterion doesn't touch `info._cache`; #270/#271 reuse it). Reference
   failures are handled like the other lazy simulation failures. (auto, researched: Plate 2024 outer scale p_o = 0)
 - learn = D_s-optimality over the weights: ½[log det S_w(F + P) − log det S_w(P)], F = Σ_allocation J_sᵀJ_s over all
-  `wrt` columns, S_w = Schur complement onto the weight block (nuisance = wrt \ weights; pinv for a singular nuisance
+  `wrt` columns, S_w = Schur complement onto the weight block (nuisance = wrt minus weights; pinv for a singular nuisance
   block), P = `info.prior` + I/weight_prior_scale² on the weight block (other blocks of P as given). wrt == weights ⇒
   DOptimal()(F_w, P). In nats, comparable with `Eig`. (auto, researched: Shulkind et al. Bayesian D / DuMouchel–Jones
   ridge; Plate 2024 itself uses the joint FIM + lumping/SVD, not a ridge — cite Shulkind, not Plate, for the ridge)
