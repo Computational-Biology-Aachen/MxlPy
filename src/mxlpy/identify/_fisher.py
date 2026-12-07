@@ -19,7 +19,13 @@ from mxlpy.analysis._conditions import check_condition
 from mxlpy.distributions import Laplace
 from mxlpy.fit._gradient import GradientResidual, _log_names
 from mxlpy.fit._problem import _edited, check_estimable, make_parts
-from mxlpy.fit.abstract import _Settings, _split_p0, as_conditions
+from mxlpy.fit.abstract import (
+    _Settings,
+    _split_p0,
+    as_conditions,
+    check_linear_weights,
+    without_weights,
+)
 from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
 from mxlpy.fit.penalties import (
     Penalty,
@@ -435,7 +441,9 @@ def fisher_information(
     rows = row_parts[0] if single else row_parts[0].append(row_parts[1:])
     design = np.vstack([b[0] for b in block_parts])
 
-    log = _log_names(values, transform)
+    # Weights stay linear (sign-random), as in design.information
+    check_linear_weights([model], transform)
+    log = _log_names(values, without_weights([model], values, transform))
     factors = np.array([values[k] * np.log(10) if k in log else 1.0 for k in values])
 
     if estimated:

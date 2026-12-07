@@ -233,7 +233,15 @@ def batch(
     unfiltered = pool
     used_ridge = ridge
     # Rival models have different parameters: no shared ridge for them
-    if "jacobian" in requires and ridge == 0 and len(info.models) == 1:
+    if (
+        "jacobian" in requires
+        and ridge == 0
+        and len(info.models) == 1
+        and (
+            _needs_ridge(criterion)
+            or (prefilter is not None and _needs_ridge(prefilter[0]))
+        )
+    ):
         used_ridge = _vague_ridge(info, base, pool)
     if prefilter is not None:
         # Same information, prior and scheduled experiments as the main pass
@@ -471,6 +479,18 @@ def _unwrapped(
     if isinstance(criterion, Expected):
         return criterion.criterion, _at_sample(info, 0)
     return criterion, info
+
+
+def _needs_ridge(criterion: DesignCriterion) -> bool:
+    """Whether a criterion needs non-singular prior (+ scheduled) information.
+
+    `CorrectionDetection` doesn't: detect profiles flat nuisance names,
+    learn adds its weight prior (a vague ridge would change both).
+    """
+    from mxlpy.design._misspecification import CorrectionDetection  # noqa: PLC0415
+
+    inner = criterion.criterion if isinstance(criterion, Expected) else criterion
+    return not isinstance(inner, CorrectionDetection)
 
 
 def _discrimination() -> type[DiscriminationCriterion]:

@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pandas as pd
+import sympy
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.design._candidate import _times
 from mxlpy.fit._gradient import _log_names
 from mxlpy.fit._problem import Prediction, _Problem, start_values
-from mxlpy.fit.abstract import _split_p0
+from mxlpy.fit.abstract import _split_p0, check_linear_weights
 from mxlpy.fit.losses import Noise, as_noise
 from mxlpy.parallel import parallelise
 from mxlpy.select import Selection
@@ -29,6 +30,7 @@ from mxlpy.select import Selection
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from mxlpy._hidden_states import HiddenStates
     from mxlpy.design._candidate import Candidate
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
@@ -188,7 +190,8 @@ class CandidateInformation:
         the design's units) used by the discrimination criteria; a model
         without an entry has no prior information
     log_parameters
-        Names whose information is about their log10
+        Names whose information is about their log10 (never the weights of
+        a hidden-state block)
     failed
         Candidates whose simulation failed (at some parameter sample)
 
@@ -214,6 +217,11 @@ class CandidateInformation:
     _raw: dict[_Key, Array] = field(default_factory=dict, repr=False)
     # Criterion caches (e.g. the worst cases of RobustMaxMin)
     _cache: dict[Any, Any] = field(default_factory=dict, repr=False)
+    # Predictions with the outputs of hidden-state blocks zeroed (#269):
+    # (model, sample row, candidate, blocks) -> (time, observable)
+    _references: dict[tuple[str, int, str, tuple[str, ...]], pd.DataFrame] = field(
+        default_factory=dict, repr=False
+    )
     _targets: dict[
         tuple[str, int, tuple[int, ...]], tuple[list[Prediction], pd.DataFrame]
     ] = field(default_factory=dict, repr=False)
@@ -299,6 +307,46 @@ class CandidateInformation:
         self._get(key, jacobian=True)
         return self._raw[self._cache_key(key)]
 
+    def _reference_predictions(
+        self, model_name: str, sample: int, candidate: str, blocks: Sequence[str]
+    ) -> pd.DataFrame:
+        """Predictions of a candidate with the outputs of hidden-state `blocks` zeroed.
+
+        Rows time, columns the candidate's observables, as the cached
+        predictions. Same parameter sample, with every term of the blocks
+        zero: hidden-state blocks get the readout `W = 0`, Markovian ones
+        zero weights and biases of the output layer (see
+        `_zeroed_outputs`). The model without the corrections, the
+        reference of `CorrectionDetection` (#269, reused by #270 / #271).
+        One simulation per (model, sample, candidate, blocks), cached; raises
+        `_SimulationFailedError` if it fails.
+        """
+        model_name, row, _ = self._cache_key((model_name, sample, candidate))
+        key = (model_name, row, candidate, tuple(blocks))
+        if (cached := self._references.get(key)) is not None:
+            return cached
+        if candidate in self.failed:
+            msg = f"The simulation of candidate {candidate!r} failed"
+            raise _SimulationFailedError(msg)
+        c = self._candidate(candidate)
+        model = self._models[model_name]
+        zeros = _zeroed_outputs(model, blocks)
+        pars = self._samples[model_name].iloc[sample]
+        at_sample = _with_sample(model, pars).update_addressable(zeros)
+        values = _evaluation_values(
+            at_sample, pars, self._wrt(model_name), extra=_local_names(c)
+        )
+        try:
+            pred = _predict(self._problems[model_name], at_sample, pd.Series(values), c)
+        except _SimulationFailedError as e:
+            msg = (
+                f"The simulation of candidate {candidate!r} without the "
+                f"corrections {list(blocks)} failed at parameter sample {sample}: {e}"
+            )
+            raise _SimulationFailedError(msg) from e
+        self._references[key] = pred
+        return pred
+
     def _view(self, samples: Mapping[str, pd.Series]) -> CandidateInformation:
         """The same design with other (single) parameter samples of some models.
 
@@ -328,6 +376,7 @@ class CandidateInformation:
             _predictions=kept(self._predictions),
             _jacobians=kept(self._jacobians),
             _raw=kept(self._raw),
+            _references={k: v for k, v in self._references.items() if k[0] in keep},
             _targets={},
             _cache={},
             _sample_rows={
@@ -657,7 +706,8 @@ def information(
         `identify.fisher_information(transform="log")`, for every `wrt` name
         whose nominal value (first sample) is positive; others stay linear.
         `"linear"` / None: natural units. A mapping sets it per name (`"log"`
-        then needs a positive value)
+        then needs a positive value). The weights of hidden-state blocks
+        always stay linear (a mapping can't set them to `"log"`)
 
     """
     unique = _unique(candidates)
@@ -671,6 +721,8 @@ def information(
         msg = f"wrt lists a name twice: {names}"
         raise ValueError(msg)
     nominal = _nominal(models, names)
+    # Network weights are sign-random: never about their log10
+    network = check_linear_weights([m for m, _ in models.values()], transform)
     problems = {
         name: _Problem.data_free(m, runner=runner, transform=transform)
         for name, (m, _) in models.items()
@@ -684,7 +736,7 @@ def information(
         noise=as_noise(1.0 if noise is None else noise),
         wrt=list(names),
         variance_term=variance_term,
-        log_parameters=_log_parameters(nominal, transform),
+        log_parameters=_log_parameters(nominal, transform) - network,
         _models={name: problems[name].model for name in models},
         _samples={name: s for name, (_, s) in models.items()},
         _problems=problems,
@@ -1032,6 +1084,55 @@ def _wrt_values(model: AnyModel, wrt: list[str]) -> dict[str, float]:
     if not isinstance(model, SteadyStateModelBuilder):
         values |= model.get_initial_conditions()
     return {k: float(values[k]) for k in wrt if k in values}
+
+
+def _hidden_state_blocks(model: AnyModel) -> dict[str, HiddenStates]:
+    """The model's hidden-state blocks by name (not copied), none for steady-state models."""
+    if isinstance(model, SteadyStateModelBuilder):
+        return {}
+    return model.get_raw_hidden_states(as_copy=False)
+
+
+def _zeroed_outputs(model: AnyModel, blocks: Sequence[str]) -> dict[str, float]:
+    """Weights (zero) that make every term of `blocks` zero, exactly.
+
+    A block with hidden states: its readout `W` (the states don't feed the
+    targets). A Markovian block: weights and biases of its output layer,
+    whose activation must have f(0) = 0 (linear, tanh, relu). The mechanism
+    must be a preset (`"additive"` / `"relative"`), where a zero term leaves
+    its target unchanged. Raises ValueError otherwise.
+    """
+    raw = _hidden_state_blocks(model)
+    out: dict[str, float] = {}
+    for name in blocks:
+        if (block := raw.get(name)) is None:
+            msg = f"The model has no hidden-state block {name!r}"
+            raise ValueError(msg)
+        if block.mechanism.name is None:
+            msg = (
+                f"The block {name!r} has a custom mechanism: only 'additive' and "
+                "'relative' corrections vanish with a zero term"
+            )
+            raise ValueError(msg)
+        if block.n_hidden > 0:
+            out |= dict.fromkeys(block.readout_names(name), 0.0)
+            continue
+        last = len(block.layers) - 1
+        at_zero = sympy.simplify(block.layers[last].apply(sympy.Integer(0)))
+        if at_zero != 0:
+            msg = (
+                f"The output activation {block.layers[last].activation!r} of the "
+                f"block {name!r} isn't zero at zero ({at_zero}), so zero weights "
+                "don't remove the correction; use a linear or tanh output layer"
+            )
+            raise ValueError(msg)
+        w, b = block.weights[last], block.biases[last]
+        out |= {
+            k: 0.0
+            for k, (array, _) in block._weight_slots(name).items()  # noqa: SLF001
+            if array is w or array is b
+        }
+    return out
 
 
 def _allocation_rows(jacobian: pd.DataFrame, allocation: Allocation) -> pd.DataFrame:

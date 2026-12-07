@@ -396,6 +396,28 @@ def without_weights(
     return {k: transform for k in names if k not in weights}
 
 
+def check_linear_weights(
+    models: Iterable[KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder],
+    transform: Transform | None,
+) -> set[str]:
+    """The models' weight names; raises if a transform mapping log-transforms one.
+
+    The information matrices (`identify.fisher_information`,
+    `design.information`) are about the weights in natural units: a string
+    transform skips them (`without_weights`).
+    """
+    weights = {w for m in models for w in m.get_weight_names()}
+    if isinstance(transform, dict) and (
+        bad := sorted(k for k, v in transform.items() if v == "log" and k in weights)
+    ):
+        msg = (
+            f"The weights {bad} of a hidden-state block can't be log-transformed "
+            "(they're sign-random), set them to 'linear'"
+        )
+        raise ValueError(msg)
+    return weights
+
+
 def _pick_runner(
     runner: SteadyStateRunner[Any, Any] | None,
     fallback: SteadyStateRunner[Any, Any] | None,
