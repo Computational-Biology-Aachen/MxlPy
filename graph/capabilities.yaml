@@ -33,7 +33,9 @@ adjoint_gradient:
 
 discrete_adjoint:
   description: Exact discrete adjoint through the Native solvers (pullbacks consistent with the integrator's steps)
-  issue: 256
+  providers:
+    - adjoint_sensitivities.time_course_pullback
+    - integrators.Native
   requirers:
     - design.Pce
     - design.train_policy
