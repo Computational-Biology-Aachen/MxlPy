@@ -14,4 +14,14 @@ allocation's cells (`_aligned`) and the cached rows, no fixed candidate fields; 
 `CandidateInformation._reference_predictions(model, sample, candidate, blocks)` (cached, raises
 `_SimulationFailedError`). Network weights are always linear in `design.information` /
 `identify.fisher_information` (BREAKING). `batch` skips its vague ridge for `CorrectionDetection` (`_select._needs_ridge`).
+From #270 (2026-12-07, design/_continuous.py): `Free(value, bounds)` validates itself; a list value only in `times`
+(y0 / parameters / protocol cells take scalars, pinned by a test). `_free_variables(c)` = `_free_paths(c)`:
+(path, Free) in the order times, `y0.<k>`, `parameters.<k>`, `protocol.<col>[<row>]`; `_with_values(c, values)`
+takes natural values in that order (a times block contiguous) and rebuilds the candidate via `replace` (all checks
+re-run), setting `_crn_times` = the template's start times: cell noise is keyed by time index through
+`_cell_hashes(candidate, times, observables)` (use it, not `_cell_hash(cand, float(t), obs)`). Scaled box:
+`_blocks(c)` (`_Block.values / unit / jacobian`; stick-breaking times, log10 for lo > 0 and hi/lo >= 100).
+`information` / `batch` / `to_condition` / `Allocation.whole` / `_axes` raise on Free (`_candidate._require_fixed`);
+`fit.Setting` / `fit.Condition` reject Free. `train_policy`'s skeleton now pulls back through
+`_times(_with_values(candidate, _start_values(candidate)))`.
 """

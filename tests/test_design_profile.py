@@ -13,13 +13,12 @@ import pandas as pd
 import pytest
 
 from mxlpy import KineticModelBuilder, Simulator, design, fit, fns, identify
+from mxlpy.design._information import _cell_hash
 from mxlpy.design._profile import (
     _OPEN,
     _band_failed,
     _capped_ratio,
-    _cell_hash,
     _draws,
-    _has_free,
     _target_predictions,
     _width,
 )
@@ -176,10 +175,8 @@ def test_free_candidates_and_sample_views_are_rejected() -> None:
         name="free",
         observables=["x"],
         times=[1.0],
-        y0={"x": design.Free(2.0, (1.0, 3.0))},  # pyright: ignore[reportArgumentType]  # Free until #270
+        y0={"x": design.Free(2.0, (1.0, 3.0))},
     )
-    assert _has_free(free)
-    assert not _has_free(_candidates()[0])
     with pytest.raises(ValueError, match="Free design variables"):
         _target_predictions(free)
     info = _info()

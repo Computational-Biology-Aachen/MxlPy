@@ -17,15 +17,14 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from mxlpy.design._candidate import _times
+from mxlpy.design._candidate import _require_fixed, _times
 from mxlpy.design._criteria import _check_local
 from mxlpy.design._discrimination import _signature
-from mxlpy.design._free import Free
 from mxlpy.design._information import (
     STEADY,
     _aligned,
     _axes,
-    _cell_hash,
+    _cell_hashes,
     _evaluation_values,
     _local_names,
     _predict,
@@ -412,25 +411,8 @@ def _target_predictions(candidate: Candidate) -> list[Prediction]:
     The band of each covers the candidate's times (the steady state for a
     steady-state candidate).
     """
-    if _has_free(candidate):
-        msg = (
-            f"Candidate {candidate.name!r} has Free design variables: optimise "
-            "them first (design.optimise), PredictionWidth needs fixed settings"
-        )
-        raise ValueError(msg)
+    _require_fixed(candidate)
     return [_settings_prediction(candidate, o).at(None) for o in candidate.observables]
-
-
-def _has_free(candidate: Candidate) -> bool:
-    """Whether a candidate has a `Free` design variable (#270)."""
-    values = [
-        candidate.times,
-        *(candidate.y0 or {}).values(),
-        *(candidate.parameters or {}).values(),
-    ]
-    if candidate.protocol is not None:
-        values += list(candidate.protocol.to_numpy(dtype=object).ravel())
-    return any(isinstance(v, Free) for v in values)
 
 
 def _bands(
@@ -780,13 +762,10 @@ def _simulate_outcomes(
         noise = info.noise if c.noise is None else as_noise(c.noise)
         y = pred.to_numpy(dtype=float).ravel()
         sigma = noise.sigma(pred).to_numpy(dtype=float).ravel()
-        cells = [(t, o) for t in pred.index for o in pred.columns]
         z = np.array(
             [
-                np.random.default_rng(
-                    [seed, 1, draw, _cell_hash(c.name, t, o)]
-                ).standard_normal()
-                for t, o in cells
+                np.random.default_rng([seed, 1, draw, h]).standard_normal()
+                for h in _cell_hashes(c, pred.index, pred.columns)
             ]
         )
         used = n > 0

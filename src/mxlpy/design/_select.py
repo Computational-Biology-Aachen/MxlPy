@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy.design._candidate import _require_fixed
 from mxlpy.design._criteria import _RTOL, _prior_matrix
 from mxlpy.design._information import (
     Allocation,
@@ -202,6 +203,8 @@ def batch(
         msg = f"budget must be finite and non-negative, not {budget}"
         raise ValueError(msg)
     pool = _unique(candidates)
+    for c in pool:
+        _require_fixed(c)
     fixed = _scheduled(scheduled)
     info = information(
         model,

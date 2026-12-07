@@ -37,7 +37,17 @@ def test_todo_and_planned_markers() -> None:
 @pytest.mark.parametrize(
     ("call", "issue"),
     [
-        (lambda: design.Free(1.0, (0.0, 2.0)).size, 270),
+        (
+            lambda: design.train_policy(
+                Model(),
+                {},
+                design.Candidate(
+                    name="c", observables=["x"], times=design.Free(1.0, (0.0, 2.0))
+                ),
+                horizon=1,
+            ),
+            271,
+        ),
     ],
 )
 def test_planned_api_raises(call: Callable[[], object], issue: int) -> None:
@@ -48,6 +58,25 @@ def test_planned_api_raises(call: Callable[[], object], issue: int) -> None:
 def test_design_exports_resolve() -> None:
     for name in design.__all__:
         assert getattr(design, name) is not None
+
+
+def test_flow_continuous_runs_up_to_train_policy() -> None:
+    model = (
+        Model()
+        .add_parameters({"k": 1.0})
+        .add_variables({"x": 1.0})
+        .add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
+    )
+    candidate = design.Candidate(
+        name="c", observables=["x"], times=design.Free(0.3, (0.0, 5.0))
+    )
+    best = design.optimise(
+        model, {"k": 1.0}, candidate, criterion=design.DOptimal(), n_starts=2
+    )
+    assert best.history is not None
+    assert not best.history.empty
+    with pytest.raises(NotImplementedError, match=r"planned: MxlPy #271$"):
+        design.train_policy(model, {}, candidate, horizon=3)
 
 
 def test_condition_is_a_setting() -> None:

@@ -19,7 +19,7 @@ import sympy
 
 from mxlpy import fit
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
-from mxlpy.design._candidate import _times
+from mxlpy.design._candidate import _require_fixed, _times
 from mxlpy.fit._gradient import _log_names
 from mxlpy.fit._problem import Prediction, _Problem, start_values
 from mxlpy.fit.abstract import _split_p0, check_linear_weights
@@ -28,7 +28,7 @@ from mxlpy.parallel import parallelise
 from mxlpy.select import Selection
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from mxlpy._hidden_states import HiddenStates
     from mxlpy.design._candidate import Candidate
@@ -57,6 +57,7 @@ _AXES: weakref.WeakKeyDictionary[Candidate, tuple[pd.Index, pd.Index]] = (
 def _axes(candidate: Candidate) -> tuple[pd.Index, pd.Index]:
     """Time index and observable columns of a candidate's samples (cached)."""
     if (axes := _AXES.get(candidate)) is None:
+        _require_fixed(candidate)
         times = _times(candidate)
         axes = (
             pd.Index(times if len(times) else [STEADY], name="time", dtype=float),
@@ -84,6 +85,32 @@ def _cell_hash(candidate: str, time: float, observable: str) -> int:
     """
     raw = f"{candidate}\0{float(time)!r}\0{observable}".encode()
     return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "little")
+
+
+def _cell_hashes(
+    candidate: Candidate, times: Iterable[float], observables: Iterable[str]
+) -> list[int]:
+    """`_cell_hash` of the (time, observable) cells of a candidate, time-major.
+
+    A candidate optimised from free times (`design.optimise`) keys a time by
+    its index (the template's start time at that index), so the common
+    random numbers stay fixed while the times move.
+    """
+    keys = {}
+    if candidate._crn_times is not None:  # noqa: SLF001
+        keys = dict(
+            zip(
+                _times(candidate).tolist(),
+                candidate._crn_times,  # noqa: SLF001
+                strict=True,
+            )
+        )
+    observables = [str(o) for o in observables]
+    return [
+        _cell_hash(candidate.name, keys.get(float(t), float(t)), o)
+        for t in times
+        for o in observables
+    ]
 
 
 def _sample_count(allocation: Allocation) -> float:
@@ -711,6 +738,8 @@ def information(
 
     """
     unique = _unique(candidates)
+    for c in unique:
+        _require_fixed(c)
     axes = _as_models(model, parameters)
     models = {k: (m, samples) for k, (m, samples, _) in axes.items()}
     if len(models) > 1:
@@ -939,8 +968,8 @@ def _settings_prediction(candidate: Candidate, observable: str) -> Prediction:
     return Prediction(
         observable,
         None if not times else float(times[0]),
-        parameters=candidate.parameters,
-        y0=candidate.y0,
+        parameters=cast("Mapping[str, float] | None", candidate.parameters),
+        y0=cast("Mapping[str, float] | None", candidate.y0),
         protocol=candidate.protocol,
         local=candidate.local,
         scenario=candidate.scenario,

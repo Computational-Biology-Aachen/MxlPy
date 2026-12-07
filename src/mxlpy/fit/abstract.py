@@ -121,6 +121,10 @@ class Setting:
     noise: NoiseLike | None = None
     scenario: Scenario | None = None
 
+    def __post_init__(self) -> None:
+        """Reject `design.Free` values (only a `design.Candidate` takes them)."""
+        _reject_free(self, "setting")
+
     @property
     def overridden(self) -> set[str]:
         """Model names whose values the setting sets or renames."""
@@ -187,6 +191,7 @@ class Condition(Setting):
 
     def __post_init__(self) -> None:
         """Check a scenario against the other settings and the data."""
+        _reject_free(self, "condition")
         if self.scenario is not None:
             steady = isinstance(self.data, pd.Series)
             _check_scenario(
@@ -213,6 +218,18 @@ class Condition(Setting):
             msg = "Pass loss_fn, or a noise for every condition"
             raise ValueError(msg)
         return loss_fn
+
+
+def _reject_free(setting: Setting, owner: str) -> None:
+    """Raise if a setting holds a `design.Free` (continuous designs, #270)."""
+    from mxlpy.design._free import _free_paths  # noqa: PLC0415
+
+    if paths := _free_paths(setting):
+        msg = (
+            f"A {owner} takes fixed values, not design.Free ({[p for p, _ in paths]}): "
+            "optimise a design.Candidate with design.optimise first"
+        )
+        raise ValueError(msg)
 
 
 def _check_scenario(

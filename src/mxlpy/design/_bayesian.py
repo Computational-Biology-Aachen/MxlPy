@@ -42,7 +42,7 @@ from scipy.special import log_ndtr
 from scipy.special import logsumexp as _scipy_logsumexp
 
 from mxlpy.design._discrimination import DiscriminationCriterion, _signature
-from mxlpy.design._information import _aligned, _cell_hash
+from mxlpy.design._information import _aligned, _cell_hashes
 from mxlpy.design._select import _PACKAGE
 from mxlpy.fit._problem import Prediction
 from mxlpy.fit.losses import _broadcast, as_noise
@@ -526,7 +526,7 @@ class _Cells:
 
     `mean` / `sd`: (samples x cells) predictions and standard deviations of
     the mean of the cell's replicates; `lower` / `upper`: detection limits
-    per cell; `hashes`: `_cell_hash` per cell.
+    per cell; `hashes`: `_cell_hashes` of the cells.
     """
 
     mean: Array
@@ -593,9 +593,7 @@ def _candidate_arrays(
     frame = frames[0]
     lower = _broadcast(cast("float", noise.lower_limit), frame, -np.inf).ravel()
     upper = _broadcast(cast("float", noise.upper_limit), frame, np.inf).ravel()
-    hashes = [
-        _cell_hash(cname, float(t), str(o)) for t in frame.index for o in frame.columns
-    ]
+    hashes = _cell_hashes(info._candidate(cname), frame.index, frame.columns)  # noqa: SLF001
     out = (pred, sd, lower, upper, hashes)
     info._cache[key] = out  # noqa: SLF001
     return out

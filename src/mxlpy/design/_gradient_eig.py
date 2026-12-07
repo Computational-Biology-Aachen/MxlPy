@@ -11,6 +11,8 @@ import numpy as np
 
 from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities import time_course_pullback
+from mxlpy.design._candidate import _times
+from mxlpy.design._continuous import _start_values, _with_values
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -187,5 +189,7 @@ def _bound_gradient(
     rng: np.random.Generator,
 ) -> list[Array]:
     """Gradient of the sequential bound w.r.t. the policy weights (pullbacks through the ODE)."""
-    pullback = time_course_pullback(model, list(candidate.times), list(prior))
+    # the policy sets the free values: times of the fixed candidate
+    fixed = _with_values(candidate, _start_values(candidate))
+    pullback = time_course_pullback(model, list(_times(fixed)), list(prior))
     todo(271, pullback, weights, horizon, bound, rng)

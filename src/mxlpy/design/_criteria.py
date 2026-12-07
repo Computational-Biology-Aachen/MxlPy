@@ -174,6 +174,11 @@ class DOptimal(FimCriterion):
         value = _logdet(cov)
         return -value if math.isfinite(value) else -math.inf
 
+    def _gradient(self, fim: Array, prior: Array | None = None) -> Array:
+        """dΦ/dF (symmetric): F⁻¹, with a prior ½ (F + P)⁻¹ (needs a finite value)."""
+        inv = np.linalg.inv(_total(fim, prior))
+        return inv if prior is None else 0.5 * inv
+
 
 @dataclass(kw_only=True)
 class AOptimal(FimCriterion):
@@ -189,6 +194,11 @@ class AOptimal(FimCriterion):
 
     def _of_covariance(self, cov: Array) -> float:
         return -float(np.trace(cov))
+
+    def _gradient(self, fim: Array, prior: Array | None = None) -> Array:
+        """dΦ/dF (symmetric): (F + P)⁻² (needs a finite value)."""
+        inv = np.linalg.inv(_total(fim, prior))
+        return inv @ inv
 
 
 @dataclass(kw_only=True)
