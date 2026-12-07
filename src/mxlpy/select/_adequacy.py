@@ -197,6 +197,9 @@ class Adequacy:
     )
     _profiles: dict[str, ProfileLikelihood] = field(default_factory=dict, repr=False)
     _profiled: str | None = field(default=None, repr=False)
+    _settings: _Settings = field(
+        default_factory=lambda: _Settings(bounds=None, prior=None), repr=False
+    )
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -492,6 +495,7 @@ def adequacy(
         _checks=(residuals, gof_check),
         _profiles=profiles,
         _profiled=profiled,
+        _settings=settings,
     )
 
 
