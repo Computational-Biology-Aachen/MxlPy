@@ -41,6 +41,7 @@ from mxlpy.fit._problem import (
     setup_problem,
 )
 from mxlpy.fit.losses import as_noise
+from mxlpy.fit.penalties import Penalty
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -52,7 +53,10 @@ if TYPE_CHECKING:
     from mxlpy.design._criteria import DesignCriterion, Requirement
     from mxlpy.design._information import Allocation, CandidateInformation
     from mxlpy.design._select import Design, PriorInformation
+    from mxlpy.distributions import Prior
+    from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
+    from mxlpy.minimizers.abstract import Bounds
     from mxlpy.select import Selection
     from mxlpy.types import AnyModel, Array
 
@@ -313,12 +317,23 @@ class RobustMaxMin(DiscriminationCriterion):
         Confidence level of the likelihood regions
     criterion
         Pairwise separation evaluated at the worst case
+    bounds, prior, penalty, transform
+        As in the fits, by name for every rival (a prior or penalty applies to
+        the rivals that have all its parameters): the regions are bounded by
+        `bounds` (the least-separating parameters stay within them) and use
+        the objective NLL + priors + penalties. `transform` sets the
+        coordinates of the search (default: log for positive fitted values,
+        else linear; `"log"` only applies to positive ones)
 
     """
 
     data: fit.Data
     alpha: float = 0.95
     criterion: DiscriminationCriterion = field(default_factory=BuzziFerraris)
+    bounds: Bounds | None = None
+    prior: Mapping[str, Prior] | None = None
+    penalty: Penalty | Sequence[Penalty] | None = None
+    transform: Transform | None = None
 
     def __post_init__(self) -> None:
         """Check the confidence level and that the data has a likelihood."""
@@ -638,6 +653,7 @@ class _Region:
     nll: Callable[[dict[str, float]], float]
     nll0: float
     threshold: float
+    bounds: list[tuple[float | None, float | None]] = field(default_factory=list)
 
     def values(self, x: Array) -> dict[str, float]:
         theta = np.where(self.log, np.exp(x), x)
@@ -667,30 +683,82 @@ def _region(
         y0=None,
         protocol=None,
         runner=info._problems[model_name].runner,  # noqa: SLF001
-        bounds=None,
-        prior=None,
-        penalty=None,
-        transform=None,
+        bounds=criterion.bounds,
+        prior={k: v for k, v in (criterion.prior or {}).items() if k in start},
+        penalty=_own_penalties(criterion.penalty, start),
+        transform=criterion.transform,
         postprocess_fn=None,
         standard_scale=True,
     )
     parts, sources = problem._settings(deepcopy(problem.model), list(start), {})  # noqa: SLF001
-    nll = _joint(parts, sources, start)
+    joint = _joint(parts, sources, start)
+    penalties = problem.penalties
+
+    def nll(values: dict[str, float]) -> float:
+        loss = float(joint(values))
+        return loss + problem._penalty(penalties, values) if penalties else loss  # noqa: SLF001
+
     nll0 = float(nll(start))
     if not math.isfinite(nll0):
         msg = f"The likelihood of model {model_name!r} at its fit isn't finite"
         raise ValueError(msg)
     nominal = np.array(list(start.values()), dtype=float)
+    log = _log_coordinates(list(start), nominal, criterion.transform)
     region = _Region(
         names=list(start),
         nominal=nominal,
-        log=nominal > 0,
+        log=log,
         nll=nll,
         nll0=nll0,
         threshold=float(stats.chi2.ppf(criterion.alpha, df=len(start)) / 2),
+        bounds=[
+            _coordinate_bounds((criterion.bounds or {}).get(k), log=bool(lg))
+            for k, lg in zip(start, log, strict=True)
+        ],
     )
     info._cache[key] = (criterion, region)  # noqa: SLF001
     return region
+
+
+def _own_penalties(
+    penalty: Penalty | Sequence[Penalty] | None, names: Mapping[str, float]
+) -> list[Penalty]:
+    """The penalties on parameters of one rival only."""
+    given = (
+        []
+        if penalty is None
+        else [penalty]
+        if isinstance(penalty, Penalty)
+        else list(penalty)
+    )
+    return [p for p in given if set(p.names) <= set(names)]
+
+
+def _log_coordinates(
+    names: list[str], nominal: Array, transform: Transform | None
+) -> NDArray[np.bool_]:
+    """Which coordinates of a region are log: positive values, unless `transform` says linear."""
+    if transform is None:
+        return nominal > 0
+    wanted = [
+        (transform if isinstance(transform, str) else transform.get(k, "linear"))
+        == "log"
+        for k in names
+    ]
+    return np.array(wanted, dtype=bool) & (nominal > 0)
+
+
+def _coordinate_bounds(
+    bounds: tuple[float | None, float | None] | None, *, log: bool
+) -> tuple[float | None, float | None]:
+    """Fit bounds of one parameter in its region coordinate (log or linear)."""
+    lower, upper = bounds if bounds is not None else (None, None)
+    if not log:
+        return lower, upper
+    return (
+        None if lower is None or lower <= 0 else math.log(lower),
+        None if upper is None or upper <= 0 else math.log(upper),
+    )
 
 
 def _confidence_region_worst(
@@ -778,6 +846,7 @@ def _confidence_region_worst(
         return np.where(np.isfinite(s), s, -1e300)
 
     x0 = np.concatenate([regions[a].start(), regions[b].start()])
+    box = [*regions[a].bounds, *regions[b].bounds]
     scale = max(objective(x0), 1e-300)
     with contextlib.suppress(ValueError, ArithmeticError, np.linalg.LinAlgError):
         optimize.minimize(
@@ -785,6 +854,9 @@ def _confidence_region_worst(
             x0,
             jac=lambda x: gradient(lambda y: np.array(objective(y) / scale), x),
             method="SLSQP",
+            bounds=box
+            if any(lo is not None or hi is not None for lo, hi in box)
+            else None,
             constraints=[
                 {"type": "ineq", "fun": slack, "jac": lambda x: gradient(slack, x)}
             ],

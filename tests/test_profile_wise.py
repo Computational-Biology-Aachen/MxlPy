@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from functools import cache
 
 import matplotlib as mpl
@@ -104,6 +105,35 @@ def test_boundary_is_never_wider_than_slices() -> None:
     w_b = boundary.band["upper"] - boundary.band["lower"]
     np.testing.assert_allclose(w_b, w_s, rtol=0.1)
     pd.testing.assert_frame_equal(boundary.parameter_set, slices.parameter_set)
+
+
+def test_fit_bounds_close_the_slices() -> None:
+    data, pars = _setup()
+    free = _sets("slices")
+    x_free = free.parameter_set["x"].to_numpy(dtype=float)
+    half = 0.25 * float(np.ptp(x_free)) / 2
+    bounds: dict[str, tuple[float | None, float | None]] = {
+        "x": (pars["x"] - half, pars["x"] + half)
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # no "strict inner approximation" warning
+        bounded = identify.profile_wise_prediction(
+            _decay(),
+            data,
+            pars,
+            targets=["x"],
+            time_points=T_PRED,
+            bounds=bounds,
+        )
+    ps = bounded.parameter_set
+    # the slices stop at the fit bounds of x, which close them
+    assert not bool(ps["open"].any())
+    x = ps["x"].to_numpy(dtype=float)
+    assert x.min() >= pars["x"] - half - 1e-9
+    assert x.max() <= pars["x"] + half + 1e-9
+    width = (bounded.band["upper"] - bounded.band["lower"]).to_numpy()
+    free_width = (free.band["upper"] - free.band["lower"]).iloc[:2].to_numpy()
+    assert bool((width < free_width).all())
 
 
 def test_profile_wise_checks() -> None:

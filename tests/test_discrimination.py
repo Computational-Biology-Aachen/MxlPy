@@ -13,7 +13,15 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from mxlpy import KineticModelBuilder, Simulator, design, fit, fns, select
+from mxlpy import (
+    KineticModelBuilder,
+    Simulator,
+    design,
+    distributions,
+    fit,
+    fns,
+    select,
+)
 from mxlpy.design._discrimination import (
     _bf_dof,
     _confidence_region_worst,
@@ -410,6 +418,44 @@ def test_robust_max_min_stays_in_the_confidence_regions() -> None:
     # A tiny region keeps the nominal separation
     tight = design.RobustMaxMin(data=data, alpha=1e-6, criterion=design.HunterReiner())
     assert tight.pair(info, alloc, "decay", "zero") == pytest.approx(nominal, rel=1e-3)
+
+
+def test_robust_max_min_bounds_and_prior() -> None:
+    data = _data()
+    models = _fitted(data)
+    c = _candidate(times=np.array([2.0, 4.0, 6.0]))
+    info = design.information(models, None, [c], noise=0.05)
+    alloc = design.Allocation.whole([c])
+    free = design.RobustMaxMin(data=data, criterion=design.HunterReiner())
+    worst, _ = _confidence_region_worst(free, info, alloc, "decay", "zero")
+    k_hat = float(info.parameters("decay").iloc[0]["k"])
+    k_free = worst.to_dict()["k"]
+    assert abs(k_free - k_hat) > 1e-3 * k_hat
+    # bounds halfway to the free worst case keep the worst case inside them
+    half = abs(k_free - k_hat) / 2
+    bounds: dict[str, tuple[float | None, float | None]] = {
+        "k": (k_hat - half, k_hat + half)
+    }
+    bounded = design.RobustMaxMin(
+        data=data, criterion=design.HunterReiner(), bounds=bounds
+    )
+    worst_b, _ = _confidence_region_worst(bounded, info, alloc, "decay", "zero")
+    assert k_hat - half - 1e-9 <= worst_b.to_dict()["k"] <= k_hat + half + 1e-9
+    assert bounded.pair(info, alloc, "decay", "zero") >= free.pair(
+        info, alloc, "decay", "zero"
+    ) * (1 - 1e-6)
+    # a prior enters the region's objective
+    prior = {"k": distributions.Normal(k_hat, 1e-3 * k_hat)}
+    tight = design.RobustMaxMin(data=data, criterion=design.HunterReiner(), prior=prior)
+    region, free_region = _region(tight, info, "decay"), _region(free, info, "decay")
+    far = {"k": k_free}
+    assert region.nll(far) - region.nll0 > free_region.nll(far) - free_region.nll0
+    worst_p, _ = _confidence_region_worst(tight, info, alloc, "decay", "zero")
+    assert abs(worst_p.to_dict()["k"] - k_hat) < abs(k_free - k_hat)
+    # linear coordinates by transform
+    linear = design.RobustMaxMin(data=data, transform="linear")
+    assert not _region(linear, info, "decay").log.any()
+    assert _region(free, info, "decay").log.all()
 
 
 def test_robust_max_min_table_gap_and_checks() -> None:

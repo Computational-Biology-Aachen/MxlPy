@@ -27,9 +27,13 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mxlpy import fit
+    from mxlpy.distributions import Prior
     from mxlpy.fit import LossFn
+    from mxlpy.fit._gradient import Transform
     from mxlpy.fit._problem import _Problem
+    from mxlpy.fit.penalties import Penalty
     from mxlpy.identify._profile2d import ProfileLikelihood2D
+    from mxlpy.minimizers.abstract import Bounds
     from mxlpy.types import AnyModel, ArrayLike
 
 __all__ = ["ProfileWisePrediction", "profile_wise_prediction"]
@@ -80,6 +84,10 @@ def profile_wise_prediction(
     method: Literal["boundary", "slices"] = "slices",
     loss_fn: LossFn | None = None,
     runner: Any | None = None,
+    bounds: Bounds | None = None,
+    prior: Mapping[str, Prior] | None = None,
+    penalty: Penalty | Sequence[Penalty] | None = None,
+    transform: Transform | None = None,
 ) -> ProfileWisePrediction:
     """Prediction set as the union over parameter pairs of their χ²₂ confidence sets.
 
@@ -97,9 +105,10 @@ def profile_wise_prediction(
     only be too narrow. `"slices"` uses every computed point within the
     threshold, `"boundary"` only the ends of the slices (the points closest
     to the boundary), so `"slices"` is never narrower and costs no extra
-    fits. A slice that stopped at the end of the profiled range (an
-    unbounded side), after `max_steps` or failed before reaching the
-    boundary leaves its side open (`open` in `parameter_set`, with a
+    fits. A slice that stopped at the end of the profiled range without a
+    fit bound there (an unbounded side), after `max_steps` or failed before
+    reaching the boundary leaves its side open; one that stopped at a fit
+    bound (`bounds`) is closed there, as in `ProfileLikelihood.ci` (`open` in `parameter_set`, with a
     warning): there the band is a strict inner approximation. The union of
     pairwise sets has no simultaneous coverage guarantee for the full
     parameter vector; it's an approximation of the full profile-wise set.
@@ -129,6 +138,9 @@ def profile_wise_prediction(
         ends of the slices only
     loss_fn, runner
         As in `identify.profile_likelihood_2d` (noise: per `fit.Condition`)
+    bounds, prior, penalty, transform
+        As in the fit, passed to the profiles (bounds and a prior can close
+        sets that are otherwise open)
 
     Examples
     --------
@@ -179,6 +191,9 @@ def profile_wise_prediction(
                 method=method,
                 loss_fn=loss_fn,
                 runner=runner,
+                settings=_FitSettings(
+                    bounds=bounds, prior=prior, penalty=penalty, transform=transform
+                ),
                 inner_parallel=len(pair_list) == 1,
             ),
             [(pair, pair) for pair in pair_list],
@@ -212,6 +227,16 @@ def profile_wise_prediction(
     return ProfileWisePrediction(band=band, parameter_set=boundary, per_pair=per_pair)
 
 
+@dataclass(frozen=True)
+class _FitSettings:
+    """Bounds, prior, penalty and transform of the fits, passed to the profiles."""
+
+    bounds: Bounds | None = None
+    prior: Mapping[str, Prior] | None = None
+    penalty: Penalty | Sequence[Penalty] | None = None
+    transform: Transform | None = None
+
+
 def _labels(targets: Sequence[str | Prediction]) -> list[str]:
     """Row label per target: its name (with its position if names repeat)."""
     names = [t if isinstance(t, str) else t.target for t in targets]
@@ -231,6 +256,7 @@ def _pair_task(
     method: Literal["boundary", "slices"],
     loss_fn: LossFn | None,
     runner: Any | None,
+    settings: _FitSettings,
     inner_parallel: bool,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
     """Boundary points, band and the optimum's predictions of one pair."""
@@ -242,6 +268,7 @@ def _pair_task(
         alpha=alpha,
         loss_fn=loss_fn,
         runner=runner,
+        settings=settings,
         parallel=inner_parallel,
     )
     problem = setup_problem(
@@ -253,14 +280,14 @@ def _pair_task(
         y0=None,
         protocol=None,
         runner=runner,
-        bounds=None,
-        prior=None,
-        penalty=None,
-        transform=None,
+        bounds=settings.bounds,
+        prior=settings.prior,
+        penalty=settings.penalty,
+        transform=settings.transform,
         postprocess_fn=None,
         standard_scale=True,
     )
-    ends = _slice_ends(profile)
+    ends = _slice_ends(profile, settings.bounds)
     used = ends if method == "boundary" else _region_points(profile)
     optimum = pd.Series(profile.optimum, dtype=float)
     value = _boundary_predictions(
@@ -290,6 +317,7 @@ def _pair_boundary(
     alpha: float,
     loss_fn: LossFn | None,
     runner: Any | None,
+    settings: _FitSettings,
     parallel: bool,
 ) -> ProfileLikelihood2D:
     """Bivariate profile of one pair (slices, its joint confidence set)."""
@@ -303,6 +331,10 @@ def _pair_boundary(
         method="slices",
         alpha=alpha,
         runner=runner,
+        bounds=settings.bounds,
+        prior=settings.prior,
+        penalty=settings.penalty,
+        transform=settings.transform,
         parallel=parallel,
     )
 
@@ -313,14 +345,28 @@ def _region_points(profile: ProfileLikelihood2D) -> pd.DataFrame:
     return pts.loc[pts["delta"].to_numpy(dtype=float) <= profile.threshold]
 
 
-def _slice_ends(profile: ProfileLikelihood2D) -> pd.DataFrame:
+def _slice_ends(
+    profile: ProfileLikelihood2D, bounds: Bounds | None = None
+) -> pd.DataFrame:
     """Per slice and side, the most extreme point within the threshold.
 
     Columns of `points` plus `open`: the side stopped before the threshold
-    (`bound`: the end of the profiled range, there are no fit bounds here;
-    `max_steps`; `failed`). The ends of
-    slices whose side crossed the threshold lie next to the boundary.
+    (`bound`: the end of the profiled range where y has no fit bound;
+    `max_steps`; `failed`). A side stopped at a fit bound of y is closed
+    there. The ends of slices whose side crossed the threshold lie next to
+    the boundary.
     """
+    lower, upper = (bounds or {}).get(profile.y_name, (None, None))
+    # the profiled range ends at a fit bound, except a non-positive lower
+    # bound of a log-profiled parameter (see `_profile._range`)
+    fit_bound = {
+        "lower_status": lower is not None and not (profile.log_y and lower <= 0),
+        "upper_status": upper is not None,
+    }
+
+    def is_open(status: str, side: str) -> bool:
+        return status in _OPEN and not (status == "bound" and fit_bound[side])
+
     inside = _region_points(profile)
     rows: list[Any] = []
     flags: list[bool] = []
@@ -330,10 +376,10 @@ def _slice_ends(profile: ProfileLikelihood2D) -> pd.DataFrame:
         for idx, side in ((lo, "lower_status"), (hi, "upper_status")):
             if idx in rows:  # a slice with a single point
                 k = rows.index(idx)
-                flags[k] = flags[k] or status[side] in _OPEN
+                flags[k] = flags[k] or is_open(status[side], side)
                 continue
             rows.append(idx)
-            flags.append(status[side] in _OPEN)
+            flags.append(is_open(status[side], side))
     out = inside.loc[rows].copy()
     out["open"] = flags
     return out
