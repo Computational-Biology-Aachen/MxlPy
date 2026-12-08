@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -321,3 +321,48 @@ def test_native_fast_path_only_for_parameter_steps() -> None:
     protocol = make_protocol([(1.0, {"s_in": 2.0})])
     assert _native_fast_path(_model(), protocol, NATIVE)
     assert not _native_fast_path(_model(), protocol, SCIPY)
+
+
+def test_scenarios_are_reported_by_their_requested_names() -> None:
+    sc = _scenarios()
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(), {"first": sc["light"], "second": sc["bolus"]}, {}, WRT
+    ).unwrap_or_err()
+    assert sorted(pb.simulated) == ["first", "second"]
+    pb(_cotangents(pb.simulated)).unwrap_or_err()
+
+
+@pytest.mark.parametrize("method", ["adjoint", "forward"])
+def test_protocol_output_at_its_start_and_step_ends(method: str) -> None:
+    """The start point is the incoming state, a step's end its left limit."""
+    times = {"steps": [0.0, 0.5, 1.0, 2.0, 3.0]}
+    sc = {"steps": _scenarios()["steps"]}
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        sc,
+        times,
+        WRT,
+        columns=COLUMNS,
+        integrator=SCIPY,
+        method=method,  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    fd = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        sc,
+        times,
+        WRT,
+        columns=COLUMNS,
+        integrator=SCIPY,
+        method="finite_difference",
+        displacement=1e-5,
+    ).unwrap_or_err()
+    pd.testing.assert_frame_equal(
+        cast(pd.DataFrame, pb.simulated["steps"]),
+        cast(pd.DataFrame, fd.simulated["steps"]),
+        rtol=1e-9,
+    )
+    cot = _cotangents(pb.simulated)
+    # max |g - fd| / max |fd|
+    assert (
+        _rel(pb(cot).unwrap_or_err().gradient, fd(cot).unwrap_or_err().gradient) < 1e-6
+    )

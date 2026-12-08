@@ -937,6 +937,12 @@ class AdjointRecorder:
                 points = np.linspace(start, op.t_end, op.steps)
             else:
                 points = np.array([op.t_end])
+            # The start point too, as `Simulator` results (and so `Emit`'s
+            # output clock) contain it: an output point there is the
+            # incoming state, a step boundary's left limit stays the
+            # previous op's (`_tree._leaf_cotangents` takes the first)
+            if not len(points) or not np.isclose(points[0], start, rtol=0, atol=1e-12):
+                points = np.concatenate([[start], points])
             if start != 0 and reads_time(model):
                 msg = "per-op adjoints of a time-dependent model need each op to start at t = 0"
                 raise TimeDependent(msg)
@@ -1251,8 +1257,7 @@ class Executor:
                 [df, res.get_right_hand_side().add_prefix("ddt.")],  # type: ignore[union-attr]
                 axis=1,
             )
-        steady = s.simulate is not None and s.simulate.get("kind") == "steadyState"
-        if steady and s.stages is None:
+        if s.steady_state:
             df.index = pd.Index([0.0] * len(df), dtype=float)
         elif op.keep is not None:
             df = df.reindex(pd.Index(op.keep, dtype=float), method="nearest")

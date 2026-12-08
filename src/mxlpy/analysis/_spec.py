@@ -121,6 +121,15 @@ class Scenario:
         return out[::-1]
 
     @property
+    def steady_state(self) -> bool:
+        """Whether the scenario reports one steady state (a Series of values)."""
+        return (
+            self.stages is None
+            and self.simulate is not None
+            and self.simulate.get("kind") == "steadyState"
+        )
+
+    @property
     def protocol(self) -> list[Node] | None:
         """The steps of the recorded protocol, if the recorded run is one."""
         if self.simulate is not None and self.simulate.get("kind") == "protocol":

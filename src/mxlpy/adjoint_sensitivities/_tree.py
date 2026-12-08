@@ -302,24 +302,19 @@ class _RecordedTree:
     children
         Continuations from its final checkpoint (`from`)
     reported
-        Whether the node is one of the requested scenarios (else a prefix
-        lowered for its continuations only)
+        The name the node was requested by, None for a prefix lowered for
+        its continuations only
 
     """
 
     node: TreeNode
     records: list[OpRecord]
     children: list[_RecordedTree] = field(default_factory=list)
-    reported: bool = True
+    reported: str | None = None
 
 
 def _steady(tree: _RecordedTree) -> bool:
-    s = tree.node.scenario
-    return (
-        s.stages is None
-        and s.simulate is not None
-        and s.simulate.get("kind") == "steadyState"
-    )
+    return tree.node.scenario.steady_state
 
 
 def _runs(tree: _RecordedTree) -> list[tuple[int, list[int]]]:
@@ -364,8 +359,8 @@ def _leaf_cotangents(
     """
     from mxlpy.analysis._ops import Emit  # noqa: PLC0415
 
-    name = tree.node.scenario.name
-    if not tree.reported or name not in cotangents:
+    name = tree.reported
+    if name is None or name not in cotangents:
         return {}
     given = cotangents[name]
     if isinstance(given, pd.Series):
@@ -671,7 +666,7 @@ def _protocol_tree_pullback(
     finally:
         current = model.get_parameter_values()
         model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
-    tree = _RecordedTree(node, list(recorder.records))
+    tree = _RecordedTree(node, list(recorder.records), reported="protocol")
     pullback = ScenarioPullback(
         simulated={"protocol": _node_values(tree, columns)},
         wrt=list(wrt),
@@ -735,13 +730,16 @@ def _relevant(model: DynamicModel, roots: list[TreeNode]) -> set[str]:
 
 
 def _walk(
-    executor: Any, roots: list[TreeNode], reported: set[int], records: list[OpRecord]
+    executor: Any,
+    roots: list[TreeNode],
+    reported: Mapping[int, str],
+    records: list[OpRecord],
 ) -> list[_RecordedTree]:
     def walk(node: TreeNode, cp: Any) -> _RecordedTree:
         start = len(records)
         end = executor.run(node, cp, None, record=True)
         tree = _RecordedTree(
-            node, records[start:], reported=id(node.scenario) in reported
+            node, records[start:], reported=reported.get(id(node.scenario))
         )
         tree.children = [walk(child, end) for child in node.children]
         return tree
@@ -773,15 +771,9 @@ def _tree_values(
         frames: dict[str, list[pd.DataFrame]] = {}
         end = executor.run(node, cp, frames)
         if (name := reported.get(id(node.scenario))) is not None:
-            df = pd.concat(frames[name])
+            df = pd.concat(frames[node.scenario.name])
             df = df[[c for c in columns if c in df.columns]]
-            s = node.scenario
-            steady = (
-                s.stages is None
-                and s.simulate is not None
-                and s.simulate.get("kind") == "steadyState"
-            )
-            out[name] = df.iloc[-1].rename(None) if steady else df
+            out[name] = df.iloc[-1].rename(None) if node.scenario.steady_state else df
         for child in node.children:
             walk(child, end)
 
@@ -970,7 +962,7 @@ def scenario_pullback(
     )
     executor = Executor(model, lambda _: integrator, carrier=recorder)
     try:
-        trees = _walk(executor, roots, set(reported), recorder.records)
+        trees = _walk(executor, roots, reported, recorder.records)
     except TimeDependent:
         _warn_once(
             "Using finite-difference sensitivities, as the model reads time in "
@@ -983,8 +975,8 @@ def scenario_pullback(
     simulated: dict[str, pd.DataFrame | pd.Series] = {}
 
     def collect(tree: _RecordedTree) -> None:
-        if tree.reported:
-            simulated[tree.node.scenario.name] = _node_values(tree, columns)
+        if tree.reported is not None:
+            simulated[tree.reported] = _node_values(tree, columns)
         for child in tree.children:
             collect(child)
 
