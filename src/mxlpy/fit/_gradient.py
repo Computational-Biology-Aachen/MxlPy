@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities import uses_adjoint
 from mxlpy.fit import losses
 from mxlpy.fit.losses import GaussianNll, _bind_noise, as_noise
@@ -33,14 +34,16 @@ from mxlpy.fit.residuals import (
 from mxlpy.simulation import _align_time, _simulation_times
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from numpy.typing import NDArray
 
-    from mxlpy.adjoint_sensitivities import Pullback
+    from mxlpy.adjoint_sensitivities import Pullback, ScenarioPullback
+    from mxlpy.analysis import Scenario
     from mxlpy.fit.abstract import FitResidual, _Settings
     from mxlpy.fit.losses import _BoundNoise
     from mxlpy.minimizers.abstract import Bounds, Residual
+    from mxlpy.runners import SensitivityRunner
     from mxlpy.types import Array
 
 __all__ = ["GradientResidual", "Transform", "transformed"]
@@ -218,6 +221,8 @@ class GradientResidual:
         if getattr(s.runner, "derivatives", None) == "finite_difference":
             return "the runner uses finite differences"
         if self.kind == "protocol_time_course":
+            # Lifted by #294 (Phase 2c) once `_forward`'s protocol branch
+            # (`_conditions.protocol_sensitivities`) is implemented
             return "protocol fits don't support forward sensitivities yet"
         if self.kind == "scenario" and getattr(s.model, "_events", None):
             return "the model has events"
@@ -494,6 +499,11 @@ class GradientResidual:
     def _uses_adjoint(self, n_wrt: int) -> bool:
         """Whether loss gradients come from the runner's adjoints."""
         s = self.settings
+        if self.kind == "scenario":
+            # #294 (Phase 2d): scenario conditions take the runner's
+            # `scenario_pullback`, grouped by shared root (`_ScenarioTree`),
+            # once it is implemented; until then forward sensitivities
+            return False
         if (
             self._adjoint_failed
             or not callable(getattr(s.runner, f"{self.kind}_pullback", None))
@@ -552,6 +562,18 @@ class GradientResidual:
         runner = cast(Any, s.runner)
         wrt = list(updates)
         try:
+            if self.kind == "scenario":
+                scenario = cast("Scenario", s.scenario)
+                todo(
+                    294,
+                    runner.scenario_pullback(
+                        s.model,
+                        {scenario.name: scenario},
+                        {scenario.name: self._times()},
+                        wrt,
+                        columns=self.names,
+                    ),
+                )
             if self.kind == "steady_state":
                 res = runner.steady_state_pullback(s.model, wrt, columns=self.names)
             else:
@@ -608,6 +630,19 @@ class GradientResidual:
                 )
             elif self.kind == "steady_state":
                 res = runner.steady_state_sensitivities(s.model, wrt)
+            elif self.kind == "protocol_time_course":
+                from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+                todo(
+                    294,
+                    _conditions.protocol_sensitivities(
+                        s.model,
+                        cast("pd.DataFrame", s.protocol),
+                        _simulation_times(s.data.index),
+                        wrt,
+                        runner,
+                    ),
+                )
             else:
                 res = runner.time_course_sensitivities(
                     s.model, _simulation_times(s.data.index), wrt
@@ -645,6 +680,69 @@ class GradientResidual:
         # Leave the model at the requested point, matching the cache
         _apply_updates(updates, self.settings)
         return np.column_stack(columns)
+
+
+###############################################################################
+# Scenario trees across conditions (#294, #288 Phase 2d)
+###############################################################################
+
+
+def _shared_roots(parts: Sequence[GradientResidual]) -> list[list[int]]:
+    """Indices of the scenario parts grouped by the root of their `from` chain.
+
+    Conditions continuing from the same root (same prefix scenario object,
+    same model structure and values) share one op tree; every other part is
+    a group of its own.
+    """
+    roots = [
+        None if p.settings.scenario is None else p.settings.scenario.chain()[0]
+        for p in parts
+    ]
+    todo(294, roots)
+
+
+@planned(294)
+class _ScenarioTree:
+    """The loss gradient of scenario conditions sharing a root, by one tree pullback.
+
+    `_JointGradient.gradient` (and a single scenario fit) hands each group of
+    `_shared_roots` to it: ONE `scenario_pullback` over the group's
+    scenarios, called with every part's cotangents (`_cotangents`), so a
+    shared prefix has one backward pass (summing exact: its pullback is
+    linear). Parts keep their own loss, noise and scaling; the loss is
+    evaluated on `ScenarioPullback.simulated` (consistent with the gradient).
+    Dispatch as `GradientResidual._uses_adjoint` (LM / Jacobian fits keep
+    forward sensitivities). Consumers of `prediction_jacobian` (`identify`,
+    `design`) get forward S through the unified executor instead of finite
+    differences for protocols (Phase 2c).
+
+    Parameters
+    ----------
+    parts
+        The group's residuals (all `kind == "scenario"`, same runner)
+
+    """
+
+    def __init__(self, parts: Sequence[GradientResidual]) -> None:
+        """Group `parts` into one tree."""
+        self.parts = list(parts)
+
+    def _pullback(self, updates: dict[str, float]) -> ScenarioPullback | None:
+        """The group's tree pullback at `updates` (None: the simulation failed)."""
+        settings = self.parts[0].settings
+        runner = cast("SensitivityRunner[Any]", settings.runner)
+        scenarios = {
+            f"{i}": cast("Scenario", p.settings.scenario)
+            for i, p in enumerate(self.parts)
+        }
+        times = {f"{i}": p._times() for i, p in enumerate(self.parts)}  # noqa: SLF001
+        res = runner.scenario_pullback(settings.model, scenarios, times, list(updates))
+        todo(294, res)
+
+    def gradient(self, updates: dict[str, float]) -> Array:
+        """Summed loss gradient of the group's conditions."""
+        pullback = self._pullback(updates)
+        todo(294, pullback)
 
 
 ###############################################################################

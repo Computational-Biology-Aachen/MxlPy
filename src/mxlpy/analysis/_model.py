@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from mxlpy._kinetic_builder import KineticModelBuilder
+from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis import _expr
 from mxlpy.meta.identifiers import canonical_identifier_map
@@ -21,7 +22,14 @@ if TYPE_CHECKING:
     from mxlpy.analysis._spec import Node, Value
     from mxlpy.types import AnyModel
 
-__all__ = ["Ids", "apply_edits", "evaluate_value", "ieee_copy", "parameter_values"]
+__all__ = [
+    "Ids",
+    "apply_edits",
+    "evaluate_value",
+    "ieee_copy",
+    "parameter_values",
+    "value_gradient",
+]
 
 
 class Ids:
@@ -115,6 +123,24 @@ def evaluate_value(
         msg = "A scenario value must be a number, not a column"
         raise ValueError(msg)
     return float(out)
+
+
+def value_gradient(
+    value: Value,
+    parameters: Mapping[str, float],
+    variables: Mapping[str, float],
+    ids: Ids,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """∂g/∂(parameters) and ∂g/∂(variables) of a scenario value g, by model name.
+
+    Symbolic (reverse mode over the expression tree), replacing the central
+    differences of `_conditions._Run._row`. The chain rule of differentiable
+    levels (#288 Phase 3a: scenario / protocol-step parameter values and
+    `SetValues` values over fitted parameters) and of expression-valued
+    durations (Phase 3b) goes through it; a number has empty gradients.
+    """
+    refs = set() if isinstance(value, (int, float)) else _expr.names(value)
+    todo(294, refs, parameters, variables, ids)
 
 
 def _rule(node: Node, ids: Ids) -> tuple[Any, list[str]]:

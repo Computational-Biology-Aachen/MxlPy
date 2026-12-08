@@ -10,6 +10,11 @@ happen between runs, so a checkpoint never holds anything of an integrator.
 
 Ops are executed through `Simulator`, one per run, with the same calls the
 notebooks exported from analyses make, so results equal them exactly.
+
+#288 Phase 2 (#294) makes `Executor` the only op semantics: a pluggable
+`DerivativeCarrier` (none / forward sensitivities / adjoint recording) rides
+along the ops, `_conditions._Run` folds into it, and adjoints become a
+transform over the recorded ops (`adjoint_sensitivities._tree`).
 """
 
 from __future__ import annotations
@@ -17,11 +22,12 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import numpy as np
 import pandas as pd
 
+from mxlpy._planned import planned, todo
 from mxlpy.analysis._model import (
     Ids,
     apply_edits,
@@ -35,19 +41,28 @@ from mxlpy.simulator import Simulator
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.analysis._spec import Node, Scenario, Value
+    from mxlpy.forward_sensitivities import ForwardSensitivities
+    from mxlpy.forward_sensitivities._core import _Setup
     from mxlpy.integrators.abstract import IntegratorType
-    from mxlpy.types import DynamicModel
+    from mxlpy.types import Array, DynamicModel
 
 __all__ = [
+    "AdjointRecorder",
     "Checkpoint",
+    "DerivativeCarrier",
+    "DerivativeMode",
     "Discard",
     "Edit",
     "Emit",
     "EmitState",
     "Executor",
+    "ForwardCarrier",
     "IntegrateTo",
+    "NoDerivatives",
     "Op",
+    "OpRecord",
     "Pop",
     "Push",
     "Restart",
@@ -55,6 +70,7 @@ __all__ = [
     "ToSteadyState",
     "TreeNode",
     "lower",
+    "protocol_ops",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -191,9 +207,37 @@ def _structure(edits: tuple[Node, ...] | list[Node]) -> Structure:
     return tuple(json.dumps(e, sort_keys=True) for e in edits)
 
 
+def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
+    """A `Simulator` protocol (index: step ends) as ops: `SetValues` + `IntegrateTo` per step.
+
+    The ops of `simulate_protocol_time_course(protocol, time_points)` for
+    forward sensitivities and the generic adjoint over the op tree (#288
+    Phase 2c): every step is a fresh IVP from the previous step's end state
+    (CVODES / AMICI / D2D reinitialise at known switch times as well), so
+    derivatives are those of that split computation. A time point on a
+    step's end belongs to that step (left limit), as in `Simulator` and
+    `adjoint_sensitivities._core._segments`; zero-length steps are left out.
+    `Simulator.simulate_protocol_time_course` itself is unchanged. The Native
+    segmented discrete adjoint (`_discrete.forward(segments=...)`) stays a
+    recognised fast path for pure parameter-step protocols
+    (`adjoint_sensitivities._tree._native_fast_path`) until the Phase-1 C
+    executor.
+    """
+    from mxlpy.simulator import _normalise_protocol_index  # noqa: PLC0415
+
+    protocol = _normalise_protocol_index(protocol)
+    ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
+    grid = np.union1d(ends, np.asarray(time_points, dtype=float))
+    todo(294, grid, protocol)
+
+
 def _protocol_ops(sim: Node) -> tuple[list[Op], tuple[float, ...] | None]:
     """A protocol as the steps `simulate_protocol(_time_course)` takes."""
     steps = list(sim["steps"])
+    if durations := [s["duration"] for s in steps if isinstance(s["duration"], dict)]:
+        # Expression-valued durations of Python-built scenarios / protocols
+        # (`design.Free`, `param.` over fitted names): `_switch_times`
+        todo(294, durations)
     ends = np.cumsum([float(s["duration"]) for s in steps])
     ops: list[Op] = []
     if (t_eval := sim.get("tEval")) is not None:
@@ -289,6 +333,251 @@ def lower(scenarios: Mapping[str, Scenario]) -> list[TreeNode]:
 
 
 ###############################################################################
+# Derivative carriers (#288 Phase 2a)
+###############################################################################
+
+type DerivativeMode = Literal["none", "forward", "adjoint"]
+"""What an executor run carries besides values; part of the prefix cache key."""
+
+
+@planned(294)
+@dataclass
+class OpRecord:
+    """What an op's vector-Jacobian product needs, recorded by `AdjointRecorder`.
+
+    One record per op that moves values (`SetValues`, `IntegrateTo`,
+    `ToSteadyState`) plus the bookkeeping ops (`Push`, `Pop`, `Restart`,
+    `Emit`, `Discard`), which only decide which parameter values apply and
+    where cotangents are placed. Each record maps 1:1 onto an op of the
+    Phase-1 C executor, so the C side can implement the same per-op VJPs.
+
+    Attributes
+    ----------
+    op
+        The op
+    before
+        Checkpoint the op started from
+    after
+        Checkpoint the op handed on
+    times
+        Output points of the op on its run's clock (`t_eval` rows, incl.
+        interior points; empty for ops without output)
+    pullback
+        The per-backend pullback of an integrating op, simulated from
+        `before` with every state in `wrt` where the backend can't expose
+        λ(t0) (discrete tape: free; continuous adjoint: reads λ(t0) instead
+        of adding N_x all-zero quadratures; steady state: transposed IFT)
+
+    """
+
+    op: Op
+    before: Checkpoint
+    after: Checkpoint
+    times: tuple[float, ...] = ()
+    pullback: Pullback | None = None
+
+
+@planned(294)
+class DerivativeCarrier(Protocol):
+    """What `Executor` carries along the ops besides values (#288 Phase 2a).
+
+    `NoDerivatives` (values only: `analysis.execute`, fit predictions),
+    `ForwardCarrier` (forward sensitivities S = dx/dθ through every op, what
+    `_conditions._Run` does today) and `AdjointRecorder` (records every op's
+    `OpRecord` for the backward transform). The executor calls the carrier
+    for every op in order; the carrier owns the integration of
+    `IntegrateTo` / `ToSteadyState`, so forward S integrates the augmented
+    system and the recorder keeps the backend's tape.
+    """
+
+    mode: DerivativeMode
+
+    def set_values(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+    ) -> None:
+        """Carry derivatives through a `SetValues` (values already set in `after`)."""
+        ...
+
+    def integrate(
+        self,
+        model: DynamicModel,
+        cp: Checkpoint,
+        op: IntegrateTo | ToSteadyState,
+        integrator: IntegratorType,
+    ) -> tuple[Checkpoint, pd.DataFrame]:
+        """Integrate one op from `cp`: the new checkpoint and the op's output values."""
+        ...
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:
+        """End a recorded run (the derivatives of its output rows)."""
+        ...
+
+
+@planned(294)
+@dataclass
+class NoDerivatives:
+    """Values only, exactly today's `Executor` (one `Simulator` per run)."""
+
+    mode: DerivativeMode = "none"
+
+    def set_values(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+    ) -> None:
+        """Nothing to carry."""
+        todo(294, model, before, after, op)
+
+    def integrate(
+        self,
+        model: DynamicModel,
+        cp: Checkpoint,
+        op: IntegrateTo | ToSteadyState,
+        integrator: IntegratorType,
+    ) -> tuple[Checkpoint, pd.DataFrame]:
+        """`Simulator.simulate(_time_course / _to_steady_state)` as `Executor._integrate`."""
+        sim = Simulator(model, y0=dict(cp.variables), integrator=integrator)
+        todo(294, sim, op)
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:
+        """Nothing to carry."""
+        todo(294, cp, op)
+
+
+@planned(294)
+@dataclass
+class ForwardCarrier:
+    """Forward sensitivities through the ops (`_conditions._Run` folded in).
+
+    `SetValues`: a variable set by a value gets the gradient of its
+    expression (`_model.value_gradient`, #288 Phase 3a), with `initialise`
+    the initial values' chain (`_chain_factors`); `IntegrateTo`: the
+    augmented system from the carried (x, S) (`_resume`, compiled by Native
+    where possible); `ToSteadyState`: the implicit function theorem with the
+    conserved totals of the incoming state (`_steady_state_sensitivities`).
+    Switch times add the jump S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ
+    (`_switch_times.forward_jump`, Phase 3b).
+
+    Attributes
+    ----------
+    setup
+        Compiled sensitivity system and chain-rule factors
+    wrt
+        Names the sensitivities are w.r.t.
+    s
+        Carried S (variables x wrt), None before the root's `SetValues`
+    recorded
+        The output values and derivatives of the current recorded run
+
+    """
+
+    setup: _Setup
+    wrt: list[str]
+    s: Array | None = None
+    recorded: list[ForwardSensitivities] = field(default_factory=list)
+    mode: DerivativeMode = "forward"
+
+    def set_values(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+    ) -> None:
+        """S rows of set variables from their expressions; S0 of an `initialise`."""
+        ids = Ids.of(model)
+        todo(294, ids, before, after, op, self.s)
+
+    def integrate(
+        self,
+        model: DynamicModel,
+        cp: Checkpoint,
+        op: IntegrateTo | ToSteadyState,
+        integrator: IntegratorType,
+    ) -> tuple[Checkpoint, pd.DataFrame]:
+        """Augmented integration (`_resume`) or the steady-state IFT."""
+        from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+            _resume,
+            _steady_state_sensitivities,
+        )
+
+        names = model.get_variable_names()
+        x0 = np.array([cp.variables[k] for k in names], dtype=float)
+        s0 = self.s if self.s is not None else self.setup.s0
+        if isinstance(op, ToSteadyState):
+            todo(294, _steady_state_sensitivities(self.setup, x0, s0, 0.0))
+        times = np.asarray(op.t_eval if op.t_eval is not None else [op.t_end])
+        out = _resume(
+            model, self.setup, integrator, x0=x0, s0=s0, t0=0.0, time_points=times
+        )
+        todo(294, out)
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:
+        """The run's `ForwardSensitivities` at `op.keep` (`_assemble`, offset by `cp.offset`)."""
+        todo(294, cp, op, self.recorded)
+
+
+@planned(294)
+@dataclass
+class AdjointRecorder:
+    """Records every op's `OpRecord` for the adjoint transform (#288 Phase 2b).
+
+    Integrating ops record a per-backend pullback started at the op's
+    incoming state: the discrete tape on compiled Native (Radau / LSODA),
+    the continuous adjoint otherwise (`_core._first_pullback`'s fallback
+    chain: `TapeTooLarge` beyond `max_tape_bytes` → continuous). Prefix
+    tapes are kept until the backward pass of the tree is done, so one
+    backward pass per prefix serves all its leaves.
+
+    Attributes
+    ----------
+    wrt
+        Names gradients are w.r.t. (θ; states are added per op where the
+        backend can't expose λ(t0))
+    method
+        Derivative method of the per-op pullbacks (`_core._candidates`)
+    records
+        The records, in op order
+
+    """
+
+    wrt: list[str]
+    method: str = "auto"
+    records: list[OpRecord] = field(default_factory=list)
+    mode: DerivativeMode = "adjoint"
+
+    def set_values(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+    ) -> None:
+        """Record the op; its VJP needs only the values before and after."""
+        todo(294, OpRecord(op, before, after), model)
+
+    def integrate(
+        self,
+        model: DynamicModel,
+        cp: Checkpoint,
+        op: IntegrateTo | ToSteadyState,
+        integrator: IntegratorType,
+    ) -> tuple[Checkpoint, pd.DataFrame]:
+        """Simulate through the op's pullback and record it."""
+        from mxlpy.adjoint_sensitivities import (  # noqa: PLC0415
+            steady_state_pullback,
+            time_course_pullback,
+        )
+
+        states = model.get_variable_names()
+        wrt = [*self.wrt, *(k for k in states if k not in self.wrt)]
+        if isinstance(op, ToSteadyState):
+            res = steady_state_pullback(
+                model, wrt, y0=dict(cp.variables), integrator=integrator
+            )
+        else:
+            times = np.asarray(op.t_eval if op.t_eval is not None else [op.t_end])
+            res = time_course_pullback(
+                model, times, wrt, y0=dict(cp.variables), integrator=integrator
+            )
+        todo(294, res, self.records)
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:
+        """Record where the run's output rows (cotangents) go."""
+        todo(294, OpRecord(op, cp, cp))
+
+
+###############################################################################
 # Executor
 ###############################################################################
 
@@ -317,6 +606,9 @@ class Executor:
         The base model; edits work on copies
     integrator
         Integrator of every scenario, or a function of the scenario giving it
+    carrier
+        What to carry besides values (#294): None (today: values only, the
+        same as `NoDerivatives`), forward sensitivities or adjoint records
 
     """
 
@@ -324,8 +616,17 @@ class Executor:
         self,
         model: DynamicModel,
         integrator: Callable[[Scenario], IntegratorType],
+        *,
+        carrier: DerivativeCarrier | None = None,
     ) -> None:
         """Run scenarios of `model`."""
+        if carrier is not None:
+            # #288 Phase 2a: `run` calls the carrier per op, `_integrate`
+            # delegates to `carrier.integrate`, and `_conditions._Run` folds in
+            # (`_conditions._execute_on_executor`). FIRST commit: the golden-
+            # equality test of every fit condition's residuals and forward S
+            # and of `analysis.execute` outputs, before vs after the merge
+            todo(294, carrier.mode)
         self.model = model
         self.integrator = integrator
         self._models: dict[Structure, DynamicModel] = {}

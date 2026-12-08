@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from mxlpy._planned import todo
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -104,6 +106,11 @@ def _free_locations(setting: Setting) -> list[tuple[str, _Location, Free]]:
             if isinstance(v, Free)
         )
     if setting.protocol is not None:
+        if any(isinstance(t, Free) for t in setting.protocol.index):
+            # #294 (Phase 3b): free step durations (`durations.<row>`); the
+            # optimiser sees durations (bounds >= 0, `min_spacing`), the
+            # boundaries are cumulative (`analysis._switch_times.boundaries`)
+            todo(294, list(setting.protocol.index))
         cells = setting.protocol.to_numpy(dtype=object)
         for j, column in enumerate(setting.protocol.columns):
             out.extend(

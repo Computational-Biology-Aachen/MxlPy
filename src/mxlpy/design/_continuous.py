@@ -109,7 +109,8 @@ def optimise(
     parameters (through every sample's predictions: shifted time grids, and
     `adjoint_sensitivities.time_course_pullback` per sample); candidates
     with a protocol (free cells or not), a scenario or condition-specific
-    parameters use finite differences. Stochastic criteria (`Eig`, `Pce`,
+    parameters use finite differences (exact op-tree gradients, incl. free
+    step durations, are planned in #294). Stochastic criteria (`Eig`, `Pce`,
     `Expected` with samples, ...) keep their draws while the free times
     move (keyed by the time's index), so the optimiser sees a smooth
     function of the design (sample-average approximation). The optimum of

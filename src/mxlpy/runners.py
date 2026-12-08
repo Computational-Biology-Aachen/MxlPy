@@ -56,11 +56,12 @@ from mxlpy.simulator import Simulator
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     import pandas as pd
 
-    from mxlpy.adjoint_sensitivities import Pullback
+    from mxlpy.adjoint_sensitivities import Pullback, ScenarioPullback
+    from mxlpy.analysis import Scenario
     from mxlpy.forward_sensitivities import ForwardMethod, ForwardSensitivities
     from mxlpy.integrators import IntegratorType
     from mxlpy.types import ArrayLike, DerivativeMethod
@@ -154,6 +155,18 @@ class SensitivityRunner[M](Protocol):
         columns: list[str] | None = None,
     ) -> Result[Pullback]:
         """A protocol time course and its vector-Jacobian products."""
+        ...
+
+    def scenario_pullback(
+        self,
+        model: M,
+        scenarios: Mapping[str, Scenario],
+        output_times: Mapping[str, ArrayLike | None],
+        wrt: list[str],
+        *,
+        columns: list[str] | None = None,
+    ) -> Result[ScenarioPullback]:
+        """Scenarios sharing `from` prefixes and their vector-Jacobian products (#294)."""
         ...
 
 
@@ -344,6 +357,29 @@ class _IntegratingRunner[
             integrator=self.integrator,
             method=self._protocol_method,
             displacement=self.displacement,
+        )
+
+    def scenario_pullback(
+        self,
+        model: Mi,
+        scenarios: Mapping[str, Scenario],
+        output_times: Mapping[str, ArrayLike | None],
+        wrt: list[str],
+        *,
+        columns: list[str] | None = None,
+    ) -> Result[ScenarioPullback]:
+        """Scenarios and their vector-Jacobian products, see `adjoint_sensitivities.scenario_pullback`."""
+        return adjoint_sensitivities.scenario_pullback(
+            model,
+            scenarios,
+            output_times,
+            wrt,
+            columns=columns,
+            integrator=self.integrator,
+            method=self.derivatives,
+            displacement=self.displacement,
+            tolerance=self.tolerance,
+            rel_norm=self.rel_norm,
         )
 
     @property

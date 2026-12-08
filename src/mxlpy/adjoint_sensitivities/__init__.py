@@ -7,7 +7,8 @@ w.r.t. the simulated values) and every requested parameter or variable
 initial value `θ`, i.e. the vector-Jacobian product of a simulation.
 
 `time_course_pullback` (and `protocol_time_course_pullback`,
-`steady_state_pullback`) simulate once and return a `Pullback`: its `simulated` values can be turned
+`steady_state_pullback`, and `scenario_pullback` for scenarios sharing `from`
+prefixes, planned #294) simulate once and return a `Pullback`: its `simulated` values can be turned
 into a loss first, and calling it with the loss's derivative returns the
 gradient, without simulating again (as `jax.vjp`). `time_course(model,
 cotangents, wrt)` does both in one call.
@@ -60,15 +61,18 @@ from ._core import (
     uses_adjoint,
 )
 from ._discrete import TapeTooLarge
+from ._tree import ScenarioPullback, scenario_pullback
 
 __all__ = [
     "ADJOINT_THRESHOLD",
     "PROTOCOL_ADJOINT_THRESHOLD",
     "AdjointSensitivities",
     "Pullback",
+    "ScenarioPullback",
     "TapeTooLarge",
     "protocol_time_course",
     "protocol_time_course_pullback",
+    "scenario_pullback",
     "steady_state",
     "steady_state_pullback",
     "time_course",

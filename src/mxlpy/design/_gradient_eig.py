@@ -29,7 +29,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit, log_ndtr
 
-from mxlpy.adjoint_sensitivities import time_course_pullback
+from mxlpy._planned import todo
+from mxlpy.adjoint_sensitivities import scenario_pullback, time_course_pullback
 from mxlpy.design._bayesian import (
     _LOG_2PI,
     _cell_log_density,
@@ -372,6 +373,10 @@ def _pce_gradient(
     a protocol, scenario or condition-specific parameters, steady states,
     or a simulation the pullback doesn't reproduce.
     """
+    if any(b.path.startswith("durations.") for b in blocks):
+        # #294 (Phase 3b): free step durations (switch times) only have the
+        # op-tree gradient; protocol / scenario candidates switch to it too
+        todo(294, _tree_pce_gradient(info, candidate, criterion, blocks))
     if any(b.path.startswith("protocol.") for b in blocks):
         return None
     if candidate.protocol is not None or candidate.scenario is not None:
@@ -512,6 +517,37 @@ def _pce_time_gradient(
             )
         out += np.sum(g_pred[s] * dy, axis=1)
     return out
+
+
+def _tree_pce_gradient(
+    info: CandidateInformation,
+    candidate: Candidate,
+    criterion: Pce,
+    blocks: list[_Block],
+) -> Array | None:
+    """`_pce_gradient` of protocol / scenario candidates through the op tree (#294).
+
+    Exact gradients instead of finite differences in `design.optimise`:
+    one `adjoint_sensitivities.scenario_pullback` per sample used, w.r.t. free
+    protocol cells (levels, Phase 3a), initial values / parameters and step
+    durations (switch times with their jump terms, Phase 3b, through the
+    cumulative boundaries `_switch_times.boundaries`). FIM criteria keep
+    finite differences of the criterion: their design gradient needs
+    second-order sensitivities. None if a simulation fails.
+    """
+    name = info._model_name(None)  # noqa: SLF001
+    draws = _pce_draws(criterion, info, Allocation.whole([candidate]))
+    model = cast("DynamicModel", info._models[name])  # noqa: SLF001
+    scenarios = {} if candidate.scenario is None else {name: candidate.scenario}
+    wrt = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
+    res = scenario_pullback(
+        model,
+        scenarios,
+        {name: _times(candidate)},
+        wrt,
+        columns=list(candidate.observables),
+    )
+    todo(294, draws, res)
 
 
 def _pullback_gradient(

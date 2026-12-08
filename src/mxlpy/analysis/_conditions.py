@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
+from mxlpy._planned import todo
 from mxlpy.analysis import _expr
 from mxlpy.analysis._model import Ids, evaluate_value
 from mxlpy.analysis._ops import (
@@ -37,14 +38,19 @@ from mxlpy.analysis._ops import (
     Edit,
     Emit,
     EmitState,
+    Executor,
+    ForwardCarrier,
     IntegrateTo,
     Pop,
     Push,
     Restart,
     SetValues,
     ToSteadyState,
+    TreeNode,
     _scenario_ops,
+    protocol_ops,
 )
+from mxlpy.analysis._spec import Scenario
 from mxlpy.forward_sensitivities._core import (
     ForwardSensitivities,
     _assemble,
@@ -65,8 +71,8 @@ from mxlpy.types import Result
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
 
-    from mxlpy.analysis._ops import Op
-    from mxlpy.analysis._spec import Scenario, Value
+    from mxlpy.analysis._ops import DerivativeCarrier, DerivativeMode, Op
+    from mxlpy.analysis._spec import Value
     from mxlpy.integrators.abstract import IntegratorType
     from mxlpy.types import Array, DynamicModel
 
@@ -76,6 +82,7 @@ __all__ = [
     "check_parameters",
     "output_window",
     "overridden",
+    "protocol_sensitivities",
     "sensitivities",
     "simulate",
     "start_offset",
@@ -240,6 +247,7 @@ def check_condition(
     fitted: set[str],
     *,
     label: str | None = None,
+    differentiable: bool = False,
 ) -> None:
     """Raise if a scenario condition sets, edits or reads a fitted name.
 
@@ -248,9 +256,36 @@ def check_condition(
     derivatives (`Condition` itself rejects stages and pure prefixes).
     Initial expressions may read them: their derivatives are carried.
     `label` names the owner in messages (default: the condition `name`).
+    With `differentiable` (planned, #294 Phase 3a) the rule is
+    `_relaxed_overlap`'s: expressions over fitted names are allowed.
     """
     who = f"Condition {name!r}" if label is None else label
+    if differentiable:
+        todo(294, _relaxed_overlap(who, s, model, fitted))
     _check_overlap(who, s, model, fitted, what="the fitted names {}", reads=True)
+
+
+def _constant_sets(s: Scenario) -> set[str]:
+    """Ids the chain sets to a constant (number), not to an expression."""
+    todo(294, s.chain())
+
+
+def _relaxed_overlap(
+    who: str, s: Scenario, model: DynamicModel, fitted: set[str]
+) -> None:
+    """The overlap rule of differentiable levels (#288 Phase 3a).
+
+    Scenario / protocol-step parameter values and `SetValues` values may be
+    expressions over fitted parameters (as PEtab v2 targetValue
+    expressions); their derivatives follow by the chain rule through ∂g/∂θ
+    (`_model.value_gradient`). A CONSTANT set over a fitted name stays an
+    error (θ would be silently dead), as do edits of fitted names; a fitted
+    name set by an expression reading fitted names (e.g. a scaling
+    `k = 2·param.k`) stays live and is allowed.
+    """
+    ids = Ids.of(model)
+    constants = {ids.id(k) for k in _constant_sets(s)}
+    todo(294, who, constants & {ids.id(k) for k in fitted}, _edit_names(s))
 
 
 def check_parameters(
@@ -595,7 +630,17 @@ class _Failed(Exception):
         self.cause = cause
 
 
-def _key(run: _Run, prefix: Scenario, wrt: list[str] | None) -> tuple[Any, ...]:
+def _key(
+    run: _Run,
+    prefix: Scenario,
+    wrt: list[str] | None,
+    *,
+    mode: DerivativeMode | None = None,
+) -> tuple[Any, ...]:
+    if mode is not None:
+        # #294: the key gains the derivative mode (none / forward / adjoint),
+        # as a prefix's cached end differs by what it carries
+        todo(294, mode)
     m = run.model
     return (
         id(prefix),
@@ -670,6 +715,53 @@ def _execute(
             {k: v for k, v in restore.items() if model.get_parameter_values()[k] != v}
         )
     return run
+
+
+def _execute_on_executor(
+    model: DynamicModel,
+    scenario: Scenario,
+    times: Array | None,
+    runner: Any,
+    carrier: DerivativeCarrier,
+) -> tuple[Simulation | None, DerivativeCarrier]:
+    """`_execute` on `_ops.Executor` with a derivative carrier (#288 Phase 2a).
+
+    Replaces `_Run` (its `_set` / `_augmented` / `_record` / `run` become
+    `ForwardCarrier`'s; `_plain` is `NoDerivatives`'), keeping the prefix
+    cache (`_PREFIXES`, keyed with the carrier's mode) and the parameter
+    restore of `_execute`. Behaviour-preserving: the first commit of 2a is a
+    golden-equality test of every existing fit condition's residuals and
+    forward S and of `analysis.execute` outputs, before vs after.
+    """
+    integrator = getattr(runner, "integrator", None) or DefaultIntegrator
+    executor = Executor(model, lambda _: integrator, carrier=carrier)
+    todo(294, executor, _ops(_retimed(scenario, times)))
+
+
+def protocol_sensitivities(
+    model: DynamicModel,
+    protocol: pd.DataFrame,
+    times: Array,
+    wrt: list[str],
+    runner: Any,
+) -> Result[ForwardSensitivities]:
+    """Forward sensitivities of a protocol time course over the op tree (#288 Phase 2c).
+
+    The protocol lowers to `SetValues` + `IntegrateTo` per step
+    (`_ops.protocol_ops`, a fresh IVP per step) and runs with a
+    `ForwardCarrier`. Lifts "protocol fits don't support forward
+    sensitivities yet" (`fit._gradient.GradientResidual._forward_problem`).
+    Raises for models with events (fits then use finite differences).
+    """
+    ops = protocol_ops(protocol, times)
+    setup = _setup(
+        model, list(wrt), _output_names(model), y0_from_model=True, displacement=1e-3
+    )
+    carrier = ForwardCarrier(setup=setup, wrt=list(wrt))
+    integrator = getattr(runner, "integrator", None) or DefaultIntegrator
+    node = TreeNode(Scenario(name="protocol"), [Restart(), *ops, Emit("protocol")])
+    executor = Executor(model, lambda _: integrator, carrier=carrier)
+    todo(294, executor.execute([node]), carrier.recorded)
 
 
 def simulate(

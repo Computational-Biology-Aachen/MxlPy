@@ -16,6 +16,7 @@ import pandas as pd
 
 from mxlpy import forward_sensitivities
 from mxlpy._computed_names import _assigned_parameters, _computed_from
+from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import _discrete, _native
 from mxlpy.forward_sensitivities._core import (
     _chain_factors,
@@ -1375,7 +1376,30 @@ def _build(
     integrator: IntegratorType,
     displacement: float,
     forward_method: ForwardMethod,
+    lowered: bool = False,
 ) -> Result[Pullback]:
+    if lowered and protocol is not None and method in _ADJOINTS:
+        # #288 Phase 2c: protocols lower onto the op tree for the generic
+        # adjoint; `_time_course_pullback` passes `lowered=not
+        # _native_fast_path(...)`, so Native parameter-step protocols keep the
+        # segmented discrete adjoint below until the Phase-1 C executor
+        from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
+            _protocol_tree_pullback,
+        )
+
+        todo(
+            294,
+            _protocol_tree_pullback(
+                model,
+                protocol,
+                times,
+                wrt,
+                columns=columns,
+                y0=y0,
+                integrator=integrator,
+                method=method,
+            ),
+        )
     if method == "discrete_adjoint":
         return _discrete_pullback(
             model,

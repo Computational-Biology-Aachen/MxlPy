@@ -253,6 +253,55 @@ shared_prefix_execution:
   providers:
     - analysis.execute
     - fit.Condition
+  requirers:
+    - adjoint_sensitivities.scenario_pullback
+    - fit._gradient._ScenarioTree
+
+# --- Op-tree derivatives (#294, #288 Phases 2-3) ---------------------------------------------------
+
+op_tree_derivatives:
+  description: One op semantics (`analysis._ops.Executor`) carrying no / forward / adjoint-recording derivatives through every op, protocols lowered onto ops
+  providers:
+    - analysis._ops.DerivativeCarrier
+    - analysis._ops.ForwardCarrier
+    - analysis._ops.AdjointRecorder
+    - analysis._ops.protocol_ops
+    - analysis._conditions.protocol_sensitivities
+  requirers:
+    - adjoint_sensitivities.scenario_pullback
+    - adjoint_sensitivities._tree._protocol_tree_pullback
+    - fit._gradient._ScenarioTree
+
+scenario_adjoint:
+  description: Adjoint as a transform over the op tree (per-op VJPs, tree pullback summing at `from` branch points), one backward pass per shared prefix
+  providers:
+    - adjoint_sensitivities.scenario_pullback
+    - adjoint_sensitivities.ScenarioPullback
+    - adjoint_sensitivities._tree._op_vjp
+    - adjoint_sensitivities._tree._tree_pullback
+    - runners.SensitivityRunner.scenario_pullback
+  requirers:
+    - fit._gradient._ScenarioTree
+    - design._gradient_eig._tree_pce_gradient
+
+differentiable_op_fields:
+  description: Scenario / protocol-step levels and SetValues values as expressions over fitted parameters, with their chain rule (∂g/∂θ)
+  providers:
+    - analysis._model.value_gradient
+    - analysis._conditions._relaxed_overlap
+  requirers:
+    - analysis._ops.ForwardCarrier
+    - adjoint_sensitivities._tree._set_values_vjp
+
+switch_time_sensitivities:
+  description: Derivatives w.r.t. step durations / switch times (jump terms, cumulative boundaries, `from`-offset shift)
+  providers:
+    - analysis._switch_times.forward_jump
+    - analysis._switch_times.adjoint_jump
+    - analysis._switch_times.boundaries
+    - analysis._switch_times.offset_derivatives
+  requirers:
+    - design._gradient_eig._tree_pce_gradient
 
 # --- Experimental design (planned) ------------------------------------------------------------------
 
