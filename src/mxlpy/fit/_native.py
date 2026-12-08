@@ -63,7 +63,9 @@ _WARNED: set[str] = set()
 
 _DP = ct.POINTER(ct.c_double)
 _IP = ct.POINTER(ct.c_int)
-_SOLVERS = {"Radau": 0, "LSODA": 3}
+_SOLVERS = {"Radau": 0, "LSODA": 3, "CVODE_BDF": 4, "CVODE_Adams": 5}
+# Sundials' methods as the compiled loop's CVODE (CVODES for the sensitivities)
+_SUNDIALS_METHODS = {"BDF": "CVODE_BDF", "Adams": "CVODE_Adams"}
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
 _TIME_COURSE, _STEADY_STATE = 0, 1
 _MAXFEV_CHUNK = 100
@@ -125,6 +127,15 @@ class _PriorRow:
     hi: float
     scale: float
     mult: float
+
+    @property
+    def hi_value(self) -> float:
+        """The upper bound of a hard box as a parameter value (untransformed)."""
+        if self.transform == 1:
+            return math.exp(self.hi)
+        if self.transform == 2:  # noqa: PLR2004
+            return 10**self.hi
+        return self.hi
 
     def contains(self, value: float) -> bool:
         """Whether `value` lies in the support: not outside a hard box, > 0 under a log."""
@@ -600,8 +611,12 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     "wasm". "auto" and other integrators take Native's order (`_pick_backend`:
     llvm, else wasm); none working raises `NativeUnsupported` (scipy fallback).
     A named backend that can't be used raises ImportError like Native does,
-    rather than silently fitting with another one.
+    rather than silently fitting with another one. `Sundials` fits with the
+    compiled CVODE of its method (BDF or Adams), with its tolerances.
     """
+    from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+        _is_sundials,
+    )
     from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
         _unwrap as unwrap_integrator,
     )
@@ -618,17 +633,47 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
             backend = _pick_backend()
         except ImportError as e:
             raise NativeUnsupported(str(e)) from e
-        _, keywords = unwrap_integrator(integrator)  # type: ignore[arg-type]
+        base, keywords = unwrap_integrator(integrator)  # type: ignore[arg-type]
         kwargs = cast(dict[str, Any], keywords)
+        defaults: Any = Native
+        if _is_sundials(cast(Any, base)):
+            defaults = base
+            method = kwargs.get("method", cast(Any, base).method)
+            kwargs = kwargs | {"method": _SUNDIALS_METHODS.get(method, method)}
 
         def get(name: str) -> Any:
-            return kwargs.get(name, getattr(Native, name))
+            return kwargs.get(name, getattr(defaults, name))
 
     method = get("method")
     if method not in _SOLVERS:
         msg = f"the compiled loop supports the methods {list(_SOLVERS)}, not {method!r}"
         raise NativeUnsupported(msg)
     return backend, _SOLVERS[method], float(get("rtol")), float(get("atol"))
+
+
+def _into_boxes(
+    parameters: dict[str, float], priors: list[_PriorRow], log: set[str]
+) -> dict[str, float]:
+    """The minimizer's parameters, moved by a few ULP into the hard boxes if needed.
+
+    lmder_bc ends exactly on a bound when it's active, in the compiled loop's
+    space (x = ln theta for log-fitted values). The round trip theta = exp(x),
+    p = log10(theta), theta = 10**p the residual makes can land a ULP outside
+    the box, where the box's pseudo-residual (and so the loss) is infinite.
+    """
+    out = dict(parameters)
+    for name in dict.fromkeys(r.name for r in priors if r.scale == 0):
+        rows = [r for r in priors if r.name == name]
+        p = out[name]
+        for _ in range(64):
+            value = 10**p if name in log else p
+            if all(r.contains(value) for r in rows):
+                break
+            # Outside means past a bound: step towards the other one
+            above = any(r.scale == 0 and value > r.hi_value for r in rows)
+            p = math.nextafter(p, -math.inf if above else math.inf)
+        out[name] = p
+    return out
 
 
 def _off_box_edges(
@@ -665,16 +710,22 @@ def least_squares(
 
     The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
     Integrates with the method and tolerances of the runner's `Native`
-    integrator (Radau or LSODA), or Native's defaults for other integrators.
+    integrator (Radau, LSODA, CVODE_BDF or CVODE_Adams), the CVODE of a
+    `Sundials` integrator's method, or Native's defaults for other integrators.
     Runs compiled on Native's llvm or wasm backend: the runner's if its `Native`
     names one, else the first that works (llvm, then wasm). A named backend that
     can't be used raises ImportError.
-    Priors run compiled as extra residual rows: Normal, LogNormal, SoftBounds,
-    Uniform and LogUniform, also with some of their parameters fixed and with a
-    weight. A start outside the support of a prior (outside a Uniform's or
-    LogUniform's bounds, or <= 0 under a LogNormal or log SoftBounds) is a
-    failed fit, and a fit ending on a Uniform's or LogUniform's bound warns
-    (Levenberg-Marquardt stops there when every step leaves the box).
+    Priors run compiled: Normal, LogNormal and SoftBounds as extra residual
+    rows, Uniform and LogUniform as bounds of the fitted (possibly log)
+    parameter (cminpack's `lmder_bc`, which never evaluates outside the box),
+    also with some of their parameters fixed and with a weight. A start
+    outside the support of a prior (outside a Uniform's or LogUniform's
+    bounds, or <= 0 under a LogNormal or log SoftBounds) is a failed fit (like
+    the scipy backend's, so a multi-start fit keeps its other starts), and a
+    fit ending on a Uniform's or LogUniform's bound warns.
+    The scipy backend keeps Uniform and LogUniform as pseudo-residual rows
+    (zero inside the box): at a MAP on a bound the two backends can stop at
+    slightly different points, the compiled loop exactly on the bound.
     Fits the compiled loop can't express fall back to the scipy backend with a
     one-time warning: models that don't lower or use arrays, events, a
     `postprocess_fn`, fitted initial values or initial values depending on
@@ -731,6 +782,7 @@ def least_squares(
         )
     # Back to the minimizer's (possibly log10) parameters
     parameters = {k: float(np.log10(v)) if k in log else v for k, v in fitted.items()}
+    parameters = _into_boxes(parameters, priors, log)
     # Through the tracker, so the callback sees the optimum
     loss = tracked_fn(parameters)
     if info not in _CONVERGED or not np.isfinite(loss):

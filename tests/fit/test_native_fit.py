@@ -273,14 +273,47 @@ def test_needs_default_residual_fn() -> None:
 def test_unsupported_integrator_method_falls_back(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from mxlpy.integrators import Scipy  # noqa: PLC0415
+
     res = _fit(
         caplog,
         data=_data(),
-        runner=KineticRunner(integrator=partial(Native, method="CVODE_BDF")),
+        runner=KineticRunner(integrator=partial(Scipy, method="BDF")),  # type: ignore[arg-type]
     )
     assert "instead of the compiled loop" in caplog.text
     for k, v in TRUE.items():
         assert res.best_pars[k] == pytest.approx(v, rel=1e-4)
+
+
+@pytest.mark.parametrize("method", ["CVODE_BDF", "CVODE_Adams"])
+def test_cvode_fits_match_radau(
+    caplog: pytest.LogCaptureFixture, backend: _Backend, method: str
+) -> None:
+    """The compiled CVODE (CVODES sensitivities) fits like Radau.
+
+    Error: relative difference of each fitted parameter. lmder stops at one of
+    two points 1.8e-6 apart on this problem, depending on the integration
+    error: Radau itself does at rtol 1e-10 and 1e-12 (llvm), so the bound is
+    lmder's stopping tolerance, not the solvers'.
+    """
+    kwargs = {"data": _noisy_data(), "loss_fn": fit.GaussianNll(0.02)}
+    tol = {"rtol": 1e-10, "atol": 1e-12}
+    radau = _fit(caplog, **kwargs, runner=_runner(method="Radau", **tol))
+    got = _fit(caplog, **kwargs, runner=_runner(method=method, **tol))
+    _assert_native(caplog, backend)
+    for k, v in radau.best_pars.items():
+        assert got.best_pars[k] == pytest.approx(v, rel=1e-5)
+
+
+def test_sundials_fits_with_the_compiled_cvode() -> None:
+    sundials = pytest.importorskip("mxlpy.integrators.int_sundials").Sundials
+    runner = KineticRunner(integrator=partial(sundials, rtol=1e-9, atol=1e-11))  # type: ignore[arg-type]
+    _, solver, rtol, atol = _native._solver_settings(runner)
+    assert (solver, rtol, atol) == (_native._SOLVERS["CVODE_BDF"], 1e-9, 1e-11)
+    adams = KineticRunner(integrator=partial(sundials, method="Adams"))  # type: ignore[arg-type]
+    _, solver, rtol, atol = _native._solver_settings(adams)
+    expected = (_native._SOLVERS["CVODE_Adams"], sundials.rtol, sundials.atol)
+    assert (solver, rtol, atol) == expected
 
 
 def test_steady_state_with_standard_scaling(
@@ -547,7 +580,7 @@ def test_map_inside_a_flat_prior_region(
     assert 0.2 <= native.best_pars["k1"] <= 0.9
 
 
-def test_binding_hard_box_ends_inside_with_a_warning(
+def test_binding_hard_box_ends_on_it_with_a_warning(
     caplog: pytest.LogCaptureFixture, backend: _Backend
 ) -> None:
     """True k1 = 0.5 lies above the box: every step out of it is rejected.
@@ -568,6 +601,51 @@ def test_binding_hard_box_ends_inside_with_a_warning(
     assert 0.1 <= res.best_pars["k1"] <= 0.4
     assert res.best_pars["k1"] == pytest.approx(0.4, rel=1e-5)
     assert "edge of the support of the prior of 'k1'" in caplog.text
+
+
+# 0.34 and 0.152: exp, log10 and 10** of the bound land a ULP above it
+@pytest.mark.parametrize("hi", [0.4, 0.34, 0.152])
+@pytest.mark.parametrize("transform", [None, "log"])
+def test_boundary_map_matches_scipy_with_bounds(
+    caplog: pytest.LogCaptureFixture,
+    backend: _Backend,
+    transform: str | None,
+    hi: float,
+) -> None:
+    """A MAP on a Uniform's bound: lmder_bc ends on it, like scipy's bounded trf.
+
+    Against `least_squares(method="trf", bounds=...)` at a tight tolerance.
+    Errors: relative, of the objective (1.8e-9 to 1.6e-8 measured: lmder's
+    ftol 1.49e-8 bounds the relative reduction per step, not the distance to
+    the optimum) and of each fitted parameter (k2 3.5e-5: the objective is
+    flat along it to ftol).
+    """
+    from mxlpy.distributions import Uniform  # noqa: PLC0415
+
+    data, nll = _noisy_data(), fit.GaussianNll(0.02)
+    p0 = {"k1": 0.12, "k2": 0.7}
+    native = _fit(
+        caplog,
+        data=data,
+        p0=p0,
+        prior={"k1": Uniform(0.1, hi)},
+        loss_fn=nll,
+        transform=transform,
+    )
+    _assert_native(caplog, backend)
+    assert native.best_pars["k1"] == pytest.approx(hi, rel=1e-15)
+    assert native.best_pars["k1"] <= hi
+    scipy = fit.time_course(
+        _model(),
+        p0=p0,
+        data=data,
+        loss_fn=nll,
+        bounds={"k1": (0.1, hi)},
+        minimizer=fit.LeastSquaresMinimizer(method="trf", tol=1e-12),
+    ).unwrap_or_err()
+    assert native.loss + native.penalty == pytest.approx(scipy.loss, rel=1e-7)
+    for k, v in scipy.best_pars.items():
+        assert native.best_pars[k] == pytest.approx(v, rel=1e-4)
 
 
 @pytest.mark.parametrize("transform", [None, "log"])
