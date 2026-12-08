@@ -157,4 +157,5 @@ efms.to_frame()                 # EFMs x reactions; efms.reversible flags all-re
 efms.involving("v_uptake", "v_export")      # EFMResult with all listed reactions non-zero
 efms.max_yield(product="v_export", substrate="v_uptake")  # max product/substrate over EFMs
 
+structural.conservation_laws(model)  # laws x variables, integer; rows named by the eliminated variable
 ```

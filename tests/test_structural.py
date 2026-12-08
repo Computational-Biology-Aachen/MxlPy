@@ -1,6 +1,6 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Tests for mxlpy.structural (elementary flux modes)."""
+"""Tests for mxlpy.structural (elementary flux modes, conservation laws)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import sympy
 from mxlpy import KineticModelBuilder, fns, structural
 from mxlpy.dsl import from_dsl
 from mxlpy.structural import _efms
+from mxlpy.symbolic import analytical_steady_state
 from mxlpy.types import Derived
 
 ###############################################################################
@@ -363,6 +364,8 @@ def test_unknown_names() -> None:
         structural.elementary_flux_modes(_branch(), exclude=["x"])
     with pytest.raises(ValueError, match="Unknown names in `external`"):
         structural.elementary_flux_modes(_branch(), external=["x"])
+    with pytest.raises(ValueError, match="Unknown names"):
+        structural.conservation_laws(_branch(), external=["x"])
 
 
 def test_dynamic_stoichiometry_refused() -> None:
@@ -374,6 +377,8 @@ def test_dynamic_stoichiometry_refused() -> None:
     )
     with pytest.raises(ValueError, match=r"\['v'\] depend on variables"):
         structural.elementary_flux_modes(model)
+    with pytest.raises(ValueError, match="depend on variables"):
+        structural.conservation_laws(model)
 
 
 def test_parameter_stoichiometry_accepted() -> None:
@@ -397,6 +402,8 @@ def test_hidden_states_refused() -> None:
     model.add_hidden_states("aug", n_hidden=2, targets=["v1"], mechanism="additive")
     with pytest.raises(ValueError, match="variable terms"):
         structural.elementary_flux_modes(model)
+    with pytest.raises(ValueError, match="variable terms"):
+        structural.conservation_laws(model)
 
 
 @pytest.mark.parametrize("bad", [1e-15, math.inf])
@@ -433,3 +440,65 @@ def test_float_exactness_guard() -> None:
     )
     with pytest.raises(ValueError, match="2\\*\\*53"):
         structural.elementary_flux_modes(model)
+
+
+###############################################################################
+# Conservation laws
+###############################################################################
+
+
+def _two_moieties() -> KineticModelBuilder:
+    return _model(
+        {
+            "v1": {"A": -1, "B": 1},
+            "v2": {"B": -1, "A": 1},
+            "v3": {"C": -1, "D": 1},
+        },
+        variables=["A", "B", "C", "D"],
+    )
+
+
+def test_conservation_laws_match_analytical_steady_state() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"k1": 1.0, "k2": 2.0, "k3": 1.0, "k4": 3.0})
+        .add_variables({"A": 1.0, "B": 2.0, "C": 1.0, "D": 1.0})
+        .add_reaction(
+            "v1", fns.mass_action_1s, args=["A", "k1"], stoichiometry={"A": -1, "B": 1}
+        )
+        .add_reaction(
+            "v2", fns.mass_action_1s, args=["B", "k2"], stoichiometry={"B": -1, "A": 1}
+        )
+        .add_reaction(
+            "v3", fns.mass_action_1s, args=["C", "k3"], stoichiometry={"C": -1, "D": 1}
+        )
+        .add_reaction(
+            "v4", fns.mass_action_1s, args=["D", "k4"], stoichiometry={"D": -1, "C": 1}
+        )
+    )
+    laws = structural.conservation_laws(model)
+    res = analytical_steady_state(model)
+    assert {
+        f"{k}_tot": {v: int(c) for v, c in row.items() if c}
+        for k, row in laws.iterrows()
+    } == res.conserved
+
+
+def test_conservation_laws_integer_and_untouched() -> None:
+    model = _model({"v": {"A": -2, "B": 1}}, variables=["A", "B", "X"])
+    laws = structural.conservation_laws(model)
+    assert laws.to_dict("index") == {
+        "B": {"A": 1, "B": 2, "X": 0},
+        "X": {"A": 0, "B": 0, "X": 1},
+    }
+    assert laws.dtypes.eq("int64").all()
+
+
+def test_conservation_laws_external() -> None:
+    laws = structural.conservation_laws(_two_moieties(), external=["D"])
+    assert laws.to_dict("index") == {"B": {"A": 1, "B": 1, "C": 0}}
+
+
+def test_conservation_laws_none() -> None:
+    laws = structural.conservation_laws(_branch())
+    assert laws.shape == (0, 3)

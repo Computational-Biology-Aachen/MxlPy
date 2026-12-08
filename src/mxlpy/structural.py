@@ -2,11 +2,13 @@
 
 """Structural analysis of a model's stoichiometry.
 
-Elementary flux modes (EFMs) depend only on the stoichiometric matrix `N`
-(and on which reactions are reversible), not on the rate laws.
+Elementary flux modes (EFMs) and mass-conservation relations depend only on
+the stoichiometric matrix `N` (and on which reactions are reversible), not on
+the rate laws.
 
 Main Functions:
     elementary_flux_modes: Enumerate the EFMs (exact double description)
+    conservation_laws: Integer basis of the mass-conservation relations
 
 Mathematical Background:
     An EFM is a steady-state flux vector (`N · v = 0`, `v_i ≥ 0` for every
@@ -16,11 +18,15 @@ Mathematical Background:
     every minimal pathway and futile cycle of the network, and the maximal
     yield of a product over the flux cone is attained at an EFM.
 
+    A conservation relation is a row vector `g` with `g · N = 0`: the
+    weighted sum `g · x` of the variables is constant in time.
+
 Examples
 --------
     >>> from mxlpy import structural
     >>> efms = structural.elementary_flux_modes(model, reversible=["v_pgi"])
     >>> efms.involving("v_uptake").max_yield("v_export", "v_uptake")
+    >>> structural.conservation_laws(model)
 
 """
 
@@ -36,12 +42,16 @@ from typing import TYPE_CHECKING, overload
 
 import numpy as np
 import pandas as pd
+import sympy
+
+from mxlpy.symbolic._steady_state import _conservation_basis
 
 if TYPE_CHECKING:
     from mxlpy._kinetic_builder import KineticModelBuilder
 
 __all__ = [
     "EFMResult",
+    "conservation_laws",
     "elementary_flux_modes",
 ]
 
@@ -275,6 +285,60 @@ def elementary_flux_modes(
             [all(net.columns[j] in rev for j, x in enumerate(v) if x) for v in modes],
             dtype=bool,
         ),
+    )
+
+
+def conservation_laws(
+    model: KineticModelBuilder,
+    *,
+    external: Sequence[str] = (),
+) -> pd.DataFrame:
+    """Integer basis of the mass-conservation relations (left null space of N).
+
+    Every row `g` satisfies `g · N = 0`, so `g · x` stays constant. Each law
+    is named by the variable it eliminates: its last variable in model
+    order, which no other law contains (the same basis
+    `symbolic.analytical_steady_state` uses). A variable no flux touches is
+    its own single-variable law.
+
+    Parameters
+    ----------
+    model
+        Model whose stoichiometry is analysed
+    external
+        Boundary variables left out (rows dropped)
+
+    Returns
+    -------
+    pd.DataFrame
+        Laws x variables, primitive integer coefficients
+
+    Raises
+    ------
+    ValueError
+        For stoichiometries depending on variables, variable terms,
+        coefficients that aren't ratios of integers or unknown names.
+
+    Examples
+    --------
+        >>> conservation_laws(model)
+               ATP  ADP
+        ADP      1    1
+
+    """
+    net = _network(model, external)
+    n = sympy.Matrix(
+        [[sympy.Rational(x.numerator, x.denominator) for x in row] for row in net.rows]
+    )
+    if not net.columns:
+        n = sympy.zeros(len(net.variables), 0)
+    laws = _conservation_basis(n)
+    return pd.DataFrame(
+        np.array([row for _, row in laws], dtype=np.int64).reshape(
+            len(laws), len(net.variables)
+        ),
+        index=[net.variables[pivot] for pivot, _ in laws],
+        columns=net.variables,
     )
 
 

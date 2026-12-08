@@ -591,6 +591,26 @@ def _integer_row(row: Sequence[sympy.Rational]) -> list[int]:
     return [c // gcd for c in ints]
 
 
+def _conservation_basis(n: sympy.Matrix) -> list[tuple[int, list[int]]]:
+    """Integer basis of the left null space of the numeric stoichiometry `n`.
+
+    Returns `(eliminated, coefficients)` per law: the rref is taken with the
+    species reversed, so every law eliminates its last species (row index of
+    `n`), which no other law contains. Coefficients are primitive integers.
+    """
+    basis = n.T.nullspace()
+    if not basis:
+        return []
+    laws = sympy.Matrix.hstack(*basis).T[:, ::-1]
+    reduced, pivots = laws.rref()
+    reduced = reduced[:, ::-1]
+    n_species = n.rows
+    return [
+        (n_species - 1 - pivot, _integer_row(list(reduced.row(i))))
+        for i, pivot in enumerate(pivots)
+    ]
+
+
 def _auto_laws(s: _Setup, species: list[str]) -> _Laws:
     n = _stoichiometry(s, species)
     if n.free_symbols:
@@ -599,20 +619,11 @@ def _auto_laws(s: _Setup, species: list[str]) -> _Laws:
             "conservation laws can't be detected; pass `conserved=`"
         )
         raise ValueError(msg)
-    basis = n.T.nullspace()
-    if not basis:
-        return _Laws(conserved={}, eliminated=[])
-    # rref with the species reversed: every law eliminates its last species in
-    # model order, which no other law contains
-    laws = sympy.Matrix.hstack(*basis).T[:, ::-1]
-    reduced, pivots = laws.rref()
-    reduced = reduced[:, ::-1]
     taken = set(s.model.ids)
     conserved: dict[str, dict[str, int]] = {}
     eliminated: list[str] = []
-    for i, pivot in enumerate(pivots):
-        row = _integer_row(list(reduced.row(i)))
-        elim = species[len(species) - 1 - pivot]
+    for pivot, row in _conservation_basis(n):
+        elim = species[pivot]
         name = _unique_name(f"{elim}_tot", taken)
         taken.add(name)
         conserved[name] = {k: c for k, c in zip(species, row, strict=True) if c}
