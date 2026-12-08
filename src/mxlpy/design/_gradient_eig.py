@@ -20,10 +20,11 @@ simulation for free times).
 from __future__ import annotations
 
 import math
+import re
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -31,10 +32,13 @@ from scipy.special import expit, log_ndtr
 
 from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import (
+    AdjointSensitivities,
+    Pullback,
     protocol_time_course_pullback,
     scenario_pullback,
     time_course_pullback,
 )
+from mxlpy.analysis._model import Ids
 from mxlpy.design._bayesian import (
     _LOG_2PI,
     _cell_log_density,
@@ -77,7 +81,6 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
-    from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import Requirement
     from mxlpy.design._information import CandidateInformation
@@ -374,8 +377,8 @@ def _pce_gradient(
     censoring boundary itself is ignored). dŷ/dt of free times are central
     differences on shifted grids (as `_time_gradient`), free initial values
     / parameters a `time_course_pullback` per sample used (protocol and
-    scenario candidates: `_tree_pce_gradient`). None (the caller then takes
-    finite differences) for free protocol cells, condition-specific
+    scenario candidates, and free protocol cells: `_tree_pce_gradient`).
+    None (the caller then takes finite differences) for condition-specific
     parameters, steady states, or a simulation the pullback doesn't
     reproduce.
     """
@@ -383,8 +386,6 @@ def _pce_gradient(
         # #294 (Phase 3b): free step durations (switch times) only have the
         # op-tree gradient; protocol / scenario candidates switch to it too
         todo(294, _tree_pce_gradient(info, candidate, criterion, blocks))
-    if any(b.path.startswith("protocol.") for b in blocks):
-        return None
     if candidate.local:
         return None
     if candidate.protocol is not None or candidate.scenario is not None:
@@ -404,30 +405,115 @@ def _time_course_pullback(
     )
 
 
+_CELL = re.compile(r"(?P<column>.+)\[(?P<row>\d+)\]")
+
+
+def _cell_parameter(cell: str) -> str:
+    """The stand-in parameter of the free protocol cell `<column>[<row>]`."""
+    match = cast("re.Match[str]", _CELL.fullmatch(cell))
+    return f"_protocol_cell_{match['column']}_{match['row']}"
+
+
+def _free_cells(blocks: list[_Block]) -> list[str]:
+    """The free protocol cells among `blocks`, as `<column>[<row>]`."""
+    return [
+        b.path.removeprefix("protocol.")
+        for b in blocks
+        if b.path.startswith("protocol.")
+    ]
+
+
+# (structure, cells) -> the model with the cells' stand-in parameters, so the
+# per-sample copies of one candidate share their compiled derivatives
+_CELL_MODELS: dict[tuple[str, tuple[str, ...]], DynamicModel] = {}
+
+
+def _with_cell_parameters(
+    base: DynamicModel, candidate: Candidate, cells: list[str]
+) -> DynamicModel:
+    """`base` with a stand-in parameter per free protocol cell, at the cell's value.
+
+    The cells are differentiated as levels reading their stand-ins (#288
+    Phase 3a), see `_tree_pullback`.
+    """
+    protocol = cast("pd.DataFrame", candidate.protocol)
+    grid = protocol.to_numpy(dtype=float)
+    values = {}
+    for cell in cells:
+        match = cast("re.Match[str]", _CELL.fullmatch(cell))
+        column = cast("int", protocol.columns.get_loc(match["column"]))
+        values[_cell_parameter(cell)] = float(grid[int(match["row"]), column])
+    key = (cast(Any, base)._structure.key, tuple(cells))  # noqa: SLF001
+    if (model := _CELL_MODELS.get(key)) is None:
+        model = deepcopy(base)
+        model.add_parameters(values)
+        _CELL_MODELS[key] = model
+    model.update_parameters({**base.get_parameter_values(), **values})
+    return model
+
+
 def _tree_pullback(
     model: DynamicModel, candidate: Candidate, names: list[str]
 ) -> Result[Pullback]:
-    """A protocol's or scenario's pullback, both lowered onto the op tree."""
+    """A protocol's or scenario's pullback, both lowered onto the op tree.
+
+    Free protocol cells (`<column>[<row>]` among `names`) read their
+    stand-in parameters (`_with_cell_parameters`), whose gradients are the
+    cells'.
+    """
     times = _times(candidate)
     columns = list(candidate.observables)
-    if candidate.scenario is None:
-        return protocol_time_course_pullback(
+    if candidate.scenario is not None:
+        res = scenario_pullback(
             model,
-            cast("pd.DataFrame", candidate.protocol),
-            times,
+            {candidate.name: candidate.scenario},
+            {candidate.name: times},
             names,
             columns=columns,
         )
-    res = scenario_pullback(
+        if isinstance(tree := res.value, Exception):
+            return Result(tree)
+        return Result(tree.leaf(candidate.name))
+    protocol = cast("pd.DataFrame", candidate.protocol)
+    stand_ins = {n: _cell_parameter(n) for n in names if _CELL.fullmatch(n)}
+    if stand_ins:
+        grid = protocol.to_numpy(dtype=object).copy()
+        ids = Ids.of(model)
+        for cell, parameter in stand_ins.items():
+            match = cast("re.Match[str]", _CELL.fullmatch(cell))
+            column = cast("int", protocol.columns.get_loc(match["column"]))
+            grid[int(match["row"]), column] = {
+                "type": "Name",
+                "value": f"param.{ids.id(parameter)}",
+            }
+        protocol = pd.DataFrame(grid, index=protocol.index, columns=protocol.columns)
+    res = protocol_time_course_pullback(
         model,
-        {candidate.name: candidate.scenario},
-        {candidate.name: times},
-        names,
+        protocol,
+        times,
+        [stand_ins.get(n, n) for n in names],
         columns=columns,
     )
-    if isinstance(tree := res.value, Exception):
-        return Result(tree)
-    return Result(tree.leaf(candidate.name))
+    if not stand_ins or isinstance(inner := res.value, Exception):
+        return res
+    back = {v: k for k, v in stand_ins.items()}
+
+    def backward(
+        cotangents: pd.DataFrame | pd.Series,
+    ) -> Result[AdjointSensitivities]:
+        out = inner(cotangents)
+        if isinstance(val := out.value, Exception):
+            return out
+        return Result(replace(val, gradient=val.gradient.rename(index=back)))
+
+    return Result(
+        Pullback(
+            simulated=inner.simulated,
+            wrt=list(names),
+            method=inner.method,
+            _backward=backward,
+        )
+    )
 
 
 def _pce_terms(
@@ -436,8 +522,13 @@ def _pce_terms(
     criterion: Pce,
     blocks: list[_Block],
     pullback_of: _SamplePullback,
+    *,
+    base: DynamicModel | None = None,
 ) -> Array | None:
-    """`_pce_gradient` with the per-sample pullbacks `pullback_of`."""
+    """`_pce_gradient` with the per-sample pullbacks `pullback_of`.
+
+    In copies of `base` (default: the information's model).
+    """
     times = _times(candidate)
     if not times.size:
         return None
@@ -457,7 +548,14 @@ def _pce_terms(
     by_name: dict[str, float] = {}
     if names:
         found = _pullback_gradient(
-            info, name, candidate, g_pred, used, names=names, pullback_of=pullback_of
+            info,
+            name,
+            candidate,
+            g_pred,
+            used,
+            names=names,
+            pullback_of=pullback_of,
+            base=base,
         )
         if found is None:
             return None
@@ -585,14 +683,20 @@ def _tree_pce_gradient(
     """`_pce_gradient` of protocol / scenario candidates through the op tree (#294).
 
     Exact gradients instead of finite differences in `design.optimise`:
-    one `adjoint_sensitivities.scenario_pullback` per sample used, w.r.t. free
-    protocol cells (levels, Phase 3a), initial values / parameters and step
+    one protocol / scenario pullback per sample used (`_tree_pullback`),
+    w.r.t. free protocol cells (levels through stand-in parameters, Phase
+    3a), initial values / parameters and step
     durations (switch times with their jump terms, Phase 3b, through the
     cumulative boundaries `_switch_times.boundaries`). FIM criteria keep
     finite differences of the criterion: their design gradient needs
     second-order sensitivities. None if a simulation fails.
     """
-    return _pce_terms(info, candidate, criterion, blocks, _tree_pullback)
+    base = None
+    if cells := _free_cells(blocks):
+        name = info._model_name(None)  # noqa: SLF001
+        model = cast("DynamicModel", info._models[name])  # noqa: SLF001
+        base = _with_cell_parameters(model, candidate, cells)
+    return _pce_terms(info, candidate, criterion, blocks, _tree_pullback, base=base)
 
 
 def _pullback_gradient(
@@ -604,6 +708,7 @@ def _pullback_gradient(
     *,
     names: list[str],
     pullback_of: _SamplePullback,
+    base: DynamicModel | None = None,
 ) -> dict[str, float] | None:
     """Σ_s pullback_s(g_pred[s]) w.r.t. the free initial values / parameters `names`.
 
@@ -613,7 +718,8 @@ def _pullback_gradient(
     """
     observables = list(candidate.observables)
     samples = info.parameters(name)
-    base = cast("DynamicModel", info._models[name])  # noqa: SLF001
+    if base is None:
+        base = cast("DynamicModel", info._models[name])  # noqa: SLF001
     total = dict.fromkeys(names, 0.0)
     for s in used:
         model = _model_at(base, samples.iloc[int(s)].to_dict(), candidate)

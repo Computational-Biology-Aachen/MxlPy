@@ -222,7 +222,9 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
     step's end belongs to that step (left limit), as in `Simulator` and
     `adjoint_sensitivities._core._segments`; zero-length steps and steps
     after the last time point are left out, and the first step outputs
-    t = 0 if it is a time point.
+    t = 0 if it is a time point. Cells may be expressions (`Value` nodes,
+    e.g. over fitted parameters, #288 Phase 3a); `Simulator` takes numbers
+    only.
     `Simulator.simulate_protocol_time_course` itself is unchanged. The Native
     segmented discrete adjoint (`_discrete.forward(segments=...)`) stays a
     recognised fast path for pure parameter-step protocols
@@ -247,7 +249,12 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
         after = grid >= t_start if t_start == 0 else grid > t_start
         points = grid[after & (grid <= t_end)]
         ops += [
-            SetValues(parameters={str(k): float(v) for k, v in row.items()}),
+            SetValues(
+                parameters={
+                    str(k): v if isinstance(v, dict) else float(v)
+                    for k, v in row.items()
+                }
+            ),
             IntegrateTo(float(t_end), t_eval=tuple(float(t) for t in points)),
         ]
         t_start = float(t_end)
@@ -568,7 +575,10 @@ class ForwardCarrier:
 
     `SetValues`: a variable set by a value gets the gradient of its
     expression (`_model.value_gradient`), with `initialise` the initial
-    values' chain (`_chain_factors`); `IntegrateTo`: the augmented system
+    values' chain (`_chain_factors`); a parameter set by a value (compiled
+    for by `_setup(also=)`) gets it as its chain row d p / d wrt from then
+    on, so levels may be expressions over fitted parameters (#288 Phase 3a),
+    and a constant cuts p's dependence on them; `IntegrateTo`: the augmented system
     from the carried (x, S) (`_resume`, compiled by Native where possible),
     each op a fresh IVP from the carried state at the op's start on its
     run's clock; `ToSteadyState`: the implicit function theorem with the
@@ -606,6 +616,8 @@ class ForwardCarrier:
     _segments: list[tuple[pd.DataFrame, dict[str, pd.DataFrame]]] = field(
         default_factory=list, repr=False
     )
+    # chain rows of the parameters set so far, d p / d wrt
+    _set_rows: dict[str, Array] = field(default_factory=dict, repr=False)
 
     def set_values(
         self,
@@ -623,20 +635,39 @@ class ForwardCarrier:
         from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
 
         s = self.s
+        ids = Ids.of(model)
+        compiled = self.setup.compiled_wrt
+        # read before the op, as the variables' rows
+        incoming = s if s is not None else self.setup.s0
+        rows = {
+            name: self._row(v, before, incoming, ids)
+            for k, v in op.parameters.items()
+            if (name := ids.name(k)) in compiled
+        }
+        chain: Array | None = None
         if op.initialise:
             _, chain, s0 = _chain_factors(
                 model, self.wrt, y0_from_model=True, displacement=1e-3
             )
-            self.setup = replace(self.setup, chain=chain)
+            self._set_rows = {}
             s = s0
         elif op.parameters and self._moves_assignments(model, op):
             # initial assignments of parameters read the values set
             _, chain, _ = _chain_factors(
                 model, self.wrt, y0_from_model=False, displacement=1e-3
             )
-            self.setup = replace(self.setup, chain=chain)
+        if chain is not None or rows:
+            self._set_rows |= rows
+            full = np.zeros_like(self.setup.chain)
+            if chain is None:
+                full[:] = self.setup.chain
+            else:
+                # parameters compiled for besides the chain's (`_setup(also=)`)
+                full[: len(chain)] = chain
+            for name, row in self._set_rows.items():
+                full[compiled.index(name)] = row
+            self.setup = replace(self.setup, chain=full)
         if s is not None and op.variables:
-            ids = Ids.of(model)
             names = self.setup.var_names
             rows = {
                 names.index(ids.name(k)): self._row(v, before, s, ids)

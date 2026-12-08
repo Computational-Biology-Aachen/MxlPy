@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import todo
 from mxlpy.analysis import _expr
 from mxlpy.analysis._model import Ids
 from mxlpy.analysis._ops import (
@@ -57,7 +56,7 @@ from mxlpy.simulation import Simulation
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from mxlpy.analysis._ops import Checkpoint, DerivativeCarrier, DerivativeMode, Op
     from mxlpy.analysis._spec import Value
@@ -115,17 +114,38 @@ def start_offset(s: Scenario) -> float:
     return 0.0 if s.from_ is None else _end_offset(s.from_)
 
 
+def _sets(s: Scenario) -> Iterator[tuple[str, Value, bool]]:
+    """(id, value, whether it's an initial value) of every set of the chain.
+
+    Its own parameters and initial values, `pre` runs' and protocol steps'.
+    """
+    for c in s.chain():
+        for k, v in c.parameters.items():
+            yield k, v, False
+        for k, v in c.initial.items():
+            yield k, v, True
+        for pre in c.pre:
+            for k, v in pre.get("set", {}).items():
+                yield k, v, False
+            for step in pre.get("steps", []):
+                for k, v in step["set"].items():
+                    yield k, v, False
+        if c.simulate is not None and c.simulate.get("kind") == "protocol":
+            for step in c.simulate["steps"]:
+                for k, v in step["set"].items():
+                    yield k, v, False
+
+
 def _set_names(s: Scenario) -> set[str]:
     """Names any op of the chain sets."""
-    out: set[str] = set()
-    for c in s.chain():
-        out |= set(c.parameters) | set(c.initial)
-        for pre in c.pre:
-            out |= set(pre.get("set", {}))
-            out |= {k for step in pre.get("steps", []) for k in step["set"]}
-        if c.simulate is not None and c.simulate.get("kind") == "protocol":
-            out |= {k for step in c.simulate["steps"] for k in step["set"]}
-    return out
+    return {k for k, _, _ in _sets(s)}
+
+
+def _set_parameters(s: Scenario, model: DynamicModel) -> list[str]:
+    """Model parameters the chain of `s` sets (by constants or expressions)."""
+    ids = Ids.of(model)
+    parameters = set(model.get_parameter_names())
+    return sorted(n for k in _set_names(s) if (n := ids.name(k)) in parameters)
 
 
 def _edit_names(s: Scenario) -> set[str]:
@@ -158,15 +178,7 @@ def _refs(values: Iterable[Value]) -> set[str]:
 
 def _parameter_values(s: Scenario) -> list[Value]:
     """Every parameter value the chain sets: its own, `pre` runs' and protocol steps'."""
-    out: list[Value] = []
-    for c in s.chain():
-        out += list(c.parameters.values())
-        for pre in c.pre:
-            out += list(pre.get("set", {}).values())
-            out += [v for step in pre.get("steps", []) for v in step["set"].values()]
-        if c.simulate is not None and c.simulate.get("kind") == "protocol":
-            out += [v for step in c.simulate["steps"] for v in step["set"].values()]
-    return out
+    return [v for _, v, initial in _sets(s) if not initial]
 
 
 def _parameter_refs(s: Scenario) -> set[str]:
@@ -246,18 +258,22 @@ def check_condition(
     derivatives (`Condition` itself rejects stages and pure prefixes).
     Initial expressions may read them: their derivatives are carried.
     `label` names the owner in messages (default: the condition `name`).
-    With `differentiable` (planned, #294 Phase 3a) the rule is
-    `_relaxed_overlap`'s: expressions over fitted names are allowed.
+    With `differentiable` (derivatives through the op tree, #288 Phase 3a)
+    the rule is `_relaxed_overlap`'s: expressions over fitted names are
+    allowed.
     """
     who = f"Condition {name!r}" if label is None else label
     if differentiable:
-        todo(294, _relaxed_overlap(who, s, model, fitted))
+        _relaxed_overlap(who, s, model, fitted)
+        return
     _check_overlap(who, s, model, fitted, what="the fitted names {}", reads=True)
 
 
 def _constant_sets(s: Scenario) -> set[str]:
-    """Ids the chain sets to a constant (number), not to an expression."""
-    todo(294, s.chain())
+    """Ids the chain sets to a constant: a number or an expression reading no names."""
+    return {
+        k for k, v, _ in _sets(s) if isinstance(v, (int, float)) or not _expr.names(v)
+    }
 
 
 def _relaxed_overlap(
@@ -274,8 +290,13 @@ def _relaxed_overlap(
     `k = 2·param.k`) stays live and is allowed.
     """
     ids = Ids.of(model)
-    constants = {ids.id(k) for k in _constant_sets(s)}
-    todo(294, who, constants & {ids.id(k) for k in fitted}, _edit_names(s))
+    given = {ids.id(k) for k in fitted}
+    if both := sorted(given & {ids.id(k) for k in _constant_sets(s)}):
+        msg = f"{who}: its scenario sets the fitted names {both} to constants"
+        raise ValueError(msg)
+    if both := sorted(given & {ids.id(k) for k in _edit_names(s)}):
+        msg = f"{who}: its scenario's edits change the fitted names {both}"
+        raise ValueError(msg)
 
 
 def check_parameters(
@@ -363,20 +384,32 @@ def _key(
     )
 
 
-def _snapshot(carrier: DerivativeCarrier) -> tuple[Array, Array] | None:
-    """What a carrier hands on from a prefix besides the checkpoint."""
+def _snapshot(
+    carrier: DerivativeCarrier,
+) -> tuple[Array, dict[str, Array]] | None:
+    """What a carrier hands on from a prefix besides the checkpoint.
+
+    The chain rows by parameter, as conditions continuing from the prefix
+    compile their derivatives for their own set parameters too.
+    """
     if isinstance(carrier, ForwardCarrier):
         assert carrier.s is not None  # noqa: S101
-        return carrier.s, carrier.setup.chain
+        setup = carrier.setup
+        return carrier.s, dict(zip(setup.compiled_wrt, setup.chain, strict=True))
     return None
 
 
 def _resume_from(
-    carrier: DerivativeCarrier, snapshot: tuple[Array, Array] | None
+    carrier: DerivativeCarrier, snapshot: tuple[Array, dict[str, Array]] | None
 ) -> None:
     if isinstance(carrier, ForwardCarrier) and snapshot is not None:
-        carrier.s = snapshot[0]
-        carrier.setup = replace(carrier.setup, chain=snapshot[1])
+        s, rows = snapshot
+        setup = carrier.setup
+        chain = np.array(
+            [rows.get(k, np.zeros(len(carrier.wrt))) for k in setup.compiled_wrt]
+        ).reshape(setup.chain.shape)
+        carrier.s = s
+        carrier.setup = replace(setup, chain=chain)
 
 
 def _execute_on_executor(
@@ -486,6 +519,7 @@ def protocol_sensitivities(
         _output_names(model),
         y0_from_model=y0 is None,
         displacement=1e-3,
+        also=[k for k in protocol.columns if k in model.get_parameter_names()],
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt))
     integrator = getattr(runner, "integrator", None) or DefaultIntegrator
@@ -553,7 +587,12 @@ def sensitivities(
         msg = "the model has events"
         raise ValueError(msg)
     setup = _setup(
-        model, list(wrt), _output_names(model), y0_from_model=True, displacement=1e-3
+        model,
+        list(wrt),
+        _output_names(model),
+        y0_from_model=True,
+        displacement=1e-3,
+        also=_set_parameters(scenario, model),
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt), **_runner_steady_state(runner))
     try:

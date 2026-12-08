@@ -594,12 +594,17 @@ def _native_fast_path(
 ) -> bool:
     """Whether a protocol takes the Native segmented discrete adjoint.
 
-    Pure parameter-step protocols (no state sets, no expression durations)
+    Pure numeric parameter-step protocols (no state sets, no expressions)
     with a Native integrator: `_discrete.forward(segments=...)`, one C call,
     one tape. Deleted once the Phase-1 C executor runs the op tree.
     """
     parameters = set(model.get_parameter_names())
-    return _discrete.supports(integrator) and set(protocol.columns) <= parameters
+    numeric = all(pd.api.types.is_numeric_dtype(dtype) for dtype in protocol.dtypes)
+    return (
+        _discrete.supports(integrator)
+        and numeric
+        and set(protocol.columns) <= parameters
+    )
 
 
 def _protocol_tree_pullback(

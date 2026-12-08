@@ -318,13 +318,42 @@ def test_pce_gradient_of_tree_candidates_matches_finite_differences(
     assert np.max(np.abs(g - out)) / np.max(np.abs(out)) < 1e-3, (g, out)
 
 
-def test_pce_gradient_falls_back_for_protocol_cells() -> None:
-    samples = _cloud(20, mean=0.7)
-    c = design.Candidate(name="c", observables=["x"], times=[1.0])
-    info = _info(_decay(), samples, [c])
-    blocks = _blocks(_template())
-    fake = [*blocks, blocks[-1].__class__("protocol.k[0]", blocks[-1].free, "linear")]
-    assert ge._pce_gradient(info, c, design.Pce(seed=1), fake) is None
+def test_pce_gradient_of_free_protocol_cells_matches_finite_differences() -> None:
+    """Free levels are differentiated through stand-in parameters (#288 Phase 3a)."""
+    samples = _cloud(30, mean=0.7)
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    template = design.Candidate(
+        name="tpl",
+        observables=["x"],
+        times=[0.5, 1.5, 3.0, 4.5],
+        protocol=pd.DataFrame(
+            {"kin": [design.Free(0.8, bounds=(0.1, 2.0)), 0.1]},
+            index=pd.Index(pd.to_timedelta([1.0, 5.0], unit="s"), name="Time"),
+        ),
+    )
+    values = _start_values(template)
+    criterion = design.Pce(n_outer=30, n_contrastive=11, seed=6)
+    fixed = _with_values(template, values)
+    info = _info(_inflow(), samples, [fixed], noise=noise)
+    blocks = _blocks(template)
+    assert [b.path for b in blocks] == ["protocol.kin[0]"]
+    g = ge._pce_gradient(info, fixed, criterion, blocks)
+    assert g is not None
+    # FD steps of 1e-4 hit the solver's noise (2e-3 relative), 1e-5 converge
+    h = 1e-5 * max(abs(values[0]), 1.0)
+    f = [
+        _score(
+            criterion,
+            _inflow(),
+            samples,
+            _with_values(template, values + d),
+            noise=noise,
+        )[0]
+        for d in (h, -h)
+    ]
+    fd = (f[0] - f[1]) / (2 * h)
+    # |g - fd| / |fd|
+    assert abs(g[0] - fd) / abs(fd) < 1e-4, (g, fd)
 
 
 def test_optimise_with_pce_rescores_out_of_sample() -> None:

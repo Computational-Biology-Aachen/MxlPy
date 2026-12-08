@@ -380,7 +380,13 @@ def fisher_information(
         sources |= {k: v for k, v in part.local.items() if v in values}
         fitted = {k: values[v] for k, v in sources.items()}
         if part.scenario is not None:
-            check_condition(part.name, part.scenario, m, set(fitted))  # type: ignore[arg-type]
+            check_condition(
+                part.name,
+                part.scenario,
+                m,  # type: ignore[arg-type]
+                set(fitted),
+                differentiable=True,
+            )
         part_p, part_v = _split_p0(m, fitted)
         settings = _Settings(
             model=m,

@@ -435,26 +435,92 @@ def test_scenario_edits_of_condition_parameters_are_rejected() -> None:
         _problem({"c": cond}, {"k_in": 1.0})
 
 
-def test_protocol_step_reading_a_fitted_name_is_rejected() -> None:
-    """Its derivative isn't carried through the parameter it sets."""
-    sc = _with(
+def _steps_reading(value: Any) -> analysis.Scenario:
+    """A protocol from `dark` whose second step sets s_in to `value`."""
+    return _with(
         steps_read={
+            "from": "dark",
             "simulate": {
                 "kind": "protocol",
                 "steps": [
-                    {
-                        "duration": 1,
-                        "set": {"s_in": {"type": "Name", "value": "param.k_out"}},
-                    }
+                    {"duration": 1, "set": {"s_in": 2.0}},
+                    {"duration": 2, "set": {"s_in": value}},
                 ],
-            }
+            },
         }
     )["steps_read"]
-    data = _values(_scenarios()["steps"], [0.5, 1.0]).loc[[0.5, 1.0]]
-    cond = fit.Condition(data, scenario=sc)
+
+
+SCALED_K_OUT = {
+    "type": "Mul",
+    "children": [
+        {"type": "Num", "value": 3},
+        {"type": "Name", "value": "param.k_out"},
+    ],
+}
+
+
+@pytest.mark.parametrize("derivatives", ["forward", "adjoint"])
+def test_protocol_step_reading_a_fitted_name_is_differentiated(
+    derivatives: str,
+) -> None:
+    """Levels may be expressions over fitted names (#288 Phase 3a)."""
+    from mxlpy.fit._gradient import GradientResidual  # noqa: PLC0415
+    from mxlpy.fit.abstract import _Settings  # noqa: PLC0415
+    from mxlpy.fit.residuals import scenario_residual  # noqa: PLC0415
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    sc = _steps_reading(SCALED_K_OUT)
+    times = [0.5, 1.0, 2.0, 3.0]
+    start = {"k_in": 1.4, "k_out": 0.7}
+    settings = _Settings(
+        model=_model(),
+        data=_values(sc, times).loc[times],
+        y0=None,
+        p_names=list(start),
+        v_names=[],
+        runner=KineticRunner(derivatives=derivatives),  # type: ignore[arg-type]
+        loss_fn=fit.mean_squared,
+        standard_scale=False,
+        scenario=sc,
+    )
+    residual = GradientResidual(scenario_residual, settings)
+    # max |g - fd| / max |fd|, of the loss gradient
+    assert _rel(residual.gradient(start), _loss_fd(residual, start)) < 1e-5
+    if derivatives == "forward":
+        assert residual.forward
+        jac = residual.prediction_jacobian(start)
+        fd = residual._finite_difference(start)
+        # max |J - fd| / max |fd|, of the prediction Jacobian
+        assert _rel(jac, fd) < 1e-4
+
+
+def test_constant_set_of_a_fitted_name_is_rejected() -> None:
+    """A constant would silently cut the fitted name's derivative."""
+    sc = _with(
+        pinned={
+            "from": "dark",
+            "parameters": {"k_out": 0.4},
+            "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+        }
+    )["pinned"]
+    cond = fit.Condition(_values(sc, TIMES), scenario=sc)
     problem = _problem({"c": cond}, dict(TRUE))
-    with pytest.raises(ValueError, match="computes parameter values from the fitted"):
+    with pytest.raises(ValueError, match=r"sets the fitted names .* to constants"):
         problem.fit(problem.model, {}, dict(TRUE))
+    # a fitted name set by an expression over itself stays live
+    scaled = _with(
+        scaled={
+            "from": "dark",
+            "parameters": {"k_out": SCALED_K_OUT},
+            "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+        }
+    )["scaled"]
+    from mxlpy.analysis._conditions import check_condition  # noqa: PLC0415
+
+    check_condition("c", scaled, _model(), set(TRUE), differentiable=True)
+    with pytest.raises(ValueError, match="sets the fitted names"):
+        check_condition("c", scaled, _model(), set(TRUE))
 
 
 @pytest.mark.parametrize(

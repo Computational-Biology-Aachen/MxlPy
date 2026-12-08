@@ -31,7 +31,7 @@ from mxlpy.symbolic.jacobian import (
 from mxlpy.types import InitialAssignment, Result
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from numpy.typing import NDArray
 
@@ -332,11 +332,20 @@ def _setup(
     *,
     y0_from_model: bool,
     displacement: float,
+    also: Sequence[str] = (),
 ) -> _Setup:
-    """Compile the derivatives and the constant chain-rule factors."""
+    """Compile the derivatives and the constant chain-rule factors.
+
+    `also` are parameters the derivatives are compiled for in addition, with
+    zero chain rows: those an op tree sets, whose rows `ForwardCarrier`
+    replaces by the derivatives of their values.
+    """
     compiled_wrt, chain, s0 = _chain_factors(
         model, wrt, y0_from_model=y0_from_model, displacement=displacement
     )
+    if extra := [k for k in dict.fromkeys(also) if k not in compiled_wrt]:
+        compiled_wrt = [*compiled_wrt, *extra]
+        chain = np.vstack([chain, np.zeros((len(extra), chain.shape[1]))])
     compiled = compile_derivatives(model, wrt=compiled_wrt, outputs=outputs)
     return _Setup(
         derivs=_Derivatives(model, compiled),

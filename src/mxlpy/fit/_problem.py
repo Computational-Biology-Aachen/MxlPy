@@ -487,7 +487,13 @@ class _Problem:
                 m.update_addressable(local_fixed)
             src = self._sources(part, names)
             if part.scenario is not None:
-                check_condition(part.name, part.scenario, m, set(src))  # type: ignore[arg-type]
+                check_condition(
+                    part.name,
+                    part.scenario,
+                    m,  # type: ignore[arg-type]
+                    set(src),
+                    differentiable=True,
+                )
             sources.append(src)
             out.append(
                 _settings_for(
@@ -768,6 +774,7 @@ class _Problem:
                 model,  # type: ignore[arg-type]
                 set(sources),
                 label=f"The prediction of {prediction.target!r}",
+                differentiable=True,
             )
         fn, settings = _settings_for(
             model,

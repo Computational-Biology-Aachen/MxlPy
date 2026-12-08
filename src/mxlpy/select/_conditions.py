@@ -837,7 +837,13 @@ def _part_settings(
     names = [k for k in [*p_names, *v_names] if k not in skip]
     names += [k for k, v in part.local.items() if v in p0]
     if part.scenario is not None:
-        check_condition(part.name, part.scenario, m, set(names))  # type: ignore[arg-type]
+        check_condition(
+            part.name,
+            part.scenario,
+            m,  # type: ignore[arg-type]
+            set(names),
+            differentiable=True,
+        )
     _, settings = _settings_for(
         m,
         part.data,
