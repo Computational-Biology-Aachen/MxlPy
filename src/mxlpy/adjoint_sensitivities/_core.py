@@ -238,6 +238,12 @@ def _merge(grid: Array, new: Array) -> Array:
     out = np.unique(np.concatenate([grid, new]))
     # Drop nodes the integrators can't distinguish
     keep = np.concatenate([[True], np.diff(out) > 1e-12 * max(1.0, abs(out[-1]))])
+    if not keep[-1]:
+        # Start and end are a solve's exact time points: drop the end's
+        # neighbour instead (e.g. a forward node 3e-16 before the end)
+        previous = int(np.flatnonzero(keep[:-1])[-1])
+        keep[-1] = True
+        keep[previous] = previous == 0
     return out[keep]
 
 

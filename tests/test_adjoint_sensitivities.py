@@ -1099,3 +1099,21 @@ def test_compiled_continuous_pullback_keeps_its_parameter_values() -> None:
     assert abs(after["k"] - before["k"]) <= 1e-12 * abs(exact)
     assert abs(before["k"] - exact) <= 1e-5 * abs(exact)
     assert m.get_parameter_values()["k"] == 3.0
+
+
+def test_continuous_adjoint_with_a_node_next_to_a_time_point() -> None:
+    """A forward grid node within 1e-12 of a time point doesn't drop the point."""
+    m = (
+        KineticModelBuilder()
+        .add_parameters({"k": 0.7})
+        .add_variables({"x": 2.0})
+        .add_reaction("v", fns.mass_action_1s, args=["k", "x"], stoichiometry={"x": -1})
+    )
+    # 4.4 - 2.5: the uniform forward nodes include 1.9000000000000001
+    times = [4.4 - 2.5, 2.0]
+    pullback = adjoint_sensitivities.time_course_pullback(
+        m, times, ["k"], method="continuous_adjoint"
+    ).unwrap_or_err()
+    out = pullback(pd.DataFrame({"x": [1.0, 1.0]}, index=times)).unwrap_or_err()
+    exact = -sum(2 * t * np.exp(-0.7 * t) for t in times)
+    assert abs(out.gradient["k"] - exact) <= 1e-5 * abs(exact)
