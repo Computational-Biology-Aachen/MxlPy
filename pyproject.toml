@@ -93,7 +93,7 @@ lab = ["starlette>=0.46", "uvicorn>=0.34"]
 # else `native` gets the WASM backend, which runs the same solvers. Keep in sync
 # with _LLVM_PLATFORMS in src/mxlpy/integrators/_native/backends.py.
 native = [
-    "mxlpy-native>=0.8.0; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
+    "mxlpy-native>=0.10.0; (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64'))",
     "wasmtime>=30; (sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')) and (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'win32' or (platform_machine != 'AMD64' and platform_machine != 'ARM64'))",
 ]
 native-wasm = ["wasmtime>=30"]
@@ -254,8 +254,3 @@ mxlpy = { workspace = true }
 # resolves plain `torch>=2.5.1` however the installer normally would
 # (the CUDA build on Linux, unless the end user configures otherwise).
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
-# Unreleased mxlpy-native (solver ABI 8: CVODES sensitivities, lmder_bc fits), built from
-# source by `uv sync` here and in CI until 0.10.0 is on PyPI. Bump the rev (and re-lock)
-# with every mxlpy-native change; at the release drop this line and require
-# mxlpy-native>=0.10.0 in the `native` extra. Like the torch line, not published metadata.
-mxlpy-native = { git = "https://github.com/Computational-Biology-Aachen/mxlpy-native", rev = "771da753ab952f2325eb3f675842ace1d075ab89" }
