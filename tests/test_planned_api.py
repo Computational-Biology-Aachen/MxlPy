@@ -19,7 +19,6 @@ import pytest
 
 from mxlpy import (
     Model,
-    adjoint_sensitivities,
     design,
     distributions,
     fit,
@@ -31,15 +30,9 @@ from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities._tree import OpVjp, _op_vjp
 from mxlpy.analysis._switch_times import adjoint_jump, boundaries
 from mxlpy.design._candidate import _times
-from mxlpy.fit._gradient import GradientResidual, _ScenarioTree, _shared_roots
-from mxlpy.runners import KineticRunner
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
-    from mxlpy.analysis import Scenario
     from mxlpy.analysis._ops import OpRecord
-    from mxlpy.types import Array
 
 
 def test_todo_and_planned_markers() -> None:
@@ -227,23 +220,6 @@ def _flow_continuous(model: Model, candidate: design.Candidate) -> design.Policy
     )
 
 
-def _flow_294_scenario_pullback(
-    model: Model,
-    scenarios: Mapping[str, Scenario],
-    times: Mapping[str, Array | None],
-) -> adjoint_sensitivities.AdjointSensitivities:
-    pullback = adjoint_sensitivities.scenario_pullback(
-        model, scenarios, times, ["k"], method="discrete_adjoint"
-    ).unwrap_or_err()
-    via_runner = KineticRunner().scenario_pullback(model, scenarios, times, ["k"])
-    _ = via_runner.unwrap_or_err().simulated
-    # e.g. d (sum of squares) / d values, per scenario
-    cotangents = {name: 2 * values for name, values in pullback.simulated.items()}
-    one: adjoint_sensitivities.Pullback = pullback.leaf(next(iter(scenarios)))
-    _ = one(pd.DataFrame()).unwrap_or_err().gradient
-    return pullback(cotangents).unwrap_or_err()
-
-
 def _flow_294_op_vjp_chain(records: list[OpRecord], points: pd.DataFrame) -> pd.Series:
     """Backwards over a node's records: each op's start adjoint is the next one's end."""
     after = OpVjp(lam=pd.Series({"x": 0.0}), theta=pd.Series({"k": 0.0}))
@@ -253,12 +229,3 @@ def _flow_294_op_vjp_chain(records: list[OpRecord], points: pd.DataFrame) -> pd.
     taus, dtau = boundaries(durations, 0.0)
     d_tau = adjoint_jump(after.lam.to_numpy(), np.eye(1), np.ones(1), np.zeros(1))
     return after.theta + float(d_tau * dtau[-1].sum() + taus[-1])
-
-
-def _flow_294_fit_grouping(
-    parts: list[GradientResidual], updates: dict[str, float]
-) -> Array:
-    gradient = np.zeros(len(updates))
-    for group in _shared_roots(parts):
-        gradient += _ScenarioTree([parts[i] for i in group]).gradient(updates)
-    return gradient

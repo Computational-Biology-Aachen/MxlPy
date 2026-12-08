@@ -232,6 +232,92 @@ def test_pce_gradient_censored_is_finite_with_fd_sign() -> None:
     assert (np.sign(g[big]) == np.sign(fd[big])).all(), (g, fd)
 
 
+def _inflow() -> KineticModelBuilder:
+    """dx/dt = kin + kl - k x, kin / kl set by protocols / scenarios."""
+    return (
+        _decay()
+        .add_parameters({"kin": 0.2, "kl": 0.0})
+        .add_reaction("vin", _rate, args=["kin"], stoichiometry={"x": 1})
+        .add_reaction("vl", _rate, args=["kl"], stoichiometry={"x": 1})
+    )
+
+
+def _tree_candidate(kind: str) -> design.Candidate:
+    from mxlpy import analysis  # noqa: PLC0415
+
+    if kind == "protocol":
+        return _template(
+            protocol=pd.DataFrame(
+                {"kin": [0.8, 0.1]},
+                index=pd.Index(pd.to_timedelta([1.0, 5.0], unit="s"), name="Time"),
+            )
+        )
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "dark": {"pre": [{"kind": "steadyState"}]},
+                        "lit": {
+                            "from": "dark",
+                            "parameters": {"kl": 0.6},
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 5.0]},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    # the free inflow moves the steady-state prefix too (x = kin / k)
+    return design.Candidate(
+        name="tpl",
+        observables=["x"],
+        times=design.Free([0.5, 1.5], bounds=(0.0, 5.0)),
+        parameters={"kin": design.Free(0.4, bounds=(0.1, 1.0))},
+        min_spacing=0.1,
+        scenario=a.scenarios["lit"],
+    )
+
+
+@pytest.mark.parametrize("kind", ["protocol", "scenario"])
+def test_pce_gradient_of_tree_candidates_matches_finite_differences(
+    kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Protocol / scenario candidates take their pullbacks through the op tree."""
+    calls: list[str] = []
+    original = ge._tree_pullback
+
+    def spy(*args: Any) -> Any:
+        calls.append(kind)
+        return original(*args)
+
+    monkeypatch.setattr(ge, "_tree_pullback", spy)
+    samples = _cloud(30, mean=0.7)
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    template = _tree_candidate(kind)
+    values = _start_values(template)
+    criterion = design.Pce(n_outer=30, n_contrastive=11, seed=6)
+    fixed = _with_values(template, values)
+    info = _info(_inflow(), samples, [fixed], noise=noise)
+    g = ge._pce_gradient(info, fixed, criterion, _blocks(template))
+    assert g is not None
+    assert calls
+    out = np.zeros(len(values))
+    for i in range(len(values)):
+        h = 1e-4 * max(abs(values[i]), 1.0)
+        f = []
+        for sign in (1, -1):
+            v = values.copy()
+            v[i] += sign * h
+            c = _with_values(template, v)
+            f.append(_score(criterion, _inflow(), samples, c, noise=noise)[0])
+        out[i] = (f[0] - f[1]) / (2 * h)
+    # max |g - fd| / max |fd|
+    assert np.max(np.abs(g - out)) / np.max(np.abs(out)) < 1e-3, (g, out)
+
+
 def test_pce_gradient_falls_back_for_protocol_cells() -> None:
     samples = _cloud(20, mean=0.7)
     c = design.Candidate(name="c", observables=["x"], times=[1.0])

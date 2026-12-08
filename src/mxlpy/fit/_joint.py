@@ -18,7 +18,13 @@ from loky import ProcessPoolExecutor
 
 from mxlpy.distributions import Prior
 from mxlpy.fit import losses
-from mxlpy.fit._gradient import GradientResidual, Transform, transformed
+from mxlpy.fit._gradient import (
+    GradientResidual,
+    Transform,
+    _ScenarioTree,
+    _shared_roots,
+    transformed,
+)
 from mxlpy.fit.abstract import (
     FitResidual,
     FitSettings,
@@ -88,6 +94,9 @@ class _JointGradient:
     theirs, each w.r.t. the parameters of its own model. The residual vector
     stacks the parts' vectors scaled by sqrt(c), c their `squares_factor`, so
     its sum of squares / 2 is the loss, which needs sum-of-squares losses.
+    Scenario conditions sharing the root of their `from` chain take their
+    losses and gradient from one tree pullback (`_ScenarioTree`) if all of
+    them use pullbacks.
     """
 
     def __init__(
@@ -106,11 +115,57 @@ class _JointGradient:
             for part in parts
         ]
         self.columns = [[names.index(k) for k in n] for n in self.names]
+        self.trees = self._trees(parts)
+
+    @staticmethod
+    def _trees(
+        parts: Sequence[GradientResidual],
+    ) -> list[tuple[list[int], _ScenarioTree]]:
+        """Scenario parts sharing the root of their `from` chain, as trees."""
+        return [
+            (group, _ScenarioTree([parts[i] for i in group]))
+            for group in _shared_roots(parts)
+            if len(group) > 1
+        ]
+
+    def _shared(
+        self, updates: dict[str, float]
+    ) -> list[tuple[list[int], _ScenarioTree, list[dict[str, float]], Array]]:
+        """The trees all of whose parts use pullbacks.
+
+        With the parts' updates and the map of the tree's (merged) names to
+        the joint updates. A group whose parts read a name from different
+        joint names (condition-specific parameters) or with different values
+        can't share a simulation and uses its parts' own gradients.
+        """
+        out = []
+        for group, tree in self.trees:
+            subs = [self._sub(i, updates) for i in group]
+            if not tree.uses_pullback(subs):
+                continue
+            rows: dict[str, Array] = {}
+            values: dict[str, float] = {}
+            consistent = True
+            for i, sub in zip(group, subs, strict=True):
+                pulled = self._pull(i, updates, np.eye(len(sub)))
+                for row, (k, v) in zip(pulled, sub.items(), strict=True):
+                    if k in rows and (
+                        values[k] != v or not np.array_equal(rows[k], row)
+                    ):
+                        consistent = False
+                    rows.setdefault(k, row)
+                    values.setdefault(k, v)
+            if consistent:
+                merged = _ScenarioTree.merged(subs)
+                out.append((group, tree, subs, np.vstack([rows[k] for k in merged])))
+        return out
 
     def __call__(self, updates: dict[str, float]) -> float:
         # Parts whose gradients come from pullbacks evaluate their loss on the
         # same simulation, so the joint loss agrees with the joint gradient
         subs = [self._sub(i, updates) for i in range(len(self.parts))]
+        for _, tree, tree_subs, _ in self._shared(updates):
+            tree.prepare(tree_subs)
         if all(
             part.uses_pullback(sub) for part, sub in zip(self.parts, subs, strict=True)
         ):
@@ -136,8 +191,13 @@ class _JointGradient:
 
     def gradient(self, updates: dict[str, float]) -> Array:
         out = np.zeros(len(updates))
+        shared = self._shared(updates)
+        done = {i for group, *_ in shared for i in group}
+        for _, tree, subs, rows in shared:
+            out += tree.gradient(subs) @ rows
         for i, part in enumerate(self.parts):
-            out += self._pull(i, updates, part.gradient(self._sub(i, updates)))
+            if i not in done:
+                out += self._pull(i, updates, part.gradient(self._sub(i, updates)))
         return out
 
     def _factors(self) -> list[float]:

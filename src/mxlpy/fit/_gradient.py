@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities import uses_adjoint
 from mxlpy.fit import losses
 from mxlpy.fit.losses import GaussianNll, _bind_noise, as_noise
@@ -32,6 +31,7 @@ from mxlpy.fit.residuals import (
     time_course_residual,
 )
 from mxlpy.simulation import _align_time, _simulation_times
+from mxlpy.types import Result
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -220,10 +220,6 @@ class GradientResidual:
             return "the runner doesn't provide sensitivities"
         if getattr(s.runner, "derivatives", None) == "finite_difference":
             return "the runner uses finite differences"
-        if self.kind == "protocol_time_course":
-            # Lifted by #294 (Phase 2c) once `_forward`'s protocol branch
-            # (`_conditions.protocol_sensitivities`) is implemented
-            return "protocol fits don't support forward sensitivities yet"
         if self.kind == "scenario" and getattr(s.model, "_events", None):
             return "the model has events"
         if s.postprocess_fn is not None:
@@ -267,11 +263,7 @@ class GradientResidual:
         if pullback and self._uses_adjoint(len(updates)):
             self._pullback = self._pullback_of(updates)
             if (pb := self._pullback) is not None:
-                if self.kind == "steady_state":
-                    return cast(pd.Series, pb.simulated).loc[self.names]
-                return _align_time(cast(pd.DataFrame, pb.simulated), s.data.index).loc[
-                    :, self.names
-                ]
+                return self._from_pullback(pb)
             if not self._adjoint_failed:
                 # The simulation failed
                 return None
@@ -299,6 +291,19 @@ class GradientResidual:
         if self._steady:
             return prediction.iloc[-1].loc[self.names]
         return _align_time(prediction, s.data.index).loc[:, self.names]
+
+    def _from_pullback(self, pullback: Pullback) -> pd.DataFrame | pd.Series:
+        """The prediction of a pullback's simulation."""
+        simulated = pullback.simulated
+        if isinstance(simulated, pd.Series):
+            return simulated.loc[self.names]
+        return _align_time(simulated, self.settings.data.index).loc[:, self.names]
+
+    def _adopt(self, updates: dict[str, float], pullback: Pullback) -> None:
+        """Use `pullback` (e.g. a leaf of a shared tree) as the prediction at `updates`."""
+        self._pullback = pullback
+        self._prediction = self._from_pullback(pullback)
+        self._key, self._with_pullback = tuple(updates.items()), True
 
     def _pred_vector(self, prediction: pd.DataFrame | pd.Series | None) -> Array:
         """The compared entries of the (scaled) prediction, all `nan` if it failed."""
@@ -499,10 +504,7 @@ class GradientResidual:
     def _uses_adjoint(self, n_wrt: int) -> bool:
         """Whether loss gradients come from the runner's adjoints."""
         s = self.settings
-        if self.kind == "scenario":
-            # #294 (Phase 2d): scenario conditions take the runner's
-            # `scenario_pullback`, grouped by shared root (`_ScenarioTree`),
-            # once it is implemented; until then forward sensitivities
+        if self.kind == "scenario" and not self._scenario_pullback_fits():
             return False
         if (
             self._adjoint_failed
@@ -522,9 +524,18 @@ class GradientResidual:
                 cast(Any, s.model),
                 n_wrt,
                 getattr(s.runner, "integrator", None),
-                protocol=self.kind == "protocol_time_course",
+                protocol=self.kind in ("protocol_time_course", "scenario"),
             )
         )
+
+    def _scenario_pullback_fits(self) -> bool:
+        """Whether a scenario's pullback simulates what the data compares to.
+
+        Steady-state data needs a steady-state scenario (whose pullback
+        simulates a Series), time-course data any other; a mismatch (e.g. the
+        last point of a time course compared to a Series) keeps sensitivities.
+        """
+        return cast("Scenario", self.settings.scenario).steady_state == self._steady
 
     def _cotangents(
         self, d_pred: Array, valid: NDArray[np.bool_]
@@ -564,17 +575,17 @@ class GradientResidual:
         try:
             if self.kind == "scenario":
                 scenario = cast("Scenario", s.scenario)
-                todo(
-                    294,
-                    runner.scenario_pullback(
-                        s.model,
-                        {scenario.name: scenario},
-                        {scenario.name: self._times()},
-                        wrt,
-                        columns=self.names,
-                    ),
+                tree = runner.scenario_pullback(
+                    s.model,
+                    {scenario.name: scenario},
+                    {scenario.name: self._times()},
+                    wrt,
+                    columns=self.names,
                 )
-            if self.kind == "steady_state":
+                if isinstance(val := tree.value, Exception):
+                    return None
+                res = Result(val.leaf(scenario.name))
+            elif self.kind == "steady_state":
                 res = runner.steady_state_pullback(s.model, wrt, columns=self.names)
             else:
                 times = _simulation_times(s.data.index)
@@ -633,15 +644,12 @@ class GradientResidual:
             elif self.kind == "protocol_time_course":
                 from mxlpy.analysis import _conditions  # noqa: PLC0415
 
-                todo(
-                    294,
-                    _conditions.protocol_sensitivities(
-                        s.model,
-                        cast("pd.DataFrame", s.protocol),
-                        _simulation_times(s.data.index),
-                        wrt,
-                        runner,
-                    ),
+                res = _conditions.protocol_sensitivities(
+                    s.model,
+                    cast("pd.DataFrame", s.protocol),
+                    _simulation_times(s.data.index),
+                    wrt,
+                    runner,
                 )
             else:
                 res = runner.time_course_sensitivities(
@@ -691,58 +699,167 @@ def _shared_roots(parts: Sequence[GradientResidual]) -> list[list[int]]:
     """Indices of the scenario parts grouped by the root of their `from` chain.
 
     Conditions continuing from the same root (same prefix scenario object,
-    same model structure and values) share one op tree; every other part is
-    a group of its own.
+    model structure and runner) share one op tree; every other part is a
+    group of its own. Their models are copies, whose values `_ScenarioTree`
+    compares at each point.
     """
-    roots = [
-        None if p.settings.scenario is None else p.settings.scenario.chain()[0]
-        for p in parts
-    ]
-    todo(294, roots)
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for i, p in enumerate(parts):
+        s = p.settings
+        key: tuple[Any, ...] = (
+            (None, i)
+            if p.kind != "scenario" or s.scenario is None
+            else (
+                id(s.scenario.chain()[0]),
+                cast(Any, s.model)._structure,  # noqa: SLF001
+                id(s.runner),
+            )
+        )
+        groups.setdefault(key, []).append(i)
+    return list(groups.values())
 
 
-@planned(294)
+def _model_values(model: Any) -> tuple[Any, ...]:
+    """What a simulation of a model copy depends on besides its structure."""
+    return (
+        tuple(sorted(model.get_addressable_values().items())),
+        tuple(sorted(model.get_initial_conditions().items())),
+    )
+
+
 class _ScenarioTree:
     """The loss gradient of scenario conditions sharing a root, by one tree pullback.
 
-    `_JointGradient.gradient` (and a single scenario fit) hands each group of
-    `_shared_roots` to it: ONE `scenario_pullback` over the group's
-    scenarios, called with every part's cotangents (`_cotangents`), so a
-    shared prefix has one backward pass (summing exact: its pullback is
-    linear). Parts keep their own loss, noise and scaling; the loss is
-    evaluated on `ScenarioPullback.simulated` (consistent with the gradient).
-    Dispatch as `GradientResidual._uses_adjoint` (LM / Jacobian fits keep
-    forward sensitivities). Consumers of `prediction_jacobian` (`identify`,
-    `design`) get forward S through the unified executor instead of finite
-    differences for protocols (Phase 2c).
+    `_JointGradient` hands each group of `_shared_roots` with several parts
+    to it: ONE `scenario_pullback` over the group's scenarios, called with
+    every part's cotangents (`_cotangents`), so a shared prefix has one
+    backward pass (summing is exact: the pullback is linear). Parts keep
+    their own loss, noise and scaling; each part adopts its leaf of the
+    tree (`ScenarioPullback.leaf`), so its loss is evaluated on the
+    simulation the gradient differentiates. Used only when every part uses
+    pullbacks (`GradientResidual.uses_pullback`), as LM / Jacobian fits keep
+    forward sensitivities.
+
+    Every method takes the parts' own updates (`subs`, one per part, as the
+    joint residual gives them); the gradient is w.r.t. their union
+    (`merged`). The parts' models are copies: the tree simulates the first
+    one, if all of them carry the same values at `subs` (condition-specific
+    parameter values don't share a simulation), else the parts simulate
+    and differentiate on their own.
 
     Parameters
     ----------
     parts
-        The group's residuals (all `kind == "scenario"`, same runner)
+        The group's residuals (all `kind == "scenario"`, same model and runner)
 
     """
 
     def __init__(self, parts: Sequence[GradientResidual]) -> None:
         """Group `parts` into one tree."""
         self.parts = list(parts)
+        # Parts fitting the same scenario share its leaf
+        self.leaves: list[str] = []
+        self.scenarios: dict[str, Scenario] = {}
+        ids: dict[int, str] = {}
+        for p in self.parts:
+            scenario = cast("Scenario", p.settings.scenario)
+            name = ids.setdefault(id(scenario), f"{len(ids)}")
+            self.scenarios[name] = scenario
+            self.leaves.append(name)
+        self._key: tuple[tuple[str, float], ...] | None = None
+        self._tree: ScenarioPullback | None = None
 
-    def _pullback(self, updates: dict[str, float]) -> ScenarioPullback | None:
-        """The group's tree pullback at `updates` (None: the simulation failed)."""
+    @staticmethod
+    def merged(subs: Sequence[dict[str, float]]) -> dict[str, float]:
+        """The union of the parts' updates, in order of first appearance."""
+        out: dict[str, float] = {}
+        for sub in subs:
+            out |= {k: v for k, v in sub.items() if k not in out}
+        return out
+
+    def uses_pullback(self, subs: Sequence[dict[str, float]]) -> bool:
+        """Whether every part takes its loss and gradient from a pullback."""
+        return all(
+            p.uses_pullback(sub) for p, sub in zip(self.parts, subs, strict=True)
+        )
+
+    def _times(self) -> dict[str, Array | None]:
+        """Output times per scenario: the union of its parts' times."""
+        out: dict[str, Array | None] = {}
+        for p, name in zip(self.parts, self.leaves, strict=True):
+            times = p._times()  # noqa: SLF001
+            prev = out.get(name)
+            out[name] = (
+                times if prev is None or times is None else np.union1d(prev, times)
+            )
+        return out
+
+    def _pullback(self, subs: Sequence[dict[str, float]]) -> ScenarioPullback | None:
+        """The group's tree pullback at `subs` (None: the simulation failed).
+
+        Every part adopts its leaf as its prediction.
+        """
+        merged = self.merged(subs)
+        key = tuple(merged.items())
+        if key != self._key:
+            self._key, self._tree = key, self._simulate(subs, merged)
+        if (tree := self._tree) is not None:
+            for p, sub, name in zip(self.parts, subs, self.leaves, strict=True):
+                p._adopt(sub, tree.leaf(name))  # noqa: SLF001
+        return tree
+
+    def _simulate(
+        self, subs: Sequence[dict[str, float]], merged: dict[str, float]
+    ) -> ScenarioPullback | None:
+        for p, sub in zip(self.parts, subs, strict=True):
+            _apply_updates(sub, p.settings)
+        values = {_model_values(p.settings.model) for p in self.parts}
+        if len(values) > 1:
+            return None
         settings = self.parts[0].settings
         runner = cast("SensitivityRunner[Any]", settings.runner)
-        scenarios = {
-            f"{i}": cast("Scenario", p.settings.scenario)
-            for i, p in enumerate(self.parts)
-        }
-        times = {f"{i}": p._times() for i, p in enumerate(self.parts)}  # noqa: SLF001
-        res = runner.scenario_pullback(settings.model, scenarios, times, list(updates))
-        todo(294, res)
+        columns = list(dict.fromkeys(n for p in self.parts for n in p.names))
+        try:
+            res = runner.scenario_pullback(
+                settings.model,
+                self.scenarios,
+                self._times(),
+                list(merged),
+                columns=columns,
+            )
+        except Exception as e:  # noqa: BLE001
+            _LOGGER.debug("Shared scenario pullback failed: %s", e)
+            return None
+        return None if isinstance(val := res.value, Exception) else val
 
-    def gradient(self, updates: dict[str, float]) -> Array:
-        """Summed loss gradient of the group's conditions."""
-        pullback = self._pullback(updates)
-        todo(294, pullback)
+    def prepare(self, subs: Sequence[dict[str, float]]) -> None:
+        """Simulate the tree, so the parts' losses use its leaves."""
+        self._pullback(subs)
+
+    def gradient(self, subs: Sequence[dict[str, float]]) -> Array:
+        """Summed loss gradient of the group's conditions, w.r.t. `merged(subs)`.
+
+        Falls back to the parts' own gradients if the tree failed.
+        """
+        merged = list(self.merged(subs))
+        pullback = self._pullback(subs)
+        cotangents: dict[str, pd.DataFrame | pd.Series] = {}
+        if pullback is not None:
+            for p, name in zip(self.parts, self.leaves, strict=True):
+                pred = p._pred_vector(p._prediction)  # noqa: SLF001
+                valid = np.isfinite(pred)
+                if not valid.any():
+                    return np.full(len(merged), np.nan)
+                w = p._cotangents(p._d_pred(pred, valid), valid)  # noqa: SLF001
+                prev = cotangents.get(name)
+                cotangents[name] = w if prev is None else prev.add(w, fill_value=0.0)
+            res = pullback(cotangents)
+            if not isinstance(val := res.value, Exception):
+                return val.gradient.loc[merged].to_numpy(dtype=float)
+        out = pd.Series(0.0, index=merged)
+        for p, sub in zip(self.parts, subs, strict=True):
+            out[list(sub)] += p.gradient(sub)
+        return out.to_numpy(dtype=float)
 
 
 ###############################################################################

@@ -416,6 +416,7 @@ class _ConditionsGradient(_JointGradient):
         self.loss = cast("Residual", _ConditionsLoss(parts, layout))
         self.parts = parts
         self.layout = layout
+        self.trees = self._trees(parts)
 
     def _sub(self, i: int, updates: dict[str, float]) -> dict[str, float]:
         return self.layout.updates(i, updates)

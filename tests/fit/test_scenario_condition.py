@@ -889,3 +889,115 @@ def test_carousel_names_itself_in_kind_errors() -> None:
             data=fit.Condition(_values(sc, TIMES).iloc[-1], scenario=steady),
             minimizer=fit.LocalScipyMinimizer(),
         )
+
+
+###############################################################################
+# Loss gradients from scenario pullbacks (#294 Phase 2d)
+###############################################################################
+
+
+def _scenario_joint(derivatives: str, start: dict[str, float]) -> Any:
+    """The joint residual of the light and bolus conditions (sharing `dark`)."""
+    from mxlpy.fit._problem import _joint  # noqa: PLC0415
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    scenarios = _scenarios()
+    data = {
+        name: fit.Condition(_values(scenarios[name], t), scenario=scenarios[name])
+        for name, t in [("light", TIMES), ("bolus", [5.0, 5.5, 6.0, 7.0])]
+    }
+    problem = setup_problem(
+        _model(),
+        data,
+        start,
+        loss_fn=fit.mean_squared,
+        minimizer=None,
+        y0=None,
+        protocol=None,
+        runner=KineticRunner(derivatives=derivatives),  # type: ignore[arg-type]
+        bounds=None,
+        prior=None,
+        penalty=None,
+        transform=None,
+        postprocess_fn=None,
+        standard_scale=False,
+    )
+    parts, sources = problem._settings(problem.model, list(start), {})
+    return _joint(parts, sources, start)
+
+
+def _loss_fd(residual: Any, p: dict[str, float]) -> np.ndarray:
+    out = []
+    for k, v in p.items():
+        h = 1e-5 * v
+        out.append((residual(p | {k: v + h}) - residual(p | {k: v - h})) / (2 * h))
+    return np.array(out)
+
+
+def test_conditions_sharing_a_root_take_one_tree_pullback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    start = {"k_in": 1.4, "k_out": 0.7}
+    residual = _scenario_joint("adjoint", start)
+    assert [group for group, _ in residual.trees] == [[0, 1]]
+    calls: list[list[str]] = []
+    original = KineticRunner.scenario_pullback
+
+    def spy(self: Any, model: Any, scenarios: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(sorted(scenarios))
+        return original(self, model, scenarios, *args, **kwargs)
+
+    monkeypatch.setattr(KineticRunner, "scenario_pullback", spy)
+    loss = residual(start)
+    gradient = residual.gradient(start)
+    # One simulation of both conditions for the loss and its gradient
+    assert calls == [["0", "1"]]
+    assert loss == pytest.approx(residual.loss(start), rel=1e-6)
+    monkeypatch.undo()
+    # max |g - fd| / max |fd|
+    assert _rel(gradient, _loss_fd(residual, start)) < 1e-5
+
+
+def test_condition_values_differing_keep_their_own_gradients() -> None:
+    start = {"k_in": 1.4, "k_out": 0.7}
+    residual = _scenario_joint("adjoint", start)
+    tree = residual.trees[0][1]
+    tree.parts[1].settings.model.update_parameter("s_in", 1.5)
+    subs = [residual._sub(i, start) for i in range(2)]
+    assert tree._pullback(subs) is None
+    # max |g - fd| / max |fd|
+    assert _rel(residual.gradient(start), _loss_fd(residual, start)) < 1e-5
+
+
+@pytest.mark.parametrize("name", ["light", "bolus", "steps"])
+def test_single_scenario_gradient_from_its_pullback(name: str) -> None:
+    from mxlpy.fit._gradient import GradientResidual  # noqa: PLC0415
+    from mxlpy.fit.abstract import _Settings  # noqa: PLC0415
+    from mxlpy.fit.residuals import scenario_residual  # noqa: PLC0415
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    sc = _scenarios()[name]
+    times = {"light": TIMES, "bolus": [5.0, 5.5, 6.0, 7.0], "steps": [0.5, 1.5, 3.0]}
+    data = _values(sc, times[name])
+    start = {"k_in": 1.4, "k_out": 0.7}
+    model = _model()
+    settings = _Settings(
+        model=model,
+        data=data,
+        y0=None,
+        p_names=list(start),
+        v_names=[],
+        runner=KineticRunner(derivatives="adjoint"),  # type: ignore[arg-type]
+        loss_fn=fit.mean_squared,
+        standard_scale=False,
+        scenario=sc,
+    )
+    residual = GradientResidual(scenario_residual, settings)
+    assert residual.uses_pullback(start)
+    residual(start)
+    assert residual._pullback is not None
+    assert residual._pullback.method != "finite_difference"
+    # max |g - fd| / max |fd|
+    assert _rel(residual.gradient(start), _loss_fd(residual, start)) < 1e-5

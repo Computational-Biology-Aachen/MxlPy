@@ -30,7 +30,11 @@ import pandas as pd
 from scipy.special import expit, log_ndtr
 
 from mxlpy._planned import todo
-from mxlpy.adjoint_sensitivities import scenario_pullback, time_course_pullback
+from mxlpy.adjoint_sensitivities import (
+    protocol_time_course_pullback,
+    scenario_pullback,
+    time_course_pullback,
+)
 from mxlpy.design._bayesian import (
     _LOG_2PI,
     _cell_log_density,
@@ -66,9 +70,10 @@ from mxlpy.design._information import (
 from mxlpy.design._select import _PACKAGE
 from mxlpy.fit.losses import Noise, as_noise
 from mxlpy.simulator import Simulator
+from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from numpy.typing import NDArray
 
@@ -368,10 +373,11 @@ def _pce_gradient(
     Censored outcomes are fixed at the limit (the derivative of the
     censoring boundary itself is ignored). dŷ/dt of free times are central
     differences on shifted grids (as `_time_gradient`), free initial values
-    / parameters a `time_course_pullback` per sample used. None (the caller
-    then takes finite differences) for free protocol cells, candidates with
-    a protocol, scenario or condition-specific parameters, steady states,
-    or a simulation the pullback doesn't reproduce.
+    / parameters a `time_course_pullback` per sample used (protocol and
+    scenario candidates: `_tree_pce_gradient`). None (the caller then takes
+    finite differences) for free protocol cells, condition-specific
+    parameters, steady states, or a simulation the pullback doesn't
+    reproduce.
     """
     if any(b.path.startswith("durations.") for b in blocks):
         # #294 (Phase 3b): free step durations (switch times) only have the
@@ -379,10 +385,59 @@ def _pce_gradient(
         todo(294, _tree_pce_gradient(info, candidate, criterion, blocks))
     if any(b.path.startswith("protocol.") for b in blocks):
         return None
-    if candidate.protocol is not None or candidate.scenario is not None:
-        return None
     if candidate.local:
         return None
+    if candidate.protocol is not None or candidate.scenario is not None:
+        return _tree_pce_gradient(info, candidate, criterion, blocks)
+    return _pce_terms(info, candidate, criterion, blocks, _time_course_pullback)
+
+
+type _SamplePullback = Callable[[DynamicModel, Candidate, list[str]], Result[Pullback]]
+"""The pullback of a candidate's prediction in a model holding one sample."""
+
+
+def _time_course_pullback(
+    model: DynamicModel, candidate: Candidate, names: list[str]
+) -> Result[Pullback]:
+    return time_course_pullback(
+        model, _times(candidate), names, columns=list(candidate.observables)
+    )
+
+
+def _tree_pullback(
+    model: DynamicModel, candidate: Candidate, names: list[str]
+) -> Result[Pullback]:
+    """A protocol's or scenario's pullback, both lowered onto the op tree."""
+    times = _times(candidate)
+    columns = list(candidate.observables)
+    if candidate.scenario is None:
+        return protocol_time_course_pullback(
+            model,
+            cast("pd.DataFrame", candidate.protocol),
+            times,
+            names,
+            columns=columns,
+        )
+    res = scenario_pullback(
+        model,
+        {candidate.name: candidate.scenario},
+        {candidate.name: times},
+        names,
+        columns=columns,
+    )
+    if isinstance(tree := res.value, Exception):
+        return Result(tree)
+    return Result(tree.leaf(candidate.name))
+
+
+def _pce_terms(
+    info: CandidateInformation,
+    candidate: Candidate,
+    criterion: Pce,
+    blocks: list[_Block],
+    pullback_of: _SamplePullback,
+) -> Array | None:
+    """`_pce_gradient` with the per-sample pullbacks `pullback_of`."""
     times = _times(candidate)
     if not times.size:
         return None
@@ -401,7 +456,9 @@ def _pce_gradient(
     names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
     by_name: dict[str, float] = {}
     if names:
-        found = _pullback_gradient(info, name, candidate, g_pred, used, names=names)
+        found = _pullback_gradient(
+            info, name, candidate, g_pred, used, names=names, pullback_of=pullback_of
+        )
         if found is None:
             return None
         by_name = found
@@ -535,19 +592,7 @@ def _tree_pce_gradient(
     finite differences of the criterion: their design gradient needs
     second-order sensitivities. None if a simulation fails.
     """
-    name = info._model_name(None)  # noqa: SLF001
-    draws = _pce_draws(criterion, info, Allocation.whole([candidate]))
-    model = cast("DynamicModel", info._models[name])  # noqa: SLF001
-    scenarios = {} if candidate.scenario is None else {name: candidate.scenario}
-    wrt = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
-    res = scenario_pullback(
-        model,
-        scenarios,
-        {name: _times(candidate)},
-        wrt,
-        columns=list(candidate.observables),
-    )
-    todo(294, draws, res)
+    return _pce_terms(info, candidate, criterion, blocks, _tree_pullback)
 
 
 def _pullback_gradient(
@@ -558,21 +603,21 @@ def _pullback_gradient(
     used: NDArray[np.intp],
     *,
     names: list[str],
+    pullback_of: _SamplePullback,
 ) -> dict[str, float] | None:
     """Σ_s pullback_s(g_pred[s]) w.r.t. the free initial values / parameters `names`.
 
-    One `time_course_pullback` per sample used, in a copy of the model with
+    One pullback (`pullback_of`) per sample used, in a copy of the model with
     the sample's values and the candidate's parameters / initial values.
     None if a simulation fails or doesn't reproduce the cached predictions.
     """
-    times = _times(candidate)
     observables = list(candidate.observables)
     samples = info.parameters(name)
     base = cast("DynamicModel", info._models[name])  # noqa: SLF001
     total = dict.fromkeys(names, 0.0)
     for s in used:
         model = _model_at(base, samples.iloc[int(s)].to_dict(), candidate)
-        res = time_course_pullback(model, times, names, columns=observables)
+        res = pullback_of(model, candidate, names)
         if isinstance(res.value, Exception):
             return None
         pullback = res.value
