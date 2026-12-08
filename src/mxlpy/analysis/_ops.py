@@ -11,9 +11,9 @@ happen between runs, so a checkpoint never holds anything of an integrator.
 Ops are executed through `Simulator`, one per run, with the same calls the
 notebooks exported from analyses make, so results equal them exactly.
 
-#288 Phase 2 (#294) makes `Executor` the only op semantics: a pluggable
+`Executor` is the only op semantics (#288 Phase 2a): a pluggable
 `DerivativeCarrier` (none / forward sensitivities / adjoint recording) rides
-along the ops, `_conditions._Run` folds into it, and adjoints become a
+along the ops, fit conditions run on it (`_conditions`), and adjoints are a
 transform over the recorded ops (`adjoint_sensitivities._tree`).
 """
 
@@ -34,6 +34,7 @@ from mxlpy.analysis._model import (
     evaluate_value,
     ieee_copy,
     parameter_values,
+    value_gradient,
 )
 from mxlpy.simulation import Simulation
 from mxlpy.simulator import Simulator
@@ -377,25 +378,37 @@ class OpRecord:
     pullback: Pullback | None = None
 
 
-@planned(294)
 class DerivativeCarrier(Protocol):
     """What `Executor` carries along the ops besides values (#288 Phase 2a).
 
     `NoDerivatives` (values only: `analysis.execute`, fit predictions),
     `ForwardCarrier` (forward sensitivities S = dx/dθ through every op, what
-    `_conditions._Run` does today) and `AdjointRecorder` (records every op's
-    `OpRecord` for the backward transform). The executor calls the carrier
-    for every op in order; the carrier owns the integration of
-    `IntegrateTo` / `ToSteadyState`, so forward S integrates the augmented
-    system and the recorder keeps the backend's tape.
+    what fit conditions carry) and `AdjointRecorder` (records every op's
+    `OpRecord` for the backward transform). The executor applies every op to
+    the values, then calls the carrier for it, in order; the carrier owns the
+    integration of `IntegrateTo` / `ToSteadyState`, so forward S integrates
+    the augmented system and the recorder keeps the backend's tape.
+
+    Attributes
+    ----------
+    mode
+        What is carried
+    recording
+        Whether the executor's current node is recorded (its output is
+        wanted); set by `Executor.run` before the node's ops
+
     """
 
     mode: DerivativeMode
+    recording: bool
 
     def set_values(
         self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
     ) -> None:
-        """Carry derivatives through a `SetValues` (values already set in `after`)."""
+        """Carry derivatives through a `SetValues` (values already set in `after`).
+
+        `model` already holds the parameter values of `after`.
+        """
         ...
 
     def integrate(
@@ -405,26 +418,67 @@ class DerivativeCarrier(Protocol):
         op: IntegrateTo | ToSteadyState,
         integrator: IntegratorType,
     ) -> tuple[Checkpoint, pd.DataFrame]:
-        """Integrate one op from `cp`: the new checkpoint and the op's output values."""
+        """Integrate one op from `cp`: the new checkpoint and the op's output values.
+
+        Raises `ScenarioFailed` for a failed simulation.
+        """
+        ...
+
+    def step(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: Op
+    ) -> None:
+        """A bookkeeping op (`Edit`, `Push`, `Pop`, `Restart`, `Discard`, `EmitState`)."""
         ...
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
-        """End a recorded run (the derivatives of its output rows)."""
+        """End a recorded run (the derivatives of its output rows) at offset `cp.offset`."""
         ...
 
 
-@planned(294)
+def _simulate(
+    sim: Simulator[Any],
+    op: IntegrateTo | ToSteadyState,
+    tolerance: float,
+    *,
+    rel_norm: bool,
+) -> None:
+    match op:
+        case IntegrateTo(t_eval=None, t_end=t_end, steps=steps):
+            sim.simulate(t_end, steps=steps)
+        case IntegrateTo(t_eval=t_eval):
+            sim.simulate_time_course(np.asarray(t_eval, dtype=float))
+        case ToSteadyState(tolerance=tol):
+            sim.simulate_to_steady_state(
+                tolerance if tol is None else float(tol), rel_norm=rel_norm
+            )
+
+
 @dataclass
 class NoDerivatives:
-    """Values only, exactly today's `Executor` (one `Simulator` per run)."""
+    """Values only: one `Simulator` per run, continued over its ops.
 
+    Attributes
+    ----------
+    tolerance
+        Steady-state tolerance of `ToSteadyState` without its own
+    rel_norm
+        Whether steady states use the relative norm
+    result
+        The simulation of the last emitted run, and the run's output offset
+
+    """
+
+    tolerance: float = 1e-6
+    rel_norm: bool = False
     mode: DerivativeMode = "none"
+    recording: bool = True
+    result: tuple[Simulation, float] | None = field(default=None, repr=False)
+    _simulator: Simulator[Any] | None = field(default=None, repr=False)
 
     def set_values(
         self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
     ) -> None:
-        """Nothing to carry."""
-        todo(294, model, before, after, op)
+        """Nothing to carry (the run's simulator reads the synced model)."""
 
     def integrate(
         self,
@@ -433,25 +487,60 @@ class NoDerivatives:
         op: IntegrateTo | ToSteadyState,
         integrator: IntegratorType,
     ) -> tuple[Checkpoint, pd.DataFrame]:
-        """`Simulator.simulate(_time_course / _to_steady_state)` as `Executor._integrate`."""
-        sim = Simulator(model, y0=dict(cp.variables), integrator=integrator)
-        todo(294, sim, op)
+        """`Simulator.simulate(_time_course / _to_steady_state)`, continuing the run's."""
+        if self._simulator is None:
+            self._simulator = Simulator(
+                model, y0=dict(cp.variables), integrator=integrator
+            )
+        sim = self._simulator
+        try:
+            _simulate(sim, op, self.tolerance, rel_norm=self.rel_norm)
+        except (ArithmeticError, ValueError, RuntimeError) as e:
+            # integrators raise on non-finite states (scipy's LU)
+            msg = f"{type(e).__name__}: {e}"
+            raise ScenarioFailed(msg, cause=e) from e
+        if sim._errors or sim.variables is None:  # noqa: SLF001
+            cause = sim._errors[0] if sim._errors else None  # noqa: SLF001
+            msg = str(cause) if cause else "no result"
+            raise ScenarioFailed(msg, cause=cause)
+        last = sim.variables[-1]
+        return replace(
+            cp, variables={k: float(v) for k, v in last.iloc[-1].items()}
+        ), last
 
-    def emit(self, cp: Checkpoint, op: Emit) -> None:
-        """Nothing to carry."""
-        todo(294, cp, op)
+    def step(
+        self,
+        model: DynamicModel,  # noqa: ARG002
+        before: Checkpoint,  # noqa: ARG002
+        after: Checkpoint,  # noqa: ARG002
+        op: Op,
+    ) -> None:
+        """A run ends or starts: drop its simulator."""
+        if isinstance(op, (Restart, Discard)):
+            self._simulator = None
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:  # noqa: ARG002
+        """Keep the run's `Simulation` (`result`)."""
+        if self._simulator is None:
+            msg = "nothing was simulated"
+            raise ScenarioFailed(msg)
+        res = self._simulator.get_result()
+        self._simulator = None
+        if isinstance(sim := res.value, Exception):
+            raise ScenarioFailed(str(sim), cause=sim)
+        self.result = (sim, cp.offset)
 
 
-@planned(294)
 @dataclass
 class ForwardCarrier:
-    """Forward sensitivities through the ops (`_conditions._Run` folded in).
+    """Forward sensitivities S = dx/dθ through the ops (fit conditions).
 
     `SetValues`: a variable set by a value gets the gradient of its
-    expression (`_model.value_gradient`, #288 Phase 3a), with `initialise`
-    the initial values' chain (`_chain_factors`); `IntegrateTo`: the
-    augmented system from the carried (x, S) (`_resume`, compiled by Native
-    where possible); `ToSteadyState`: the implicit function theorem with the
+    expression (`_model.value_gradient`), with `initialise` the initial
+    values' chain (`_chain_factors`); `IntegrateTo`: the augmented system
+    from the carried (x, S) (`_resume`, compiled by Native where possible),
+    each op a fresh IVP from the carried state at the op's start on its
+    run's clock; `ToSteadyState`: the implicit function theorem with the
     conserved totals of the incoming state (`_steady_state_sensitivities`).
     Switch times add the jump S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ
     (`_switch_times.forward_jump`, Phase 3b).
@@ -465,7 +554,11 @@ class ForwardCarrier:
     s
         Carried S (variables x wrt), None before the root's `SetValues`
     recorded
-        The output values and derivatives of the current recorded run
+        The values and derivatives of every recorded run, in order
+    tolerance
+        Steady-state tolerance of `ToSteadyState` without its own
+    rel_norm
+        Whether steady states use the relative norm
 
     """
 
@@ -474,13 +567,62 @@ class ForwardCarrier:
     s: Array | None = None
     recorded: list[ForwardSensitivities] = field(default_factory=list)
     mode: DerivativeMode = "forward"
+    tolerance: float = 1e-6
+    rel_norm: bool = False
+    recording: bool = True
+    # the run's clock and its output segments (values, derivatives)
+    _t: float = field(default=0.0, repr=False)
+    _segments: list[tuple[pd.DataFrame, dict[str, pd.DataFrame]]] = field(
+        default_factory=list, repr=False
+    )
 
     def set_values(
-        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+        self,
+        model: DynamicModel,
+        before: Checkpoint,
+        after: Checkpoint,  # noqa: ARG002
+        op: SetValues,
     ) -> None:
-        """S rows of set variables from their expressions; S0 of an `initialise`."""
-        ids = Ids.of(model)
-        todo(294, ids, before, after, op, self.s)
+        """S rows of set variables from their expressions; S0 of an `initialise`.
+
+        Every expression reads the state before the op, through its
+        sensitivities (for a root: the initial values'), so a `SetValues`
+        sets its variables simultaneously.
+        """
+        from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
+
+        s = self.s
+        if op.initialise:
+            _, chain, s0 = _chain_factors(
+                model, self.wrt, y0_from_model=True, displacement=1e-3
+            )
+            self.setup = replace(self.setup, chain=chain)
+            s = s0
+        if s is not None and op.variables:
+            ids = Ids.of(model)
+            names = self.setup.var_names
+            rows = {
+                names.index(ids.name(k)): self._row(v, before, s, ids)
+                for k, v in op.variables.items()
+                if ids.name(k) in names
+            }
+            s = s.copy()
+            for i, row in rows.items():
+                s[i] = row
+        self.s = s
+
+    def _row(self, value: Value, before: Checkpoint, s: Array, ids: Ids) -> Array:
+        """D (a scenario value) / d (wrt), through the state's sensitivities `s`."""
+        dp, dx = value_gradient(value, before.parameters, before.variables, ids)
+        setup = self.setup
+        row = np.zeros(len(self.wrt))
+        for name, g in dp.items():
+            if name in setup.compiled_wrt:
+                # free fitted parameters, and those initial assignments set
+                row += g * setup.chain[setup.compiled_wrt.index(name)]
+        for name, g in dx.items():
+            row += g * s[setup.var_names.index(name)]
+        return row
 
     def integrate(
         self,
@@ -495,20 +637,99 @@ class ForwardCarrier:
             _steady_state_sensitivities,
         )
 
-        names = model.get_variable_names()
+        names = self.setup.var_names
         x0 = np.array([cp.variables[k] for k in names], dtype=float)
         s0 = self.s if self.s is not None else self.setup.s0
         if isinstance(op, ToSteadyState):
-            todo(294, _steady_state_sensitivities(self.setup, x0, s0, 0.0))
-        times = np.asarray(op.t_eval if op.t_eval is not None else [op.t_end])
-        out = _resume(
-            model, self.setup, integrator, x0=x0, s0=s0, t0=0.0, time_points=times
+            sim = Simulator(model, y0=dict(cp.variables), integrator=integrator)
+            _simulate(sim, op, self.tolerance, rel_norm=self.rel_norm)
+            if isinstance(res := sim.get_result().value, Exception):
+                raise ScenarioFailed(str(res), cause=res)
+            last = res.get_new_y0()
+            x = np.array([last[k] for k in names], dtype=float)
+            s = _steady_state_sensitivities(self.setup, x, s0, self._t)
+            time = np.array([self._t])
+            xs, ss = x[None, :], s[None, :, :]
+        else:
+            if op.t_eval is not None:
+                times = np.asarray(op.t_eval, dtype=float)
+            elif op.steps is not None:
+                times = np.linspace(self._t, op.t_end, op.steps)
+            else:
+                times = np.array([op.t_end])
+            out = _resume(
+                model,
+                self.setup,
+                integrator,
+                x0=x0,
+                s0=s0,
+                t0=self._t,
+                time_points=times,
+            )
+            if isinstance(out, Exception):
+                raise ScenarioFailed(str(out), cause=out)
+            time, xs, ss = out
+            self._t = float(op.t_end)
+        if self.recording:
+            self._record(model, time, xs, ss)
+        self.s = ss[-1]
+        frame = pd.DataFrame(xs, index=time, columns=names)
+        return replace(
+            cp, variables=dict(zip(names, map(float, xs[-1]), strict=True))
+        ), frame
+
+    def _record(self, model: DynamicModel, time: Array, x: Array, s: Array) -> None:
+        """One op's values and sensitivities, at the op's parameters."""
+        from mxlpy.forward_sensitivities._core import _assemble, _values  # noqa: PLC0415
+
+        values = _values(
+            model, pd.DataFrame(x, index=time, columns=self.setup.var_names)
         )
-        todo(294, out)
+        self._segments.append((values, _assemble(self.setup, self.wrt, values, x, s)))
+
+    def step(
+        self,
+        model: DynamicModel,  # noqa: ARG002
+        before: Checkpoint,  # noqa: ARG002
+        after: Checkpoint,  # noqa: ARG002
+        op: Op,
+    ) -> None:
+        """A run starts on its own clock, or ends unrecorded."""
+        if isinstance(op, Restart):
+            self._t = 0.0
+            self._segments = []
+        elif isinstance(op, Discard):
+            self._segments = []
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
-        """The run's `ForwardSensitivities` at `op.keep` (`_assemble`, offset by `cp.offset`)."""
-        todo(294, cp, op, self.recorded)
+        """The run's `ForwardSensitivities` at `op.keep`, on the output clock."""
+        from mxlpy.forward_sensitivities import ForwardSensitivities  # noqa: PLC0415
+        from mxlpy.forward_sensitivities._core import _select_times  # noqa: PLC0415
+
+        segments, self._segments = self._segments, []
+        if not self.recording or not segments:
+            return
+        values = pd.concat([v for v, _ in segments])
+        values.index = values.index + cp.offset
+        derivatives = {}
+        for k in segments[0][1]:
+            d = pd.concat([seg[k] for _, seg in segments])
+            d.index = d.index + cp.offset
+            derivatives[k] = d
+        # A step's end, not the next step's start (its outputs read the old
+        # parameters), as `Simulator` records protocols
+        mask = ~values.index.duplicated(keep="first")
+        if op.keep is not None:
+            mask &= _select_times(
+                values.index.to_numpy(dtype=float), np.asarray(op.keep) + cp.offset
+            )
+        self.recorded.append(
+            ForwardSensitivities(
+                simulated=values.loc[mask],
+                derivatives={k: v.loc[mask] for k, v in derivatives.items()},
+                method="forward",
+            )
+        )
 
 
 @planned(294)
@@ -539,6 +760,7 @@ class AdjointRecorder:
     method: str = "auto"
     records: list[OpRecord] = field(default_factory=list)
     mode: DerivativeMode = "adjoint"
+    recording: bool = True
 
     def set_values(
         self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
@@ -572,6 +794,12 @@ class AdjointRecorder:
             )
         todo(294, res, self.records)
 
+    def step(
+        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: Op
+    ) -> None:
+        """Record a bookkeeping op (where cotangents go, which values apply)."""
+        todo(294, OpRecord(op, before, after), model)
+
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """Record where the run's output rows (cotangents) go."""
         todo(294, OpRecord(op, cp, cp))
@@ -582,23 +810,51 @@ class AdjointRecorder:
 ###############################################################################
 
 
-@dataclass
-class _Run:
-    simulator: Simulator[Any] | None = None
-    t: float = 0.0
-
-
 def _raw(m: DynamicModel) -> dict[str, Any]:
     """Parameter values or initial assignments, without evaluating the model."""
     return {k: p.value for k, p in m.get_raw_parameters().items()}
 
 
+def _sync(m: DynamicModel, parameters: Mapping[str, float], *, free: bool) -> None:
+    """Set `parameters` in `m` where they differ.
+
+    With `free`, only against the free parameters' values
+    (`get_parameter_values`): an initial assignment is never replaced.
+    """
+    current = dict(m.get_parameter_values()) if free else _raw(m)
+    if changed := {
+        k: np.float64(v)
+        for k, v in parameters.items()
+        if (k in current or free) and current.get(k) != v
+    }:
+        m.update_parameters(changed)
+
+
 class ScenarioFailed(Exception):
-    """A scenario's simulation failed."""
+    """A scenario's simulation failed.
+
+    Attributes
+    ----------
+    cause
+        The simulator's error, if there was one
+
+    """
+
+    def __init__(self, msg: str, cause: object = None) -> None:
+        """Fail with `msg`, caused by the simulator's error `cause`."""
+        super().__init__(msg)
+        self.cause = cause
+
+    def of(self, scenario: str) -> ScenarioFailed:
+        """The same failure, named by its scenario."""
+        return ScenarioFailed(f"{scenario}: {self}", cause=self.cause)
 
 
 class Executor:
     """Runs op trees on one base model with the Python integrators.
+
+    The only op semantics (#288 Phase 2a): values, forward sensitivities
+    (fit conditions) and adjoint records all run here, through the carrier.
 
     Parameters
     ----------
@@ -607,8 +863,12 @@ class Executor:
     integrator
         Integrator of every scenario, or a function of the scenario giving it
     carrier
-        What to carry besides values (#294): None (today: values only, the
-        same as `NoDerivatives`), forward sensitivities or adjoint records
+        What to carry besides values: None (values only, `NoDerivatives()`),
+        forward sensitivities or adjoint records
+    in_place
+        Run the unedited structure on `model` itself, with only its free
+        parameter values (a fit's working copy, which the caller restores),
+        instead of on an IEEE copy; variables it doesn't have are ignored
 
     """
 
@@ -618,17 +878,15 @@ class Executor:
         integrator: Callable[[Scenario], IntegratorType],
         *,
         carrier: DerivativeCarrier | None = None,
+        in_place: bool = False,
     ) -> None:
         """Run scenarios of `model`."""
-        if carrier is not None:
-            # #288 Phase 2a: `run` calls the carrier per op, `_integrate`
-            # delegates to `carrier.integrate`, and `_conditions._Run` folds in
-            # (`_conditions._execute_on_executor`). FIRST commit: the golden-
-            # equality test of every fit condition's residuals and forward S
-            # and of `analysis.execute` outputs, before vs after the merge
-            todo(294, carrier.mode)
         self.model = model
         self.integrator = integrator
+        self.carrier: DerivativeCarrier = (
+            NoDerivatives() if carrier is None else carrier
+        )
+        self.in_place = in_place
         self._models: dict[Structure, DynamicModel] = {}
         self._defaults: dict[Structure, Checkpoint] = {}
         self._data: Mapping[str, tuple[float, ...]] = {}
@@ -638,19 +896,25 @@ class Executor:
     def model_for(self, structure: Structure) -> DynamicModel:
         """A working copy of the base model with `structure`'s edits (cached).
 
-        The base model itself is never changed; working copies take the values
-        of each op, so their defaults are captured when they are created.
+        The base model itself is never changed (except `in_place`, for the
+        unedited structure); working copies take the values of each op, so
+        their defaults are captured when they are created.
         """
         if (m := self._models.get(structure)) is None:
-            edits = [json.loads(e) for e in structure]
-            m = ieee_copy(apply_edits(self.model, edits, self._data))
+            if self.in_place and not structure:
+                m = self.model
+                parameters = dict(m.get_parameter_values())
+            else:
+                edits = [json.loads(e) for e in structure]
+                m = ieee_copy(apply_edits(self.model, edits, self._data))
+                parameters = parameter_values(m)
             self._models[structure] = m
             with np.errstate(all="ignore"):
                 variables = dict(m.get_initial_conditions())
             self._defaults[structure] = Checkpoint(
                 offset=0.0,
                 variables=variables,
-                parameters=parameter_values(m),
+                parameters=parameters,
                 structure=structure,
             )
         return m
@@ -661,13 +925,7 @@ class Executor:
         return self._defaults[structure]
 
     def _sync(self, m: DynamicModel, parameters: Mapping[str, float]) -> None:
-        current = _raw(m)
-        if changed := {
-            k: np.float64(v)
-            for k, v in parameters.items()
-            if k in current and current[k] != v
-        }:
-            m.update_parameters(changed)
+        _sync(m, parameters, free=self.in_place and m is self.model)
 
     # Ops ######################################################################
 
@@ -675,36 +933,66 @@ class Executor:
         self,
         node: TreeNode,
         checkpoint: Checkpoint,
-        out: dict[str, list[pd.DataFrame]],
+        out: dict[str, list[pd.DataFrame]] | None,
+        *,
+        record: bool | None = None,
     ) -> Checkpoint:
-        """Execute one node's ops from `checkpoint`; append output to `out`."""
+        """Execute one node's ops from `checkpoint`; append output to `out`.
+
+        `record` (default: whether there is an `out`) tells the carrier that
+        the node's output is wanted; `out` only takes value frames of
+        `NoDerivatives` runs.
+        """
         s = node.scenario
         self._data = s.data
-        run = _Run()
+        c = self.carrier
+        c.recording = out is not None if record is None else record
         cp = checkpoint
+        t = 0.0
+        simulated = False
         for op in node.ops:
+            before = cp
             match op:
                 case Edit(structure=structure):
                     cp = self._edit(cp, structure)
                 case SetValues():
                     cp = self._set(cp, op)
-                    if run.simulator is not None:
-                        self._sync(run.simulator.model, cp.parameters)
+                    m = self.model_for(cp.structure)
+                    self._sync(m, cp.parameters)
+                    c.set_values(m, before, cp, op)
+                    continue
                 case Push():
                     cp = replace(cp, stack=(*cp.stack, dict(cp.parameters)))
                 case Pop():
                     cp = replace(cp, parameters=cp.stack[-1], stack=cp.stack[:-1])
+                    self._sync(self.model_for(cp.structure), cp.parameters)
                 case Restart():
-                    run = _Run()
+                    t, simulated = 0.0, False
                 case IntegrateTo() | ToSteadyState():
-                    cp = self._integrate(s, cp, run, op)
+                    cp = self._integrate(s, cp, op)
+                    simulated = True
+                    if isinstance(op, IntegrateTo):
+                        t = float(op.t_end)
+                    continue
                 case Emit():
-                    cp = self._emit(s, cp, run, op, out)
-                    run = _Run()
+                    if not simulated:
+                        msg = f"{s.name}: nothing was simulated"
+                        raise ScenarioFailed(msg)
+                    try:
+                        c.emit(cp, op)
+                    except ScenarioFailed as e:
+                        raise e.of(s.name) from e
+                    if out is not None and isinstance(c, NoDerivatives):
+                        self._output(s, op, out)
+                    end = op.keep[-1] if op.keep is not None else t
+                    cp = replace(cp, offset=cp.offset + float(end))
+                    continue
                 case EmitState(scenario=name):
-                    out.setdefault(name, []).append(self._state_frame(cp))
+                    if out is not None:
+                        out.setdefault(name, []).append(self._state_frame(cp))
                 case Discard():
-                    run = _Run()
+                    pass
+            c.step(self.model_for(cp.structure), before, cp, op)
         return cp
 
     def _edit(self, cp: Checkpoint, structure: Structure) -> Checkpoint:
@@ -733,8 +1021,11 @@ class Executor:
             for k, v in op.variables.items()
         }
         if unknown := sorted(set(parameters) - known):
-            msg = f"Unknown parameters {unknown}"
-            raise KeyError(msg)
+            if not (self.in_place and m is self.model):
+                msg = f"Unknown parameters {unknown}"
+                raise KeyError(msg)
+            # a fit's model: initial assignments aren't among the free values
+            self._check_parameters(m, unknown)
         new_parameters = {**cp.parameters, **parameters}
         new_variables = dict(cp.variables)
         if op.initialise:
@@ -743,76 +1034,52 @@ class Executor:
                 new_variables = dict(m.get_initial_conditions())
             self._sync(m, cp.parameters)
         if unknown := sorted(set(variables) - set(new_variables)):
-            msg = f"Unknown variables {unknown}"
-            raise KeyError(msg)
+            if not (self.in_place and m is self.model):
+                msg = f"Unknown variables {unknown}"
+                raise KeyError(msg)
+            # a fit's model ignores them, e.g. hidden states of another model
+            variables = {k: v for k, v in variables.items() if k in new_variables}
         new_variables |= variables
         return replace(cp, parameters=new_parameters, variables=new_variables)
 
+    @staticmethod
+    def _check_parameters(m: DynamicModel, names: list[str]) -> None:
+        if unknown := [k for k in names if k not in m.get_parameter_names()]:
+            msg = f"Unknown parameters {unknown}"
+            raise KeyError(msg)
+
     def _integrate(
-        self,
-        s: Scenario,
-        cp: Checkpoint,
-        run: _Run,
-        op: IntegrateTo | ToSteadyState,
+        self, s: Scenario, cp: Checkpoint, op: IntegrateTo | ToSteadyState
     ) -> Checkpoint:
         m = self.model_for(cp.structure)
         self._sync(m, cp.parameters)
-        if run.simulator is None:
-            run.simulator = Simulator(
-                m, y0=dict(cp.variables), integrator=self.integrator(s)
-            )
-        sim = run.simulator
         try:
-            match op:
-                case IntegrateTo(t_eval=None, t_end=t_end, steps=steps):
-                    sim.simulate(t_end, steps=steps)
-                case IntegrateTo(t_eval=t_eval):
-                    sim.simulate_time_course(np.asarray(t_eval, dtype=float))
-                case ToSteadyState(tolerance=tolerance):
-                    sim.simulate_to_steady_state(
-                        1e-6 if tolerance is None else float(tolerance)
-                    )
-        except (ArithmeticError, ValueError, RuntimeError) as e:
-            # integrators raise on non-finite states (scipy's LU)
-            msg = f"{s.name}: {type(e).__name__}: {e}"
-            raise ScenarioFailed(msg) from e
-        if sim._errors or sim.variables is None:  # noqa: SLF001
-            msg = f"{s.name}: {sim._errors[0] if sim._errors else 'no result'}"  # noqa: SLF001
-            raise ScenarioFailed(msg)
-        last = sim.variables[-1].iloc[-1]
-        return replace(cp, variables={k: float(v) for k, v in last.items()})
+            cp, _ = self.carrier.integrate(m, cp, op, self.integrator(s))
+        except ScenarioFailed as e:
+            raise e.of(s.name) from e
+        return cp
 
-    def _frame(self, s: Scenario, sim: Simulator) -> pd.DataFrame:
-        res = sim.get_result().unwrap_or_err()
+    def _output(
+        self, s: Scenario, op: Emit, out: dict[str, list[pd.DataFrame]]
+    ) -> None:
+        """The run's output frame (`NoDerivatives`), at `keep`, on the output clock."""
+        assert isinstance(self.carrier, NoDerivatives)  # noqa: S101
+        assert self.carrier.result is not None  # noqa: S101
+        res, offset = self.carrier.result
         df = res.get_combined()
         if s.return_rhs:
             df = pd.concat(
                 [df, res.get_right_hand_side().add_prefix("ddt.")],  # type: ignore[union-attr]
                 axis=1,
             )
-        return df
-
-    def _emit(
-        self,
-        s: Scenario,
-        cp: Checkpoint,
-        run: _Run,
-        op: Emit,
-        out: dict[str, list[pd.DataFrame]],
-    ) -> Checkpoint:
-        if run.simulator is None:
-            msg = f"{s.name}: nothing was simulated"
-            raise ScenarioFailed(msg)
-        df = self._frame(s, run.simulator)
         steady = s.simulate is not None and s.simulate.get("kind") == "steadyState"
         if steady and s.stages is None:
             df.index = pd.Index([0.0] * len(df), dtype=float)
         elif op.keep is not None:
             df = df.reindex(pd.Index(op.keep, dtype=float), method="nearest")
-        df.index = df.index + cp.offset
+        df.index = df.index + offset
         frames = out.setdefault(op.scenario, [])
         frames.append(df if op.first or not frames else df.iloc[1:])
-        return replace(cp, offset=float(df.index[-1]))
 
     def _state_frame(self, cp: Checkpoint) -> pd.DataFrame:
         m = self.model_for(cp.structure)
@@ -838,7 +1105,8 @@ class Executor:
         """Execute op trees; a scenario's output by name (None if it failed).
 
         A failed scenario with `allowFailure` gives None, its continuations too;
-        any other failure raises.
+        any other failure raises. Output frames are those of `NoDerivatives`;
+        other carriers hold their own results.
         """
         out: dict[str, list[pd.DataFrame]] = {}
         failed: set[str] = set()

@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 
 from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy._planned import todo
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis import _expr
 from mxlpy.meta.identifiers import canonical_identifier_map
@@ -133,14 +132,198 @@ def value_gradient(
 ) -> tuple[dict[str, float], dict[str, float]]:
     """∂g/∂(parameters) and ∂g/∂(variables) of a scenario value g, by model name.
 
-    Symbolic (reverse mode over the expression tree), replacing the central
-    differences of `_conditions._Run._row`. The chain rule of differentiable
-    levels (#288 Phase 3a: scenario / protocol-step parameter values and
-    `SetValues` values over fitted parameters) and of expression-valued
-    durations (Phase 3b) goes through it; a number has empty gradients.
+    Exact derivative rules over the expression tree (forward mode), replacing
+    central differences; only an expression
+    with a node that has no rule (array nodes, `Rem`, `Factorial`, ...) falls
+    back to central differences of the whole value. The chain rule of
+    differentiable levels (#288 Phase 3a: scenario / protocol-step parameter
+    values and `SetValues` values over fitted parameters) and of
+    expression-valued durations (Phase 3b) goes through it; a number has
+    empty gradients. Piecewise-constant nodes (comparisons, `Floor`, ...)
+    have zero derivatives, as almost everywhere.
     """
-    refs = set() if isinstance(value, (int, float)) else _expr.names(value)
-    todo(294, refs, parameters, variables, ids)
+    if isinstance(value, (int, float)):
+        return {}, {}
+    refs = _expr.names(value)
+    scopes = {"param": parameters, "init": variables}
+
+    def key(ref: str) -> tuple[str, str]:
+        scope, _, rest = ref.partition(".")
+        source = scopes.get(scope)
+        name = ids.name(rest)
+        if source is None or name not in source:
+            msg = f"Unknown reference {ref!r} in a scenario value"
+            raise KeyError(msg)
+        return scope, name
+
+    keys = {ref: key(ref) for ref in refs}
+    try:
+        with np.errstate(all="ignore"):
+            _, grad = _dual(
+                value,
+                lambda ref: (float(scopes[keys[ref][0]][keys[ref][1]]), {ref: 1.0}),
+            )
+    except (_NoRule, ZeroDivisionError):
+        grad = _central(value, parameters, variables, ids, keys)
+    dp: dict[str, float] = {}
+    dx: dict[str, float] = {}
+    for ref, g in grad.items():
+        scope, name = keys[ref]
+        out = dp if scope == "param" else dx
+        out[name] = out.get(name, 0.0) + float(g)
+    return dp, dx
+
+
+class _NoRule(Exception):
+    """A node without a derivative rule."""
+
+
+type _Dual = tuple[float, dict[str, float]]
+
+
+def _lin(*terms: tuple[float, dict[str, float]]) -> dict[str, float]:
+    """Σ c_i · grad_i."""
+    out: dict[str, float] = {}
+    for c, g in terms:
+        if c == 0:
+            continue
+        for k, v in g.items():
+            out[k] = out.get(k, 0.0) + c * v
+    return out
+
+
+_UNARY_DERIVATIVES: dict[str, Any] = {
+    "Abs": np.sign,
+    "Exp": np.exp,
+    "Ln": lambda x: 1 / x,
+    "Sin": np.cos,
+    "Cos": lambda x: -np.sin(x),
+    "Tan": lambda x: 1 / np.cos(x) ** 2,
+    "Sec": lambda x: np.sin(x) / np.cos(x) ** 2,
+    "Csc": lambda x: -np.cos(x) / np.sin(x) ** 2,
+    "Cot": lambda x: -1 / np.sin(x) ** 2,
+    "Asin": lambda x: 1 / np.sqrt(1 - x**2),
+    "Acos": lambda x: -1 / np.sqrt(1 - x**2),
+    "Atan": lambda x: 1 / (1 + x**2),
+    "Acot": lambda x: -1 / (1 + x**2),
+    "Sinh": np.cosh,
+    "Cosh": np.sinh,
+    "Tanh": lambda x: 1 - np.tanh(x) ** 2,
+    "Sech": lambda x: -np.sinh(x) / np.cosh(x) ** 2,
+    "Csch": lambda x: -np.cosh(x) / np.sinh(x) ** 2,
+    "Coth": lambda x: -1 / np.sinh(x) ** 2,
+    "ArcSinh": lambda x: 1 / np.sqrt(x**2 + 1),
+    "ArcCosh": lambda x: 1 / np.sqrt(x**2 - 1),
+    "ArcTanh": lambda x: 1 / (1 - x**2),
+    "Ceiling": lambda _: 0.0,
+    "Floor": lambda _: 0.0,
+}
+_CONSTANT = {
+    "Bool", "Pi", "E", "Implies", "Not", "And", "Or", "Xor", "Eq", "NotEqual",
+    "GreaterThan", "GreaterEqual", "LessThan", "LessEqual",
+}  # fmt: skip
+
+
+def _dual(node: Mapping[str, Any], name: Any) -> _Dual:
+    """Value and gradient (by reference) of a scalar expression."""
+    t = node["type"]
+    children: list[Mapping[str, Any]] = node.get("children", [])
+
+    def ev(n: Mapping[str, Any]) -> _Dual:
+        return _dual(n, name)
+
+    if t == "Num":
+        return float(node["value"]), {}
+    if t == "Name":
+        return name(node["value"])
+    if t in _CONSTANT:
+        return float(_expr.evaluate(node, _values_of(name))), {}
+    if t == "Pow":
+        (x, gx), (y, gy) = ev(node["left"]), ev(node["right"])
+        v = float(np.power(x, y))
+        dy = v * float(np.log(x)) if gy else 0.0
+        return v, _lin((y * float(np.power(x, y - 1)) if gx else 0.0, gx), (dy, gy))
+    if t == "Log":
+        (x, gx), (b, gb) = ev(node["child"]), ev(node["base"])
+        lb = float(np.log(b))
+        v = float(_expr.evaluate(node, _values_of(name)))
+        return v, _lin((1 / (x * lb), gx), (-v / (b * lb) if gb else 0.0, gb))
+    if t == "Sqrt":
+        (x, gx), (n, gn) = ev(node["child"]), ev(node["base"])
+        v = float(np.power(x, 1 / n)) if n != 2 else float(np.sqrt(x))  # noqa: PLR2004
+        dn = -v * float(np.log(x)) / n**2 if gn else 0.0
+        return v, _lin((v / (n * x) if gx else 0.0, gx), (dn, gn))
+    if t == "Piecewise":
+        pairs = [(children[i], children[i + 1]) for i in range(0, len(children) - 1, 2)]
+        for value, cond in pairs:
+            if ev(cond)[0] != 0:
+                return ev(value)
+        return ev(children[-1]) if len(children) % 2 == 1 else (float("nan"), {})
+    if (rule := _UNARY_DERIVATIVES.get(t)) is not None:
+        x, gx = ev(node["child"])
+        v = float(
+            _expr.evaluate({"type": t, "child": {"type": "Num", "value": x}}, _none)
+        )
+        return v, _lin((float(rule(x)), gx))
+    if t in {"Add", "Mul", "Minus", "Divide", "Max", "Min"}:
+        values = [ev(c) for c in children]
+        if not values:
+            raise _NoRule
+        if t == "Minus" and len(values) == 1:
+            return -values[0][0], _lin((-1.0, values[0][1]))
+        v, g = values[0]
+        for w, h in values[1:]:
+            match t:
+                case "Add":
+                    v, g = v + w, _lin((1.0, g), (1.0, h))
+                case "Minus":
+                    v, g = v - w, _lin((1.0, g), (-1.0, h))
+                case "Mul":
+                    v, g = v * w, _lin((w, g), (v, h))
+                case "Divide":
+                    v, g = float(np.divide(v, w)), _lin((1 / w, g), (-v / w**2, h))
+                case "Max":
+                    v, g = (v, g) if v >= w else (w, h)
+                case _:
+                    v, g = (v, g) if v <= w else (w, h)
+        return float(v), g
+    raise _NoRule
+
+
+def _none(path: tuple[str, ...]) -> float:
+    msg = f"Unexpected reference {'.'.join(path)!r}"
+    raise KeyError(msg)
+
+
+def _values_of(name: Any) -> Any:
+    """A `resolve` of `_expr.evaluate` reading the values of `_dual`'s `name`."""
+
+    def resolve(path: tuple[str, ...]) -> float:
+        return name(".".join(path))[0]
+
+    return resolve
+
+
+def _central(
+    value: Node,
+    parameters: Mapping[str, float],
+    variables: Mapping[str, float],
+    ids: Ids,
+    keys: Mapping[str, tuple[str, str]],
+) -> dict[str, float]:
+    """Central differences of a value, by reference (no derivative rule)."""
+    out: dict[str, float] = {}
+    for ref, (scope, name) in keys.items():
+        base = float((parameters if scope == "param" else variables)[name])
+        h = 1e-6 * max(abs(base), 1.0)
+
+        def at(v: float, scope: str = scope, name: str = name) -> float:
+            p = dict(parameters) | ({name: v} if scope == "param" else {})
+            x = dict(variables) | ({name: v} if scope == "init" else {})
+            return evaluate_value(value, p, x, ids)
+
+        out[ref] = (at(base + h) - at(base - h)) / (2 * h)
+    return out
 
 
 def _rule(node: Node, ids: Ids) -> tuple[Any, list[str]]:
