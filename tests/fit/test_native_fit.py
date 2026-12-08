@@ -27,6 +27,7 @@ from mxlpy.integrators._native.backends import problem
 from mxlpy.integrators._native.compiled import NativeUnsupported
 from mxlpy.integrators.int_native import _LOCK
 from mxlpy.runners import KineticRunner
+from mxlpy.types import FitFailure
 
 pytestmark = pytest.mark.skipif(
     problem("llvm") is not None and problem("wasm") is not None,
@@ -447,19 +448,209 @@ def test_relative_noise_falls_back(caplog: pytest.LogCaptureFixture) -> None:
     assert np.isfinite(res.loss)
 
 
-def test_priors_fall_back_to_scipy(caplog: pytest.LogCaptureFixture) -> None:
-    from mxlpy.distributions import Normal  # noqa: PLC0415
+def _scipy_map(**kwargs: object) -> fit.Fit:
+    """The reference: scipy's lm at a tight tolerance from the same start."""
+    defaults: dict[str, object] = {
+        "p0": P0,
+        "data": _noisy_data(),
+        "minimizer": fit.LeastSquaresMinimizer(method="lm", tol=1e-10),
+    }
+    return fit.time_course(_model(), **(defaults | kwargs)).unwrap_or_err()  # type: ignore[arg-type]
 
-    prior = {"k1": Normal(0.5, 0.1)}
-    loss = fit.GaussianNll(0.02)
-    native = _fit(caplog, data=_noisy_data(), prior=prior, loss_fn=loss)
-    assert "priors and penalties can't be compiled" in caplog.text
+
+def _prior_case(case: str) -> dict[str, object]:
+    from mxlpy.distributions import (  # noqa: PLC0415
+        LogNormal,
+        Normal,
+        SoftBounds,
+        Uniform,
+    )
+    from mxlpy.fit.penalties import _FixedPenalty  # noqa: PLC0415
+
+    nll = fit.GaussianNll(0.02)
+    cases: dict[str, dict[str, object]] = {
+        "normal_linear": {"prior": {"k1": Normal(0.5, 0.1)}, "loss_fn": nll},
+        "lognormal_log": {
+            "prior": {"k1": LogNormal(np.log(0.4), 0.2)},
+            "loss_fn": nll,
+            "transform": "log",
+        },
+        # true k2 = 2 lies below the flat region: active at the optimum
+        "softbounds_active": {
+            "prior": {"k2": SoftBounds(3.0, 5.0, 0.1, log=True)},
+            "loss_fn": nll,
+            "transform": "log",
+        },
+        "uniform_inactive": {"prior": {"k1": Uniform(0.1, 2.0)}, "loss_fn": nll},
+        # Python keeps the constant row of the fixed k2, the compiled loop doesn't
+        "partly_fixed": {
+            "penalty": _FixedPenalty(
+                fit.PriorPenalty({"k1": Normal(0.5, 0.1), "k2": Normal(1.0, 0.5)}),
+                {"k2": 2.5},
+            ),
+            "loss_fn": nll,
+        },
+        "weight": {
+            "penalty": fit.PriorPenalty({"k1": Normal(0.6, 0.1)}, weight=3.0),
+            "loss_fn": nll,
+        },
+        # squares factor 2 / n instead of 1
+        "mean_squared": {
+            "penalty": fit.PriorPenalty({"k1": Normal(0.6, 0.1)}, weight=1e-3),
+            "loss_fn": fit.mean_squared,
+        },
+    }
+    return cases[case]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "normal_linear",
+        "lognormal_log",
+        "softbounds_active",
+        "uniform_inactive",
+        "partly_fixed",
+        "weight",
+        "mean_squared",
+    ],
+)
+def test_priors_run_compiled_and_match_scipy(
+    caplog: pytest.LogCaptureFixture, backend: _Backend, case: str
+) -> None:
+    kwargs = _prior_case(case)
+    native = _fit(caplog, data=_noisy_data(), **kwargs)
+    _assert_native(caplog, backend)
+    scipy = _scipy_map(**kwargs)
+    assert native.penalty > 0 or case == "uniform_inactive"
+    objective = native.loss + native.penalty
+    assert objective == pytest.approx(scipy.loss + scipy.penalty, rel=1e-6)
+    for k in TRUE:
+        assert native.best_pars[k] == pytest.approx(scipy.best_pars[k], rel=1e-5)
+
+
+def test_map_inside_a_flat_prior_region(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
+    from mxlpy.distributions import SoftBounds  # noqa: PLC0415
+
+    kwargs: dict[str, object] = {
+        "prior": {"k1": SoftBounds(0.2, 0.9, 0.05)},
+        "loss_fn": fit.GaussianNll(0.02),
+    }
+    native = _fit(caplog, data=_noisy_data(), **kwargs)
+    _assert_native(caplog, backend)
+    scipy = _scipy_map(**kwargs)
+    assert native.loss + native.penalty == pytest.approx(
+        scipy.loss + scipy.penalty, rel=1e-6
+    )
+    assert 0.2 <= native.best_pars["k1"] <= 0.9
+
+
+def test_binding_hard_box_ends_inside_with_a_warning(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
+    """True k1 = 0.5 lies above the box: every step out of it is rejected.
+
+    No parity with scipy: Levenberg-Marquardt approaches the bound
+    asymptotically, so where it stops depends on its step history.
+    """
+    from mxlpy.distributions import Uniform  # noqa: PLC0415
+
+    res = _fit(
+        caplog,
+        data=_noisy_data(),
+        p0={"k1": 0.3, "k2": 0.7},
+        prior={"k1": Uniform(0.1, 0.4)},
+        loss_fn=fit.GaussianNll(0.02),
+    )
+    _assert_native(caplog, backend)
+    assert 0.1 <= res.best_pars["k1"] <= 0.4
+    assert res.best_pars["k1"] == pytest.approx(0.4, rel=1e-5)
+    assert "edge of the support of the prior of 'k1'" in caplog.text
+
+
+@pytest.mark.parametrize("transform", [None, "log"])
+def test_start_outside_the_support_fails(
+    caplog: pytest.LogCaptureFixture, backend: _Backend, transform: str | None
+) -> None:
+    from mxlpy.distributions import Uniform  # noqa: PLC0415
+
+    with caplog.at_level(logging.WARNING):
+        res = fit.time_course(
+            _model(),
+            p0=P0,
+            data=_noisy_data(),
+            prior={"k1": Uniform(0.1, 1.0)},  # p0 k1 = 1.5
+            loss_fn=fit.GaussianNll(0.02),
+            minimizer=NATIVE,
+            transform=transform,  # type: ignore[arg-type]
+        )
+    assert isinstance(res.value, FitFailure)
+    assert "p0 of 'k1' lies outside the support of its prior" in str(
+        res.value.extra_info
+    )
+    assert "instead of the compiled loop" not in caplog.text
+    assert not backend.runs  # rejected before the compiled loop
+
+
+@pytest.mark.parametrize("edge", ["lower", "upper"])
+def test_start_on_a_box_edge_is_legal(
+    caplog: pytest.LogCaptureFixture, backend: _Backend, edge: str
+) -> None:
+    """Also log-fitted, where exp(ln(theta)) can round out of the box."""
+    from mxlpy.distributions import Uniform  # noqa: PLC0415
+
+    lo, hi = 0.3, 0.7
+    kwargs: dict[str, object] = {
+        "p0": {"k1": lo if edge == "lower" else hi, "k2": 0.7},
+        "prior": {"k1": Uniform(lo, hi)},
+        "loss_fn": fit.GaussianNll(0.02),
+    }
+    res = _fit(caplog, data=_noisy_data(), transform="log", **kwargs)
+    _assert_native(caplog, backend)
+    # The box is inactive at the optimum (k1 = 0.5)
+    scipy = _scipy_map(**kwargs)
+    for k in TRUE:
+        assert res.best_pars[k] == pytest.approx(scipy.best_pars[k], rel=1e-5)
+
+
+def _laplace() -> dict[str, object]:
+    from mxlpy.distributions import Laplace  # noqa: PLC0415
+
+    return {"prior": {"k1": Laplace(0.5, 0.1)}}
+
+
+def _beta() -> dict[str, object]:
+    from mxlpy.distributions import Beta  # noqa: PLC0415
+
+    # p0 inside its support (0, 1)
+    return {"prior": {"k1": Beta(2.0, 3.0)}, "p0": {"k1": 0.4, "k2": 0.7}}
+
+
+def _l1() -> dict[str, object]:
+    return {"penalty": fit.L1Penalty(["k1"], weight=1e-3)}
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        (_laplace, "the prior of 'k1' (Laplace) can't be compiled"),
+        (_beta, "the prior of 'k1' (Beta) can't be compiled"),
+        (_l1, "the penalty L1Penalty can't be compiled"),
+    ],
+)
+def test_other_priors_and_penalties_fall_back_to_scipy(
+    caplog: pytest.LogCaptureFixture, make: Any, reason: str
+) -> None:
+    kwargs = make() | {"loss_fn": fit.GaussianNll(0.02)}
+    native = _fit(caplog, data=_noisy_data(), **kwargs)
+    assert (
+        f"Fitting with scipy instead of the compiled loop, as {reason}" in caplog.text
+    )
     scipy = fit.time_course(
         _model(),
-        p0=P0,
-        data=_noisy_data(),
-        prior=prior,
-        loss_fn=loss,
+        **({"p0": P0, "data": _noisy_data()} | kwargs),  # type: ignore[arg-type]
         minimizer=fit.LeastSquaresMinimizer(method="lm"),
     ).unwrap_or_err()
     for k in TRUE:
@@ -699,6 +890,7 @@ def test_no_working_backend_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
 _FIT_FUNCTIONS = [
     "mxn_fit_set_fns",
     "mxn_fit_set_cancel_fn",
+    "mxn_fit_set_priors",
     "mxn_fit_init",
     "mxn_fit_chunk",
     "mxn_fit_residual_norm",
@@ -737,6 +929,8 @@ def test_both_backends_call_the_same_entry_points() -> None:
         ct.POINTER(ct.c_double): "doubles",
     }
     assert [k for k, _ in args] == [kinds[t] for t in lib.mxn_fit_init.argtypes]
+    priors = _native._prior_args(p)
+    assert [k for k, _ in priors] == [kinds[t] for t in lib.mxn_fit_set_priors.argtypes]
 
 
 def _residual_norm(p: _native._Problem, pars: np.ndarray, **settings: Any) -> float:

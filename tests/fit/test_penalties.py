@@ -16,7 +16,12 @@ from mxlpy.distributions import (
     Uniform,
 )
 from mxlpy.fit._gradient import Transform
-from mxlpy.fit.penalties import PriorPenalty, collect_penalties
+from mxlpy.fit.penalties import (
+    PriorPenalty,
+    _prior_row,
+    _prior_row_derivative,
+    collect_penalties,
+)
 from mxlpy.types import Array
 
 NLL = fit.GaussianNll(1.0)
@@ -206,6 +211,70 @@ def test_prior_jacobian_for_any_magnitude(x: float) -> None:
     jac = PriorPenalty(prior).jacobian(np.array([2 * x, 2 * x]))
     assert jac[0, 0] == pytest.approx(1 / (2 * x), rel=1e-6)
     assert jac[1, 1] == pytest.approx(1 / (2 * x * math.log(10) * 0.5), rel=1e-6)
+
+
+# (prior, kinks in x): the edges of the flat region or box, the Normal's centre
+_ROW_PRIORS = {
+    "normal": (Normal(0.5, 0.2), [0.5]),
+    "lognormal": (LogNormal(math.log(2.0), 0.3), [2.0]),
+    "softbounds": (SoftBounds(1.0, 3.0, 0.4), [1.0, 3.0]),
+    "softbounds_log": (SoftBounds(1.0, 100.0, 0.5, log=True), [1.0, 100.0]),
+    "uniform": (Uniform(1.0, 3.0), [1.0, 3.0]),
+    "loguniform": (LogUniform(1.0, 3.0), [1.0, 3.0]),
+}
+
+
+@pytest.mark.parametrize("name", list(_ROW_PRIORS))
+def test_prior_row_derivative_matches_finite_differences(name: str) -> None:
+    """The one helper behind PriorPenalty.jacobian and the compiled fit's prior rows.
+
+    Checked against central differences of `penalty_residual` itself (not of
+    the row form), left and right of every kink, so a derivative bug shared by
+    both consumers can't hide. At a kink the slope is the inside one, 0; the
+    Normal / LogNormal centre is no kink.
+    """
+    prior, kinks = _ROW_PRIORS[name]
+    row = _prior_row(prior)
+    assert row is not None
+    smooth_centre = name in ("normal", "lognormal")
+    points = [k * f for k in kinks for f in (0.7, 0.999, 1.001, 1.3)] + [0.05, 500.0]
+    for x in points:
+        h = 1e-7 * x
+        up, down = prior.penalty_residual(x + h), prior.penalty_residual(x - h)
+        if not (math.isfinite(up) and math.isfinite(down)):
+            # outside a hard box: infinite residual, flat for the minimizer
+            assert _prior_row_derivative(row, x) == 0.0, x
+            continue
+        fd = (up - down) / (2 * h)
+        assert _prior_row_derivative(row, x) == pytest.approx(fd, rel=1e-6, abs=1e-9), x
+    for k in kinks:
+        got = _prior_row_derivative(row, k)
+        if smooth_centre:
+            h = 1e-7 * k
+            fd = (prior.penalty_residual(k + h) - prior.penalty_residual(k - h)) / (
+                2 * h
+            )
+            assert got == pytest.approx(fd, rel=1e-6), k
+            assert got != 0
+        else:
+            assert got == 0.0, k
+    # PriorPenalty.jacobian is the helper, scaled by sqrt(weight)
+    x = np.array([kinks[0] * 0.7])
+    jac = PriorPenalty({"p": prior}, weight=4.0).jacobian(x)
+    assert jac[0, 0] == 2.0 * _prior_row_derivative(row, float(x[0]))
+
+
+def test_prior_row_only_for_its_families() -> None:
+    assert _prior_row(Laplace(0.0, 1.0)) is None
+    assert _prior_row(Normal(0.0, 0.0)) is None
+    assert _prior_row(Normal(0.0, -1.0)) is None
+    assert _prior_row(Uniform(2.0, 1.0)) is None
+
+    class Wider(Normal):
+        def penalty_residual(self, x: float) -> float:
+            return super().penalty_residual(x) / 2
+
+    assert _prior_row(Wider(0.0, 1.0)) is None
 
 
 def test_weighted_prior_penalty() -> None:

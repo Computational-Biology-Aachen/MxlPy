@@ -137,12 +137,93 @@ class PriorPenalty:
         )
 
     def jacobian(self, values: Array) -> Array:
-        """Diagonal derivative of `residuals`, by central differences."""
+        """Diagonal derivative of `residuals`.
+
+        Analytic for Normal, LogNormal, SoftBounds, Uniform and LogUniform (see
+        `_prior_row`; 0 at a kink of the flat region and outside a hard box),
+        central differences for the other priors.
+        """
         out = np.zeros((len(values), len(values)))
         for i, (p, x) in enumerate(zip(self.prior.values(), values, strict=True)):
-            fn = cast(Any, p).penalty_residual
-            out[i, i] = math.sqrt(self.weight) * _derivative(fn, float(x))
+            row = _prior_row(p)
+            d = (
+                _prior_row_derivative(row, float(x))
+                if row is not None
+                else _derivative(cast(Any, p).penalty_residual, float(x))
+            )
+            out[i, i] = math.sqrt(self.weight) * d
         return out
+
+
+# Transforms u = T(x) of `_prior_row`, the codes of mxl-solvers' jacobian_set_priors
+_ROW_ID, _ROW_LN, _ROW_LOG10 = 0, 1, 2
+
+
+def _prior_row(prior: Prior) -> tuple[int, float, float, float] | None:
+    """The pseudo-residual of a prior as one generic row, None if it has no such form.
+
+    Returns (transform, lo, hi, scale): `penalty_residual(x) = f(T(x))` with
+    `T` the identity, ln or log10 and `f(u) = (u - hi) / scale` above `hi`,
+    `(u - lo) / scale` below `lo`, 0 in between (inclusive). `lo = hi` is a
+    Normal, scale 0 a hard box (infinite outside). The compiled fit
+    (`mxlpy.fit._native`) evaluates priors in this form, and
+    `PriorPenalty.jacobian` differentiates it. Exact types only: a subclass may
+    change `penalty_residual`.
+    """
+    from mxlpy.distributions import (  # noqa: PLC0415
+        LogNormal,
+        LogUniform,
+        Normal,
+        SoftBounds,
+        Uniform,
+    )
+
+    kind = type(prior)
+    row: tuple[int, float, float, float]
+    if kind is Normal:
+        n = cast(Normal, prior)
+        row = (_ROW_ID, n.loc, n.loc, n.scale)
+    elif kind is LogNormal:
+        ln = cast(LogNormal, prior)
+        row = (_ROW_LN, ln.mean, ln.mean, ln.sigma)
+    elif kind is SoftBounds:
+        sb = cast(SoftBounds, prior)
+        row = (_ROW_LOG10 if sb.log else _ROW_ID, *sb._bounds_u, sb.scale)  # noqa: SLF001
+    elif kind in (Uniform, LogUniform):
+        u = cast(Uniform | LogUniform, prior)
+        # LogUniform's penalty is flat on log(x): a box on x like Uniform's
+        row = (_ROW_ID, u.lower_bound, u.upper_bound, 0.0)
+    else:
+        return None
+    transform, lo, hi, scale = (row[0], *(float(v) for v in row[1:]))
+    box = kind in (Uniform, LogUniform)
+    if not (lo <= hi and math.isfinite(scale) and (scale == 0.0 if box else scale > 0)):
+        return None
+    return transform, lo, hi, scale
+
+
+def _prior_row_derivative(row: tuple[int, float, float, float], x: float) -> float:
+    """d/dx of the row's `f(T(x))`, see `_prior_row`.
+
+    0 inside `[lo, hi]` including its edges (the slope inside at a kink), and
+    where the residual is infinite (outside a hard box, x <= 0 under a
+    logarithm), which the minimizer sees as flat. A Normal (lo = hi) has no
+    kink.
+    """
+    transform, lo, hi, scale = row
+    if not math.isfinite(x):
+        return 0.0
+    if transform == _ROW_ID:
+        u, du = x, 1.0
+    elif x <= 0:
+        return 0.0
+    elif transform == _ROW_LN:
+        u, du = math.log(x), 1 / x
+    else:
+        u, du = math.log10(x), 1 / (x * math.log(10))
+    if u > hi or u < lo:
+        return 0.0 if scale == 0 else du / scale
+    return du / scale if lo == hi and scale > 0 else 0.0
 
 
 def _check_weight(weight: float) -> None:

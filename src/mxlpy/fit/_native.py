@@ -6,9 +6,10 @@ The model, its forward sensitivities (`dS/dt = J S + df/dtheta`, by forward-mode
 differentiation of the lowered model) and the derived targets with their gradients
 are compiled by one of the Native integrator's backends (llvm or wasm). The solver
 library's `mxn_fit_*` (mxlpy-native for llvm, MxlPy's solvers.wasm for wasm) then
-runs cminpack's `lmder` over them, with one augmented solve per Jacobian. Both
-backends run the same C with the same call sequence. Problems the compiled loop
-can't express fall back to the scipy backend.
+runs cminpack's `lmder` over them, with one augmented solve per Jacobian. Priors
+of the five families `_prior_row` knows are extra residual rows of that loop.
+Both backends run the same C with the same call sequence. Problems the compiled
+loop can't express fall back to the scipy backend.
 
 The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import ctypes as ct
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -28,7 +30,13 @@ from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy.fit._gradient import GradientResidual, _TransformedGradient
 from mxlpy.fit.callbacks import untracked
 from mxlpy.fit.losses import GaussianNll, as_noise
-from mxlpy.fit.penalties import _Penalised
+from mxlpy.fit.penalties import (
+    PriorPenalty,
+    _FixedPenalty,
+    _Penalised,
+    _PenalisedGradient,
+    _prior_row,
+)
 from mxlpy.fit.residuals import _apply_updates
 from mxlpy.integrators._native.calls import Arg, call_llvm, call_wasm, pointers
 from mxlpy.integrators._native.compiled import (
@@ -104,15 +112,84 @@ class _Problem:
     data_y: Array
     n_derived: int
     compiled: list[Any] = field(default_factory=list)
+    priors: list[_PriorRow] = field(default_factory=list)
 
 
-def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
-    if isinstance(residual_fn, _TransformedGradient) and isinstance(
-        residual_fn.inner, GradientResidual
-    ):
-        return residual_fn.inner, set(residual_fn.log)
-    if isinstance(residual_fn, GradientResidual):
-        return residual_fn, set()
+@dataclass(frozen=True)
+class _PriorRow:
+    """One row of mxn_fit_set_priors: `mult * f(T(theta[col]))`, see `_prior_row`."""
+
+    name: str
+    col: int
+    transform: int
+    lo: float
+    hi: float
+    scale: float
+    mult: float
+
+    def contains(self, value: float) -> bool:
+        """Whether `value` lies in the support: not outside a hard box, > 0 under a log."""
+        if not math.isfinite(value):
+            return False
+        if self.transform != 0:
+            if value <= 0:
+                return False
+            value = math.log(value) if self.transform == 1 else math.log10(value)
+        return self.scale > 0 or self.lo <= value <= self.hi
+
+    def at_edge(self, value: float) -> bool:
+        """Whether `value` lies on a bound of a hard box, within lmder's xtol scale."""
+        return self.scale == 0 and any(
+            abs(value - b) <= 1e-6 * max(1.0, abs(b))
+            for b in (self.lo, self.hi)
+            if math.isfinite(b)
+        )
+
+
+def _prior_rows(penalised: _PenalisedGradient, names: list[str]) -> list[_PriorRow]:
+    """The penalties of a fit as prior rows, in the order of their residuals.
+
+    `PriorPenalty`s (also with some of their parameters fixed, `_FixedPenalty`:
+    rows of the free ones only) of priors `_prior_row` knows. Anything else
+    raises `NativeUnsupported` naming it. The rows are scaled like
+    `_PenalisedGradient.residuals` scales the pseudo-residuals.
+    """
+    scale = penalised._residual_scale()  # noqa: SLF001
+    rows: list[_PriorRow] = []
+    for penalty in penalised.penalties:
+        inner = penalty.inner if isinstance(penalty, _FixedPenalty) else penalty
+        if not isinstance(inner, PriorPenalty):
+            msg = f"the penalty {type(inner).__name__} can't be compiled"
+            raise NativeUnsupported(msg)
+        mult = math.sqrt(inner.weight) * scale
+        for name in penalty.names:
+            prior = inner.prior[name]
+            if (row := _prior_row(prior)) is None:
+                msg = (
+                    f"the prior of {name!r} ({type(prior).__name__}) can't be compiled"
+                )
+                raise NativeUnsupported(msg)
+            rows.append(_PriorRow(name, names.index(name), *row, mult=mult))
+    return rows
+
+
+def _unwrap(
+    residual_fn: Residual,
+) -> tuple[GradientResidual, set[str], _PenalisedGradient | None]:
+    """The fit's residual, its log-fitted names and its penalties (if any).
+
+    The wrappers are `_TransformedGradient(_PenalisedGradient(GradientResidual))`,
+    each optional: penalties apply to the untransformed values.
+    """
+    log: set[str] = set()
+    inner: Any = residual_fn
+    if isinstance(inner, _TransformedGradient):
+        log, inner = set(inner.log), inner.inner
+    penalised = None
+    if isinstance(inner, _PenalisedGradient):
+        penalised, inner = inner, inner.inner
+    if isinstance(inner, GradientResidual):
+        return inner, log, penalised
     msg = "The native backend needs residual vectors, fit with one of the residual functions of mxlpy.fit.residuals"
     raise TypeError(msg)
 
@@ -316,6 +393,20 @@ def _cancel_requested() -> int:
 _CANCEL_CALLBACK = ct.CFUNCTYPE(ct.c_int)(_cancel_requested)
 
 
+def _prior_args(p: _Problem) -> list[Arg]:
+    """mxn_fit_set_priors' arguments, in its order (n = 0 without priors)."""
+    rows = p.priors
+    return [
+        ("i", len(rows)),
+        ("ints", [r.col for r in rows]),
+        ("ints", [r.transform for r in rows]),
+        ("doubles", [r.lo for r in rows]),
+        ("doubles", [r.hi for r in rows]),
+        ("doubles", [r.scale for r in rows]),
+        ("doubles", [r.mult for r in rows]),
+    ]
+
+
 def _library() -> ct.CDLL:
     import mxlpy_native  # noqa: PLC0415
 
@@ -324,6 +415,8 @@ def _library() -> ct.CDLL:
     lib.mxn_fit_set_fns.restype = None
     lib.mxn_fit_set_cancel_fn.argtypes = [ct.c_void_p]
     lib.mxn_fit_set_cancel_fn.restype = None
+    lib.mxn_fit_set_priors.restype = ct.c_int
+    lib.mxn_fit_set_priors.argtypes = [ct.c_int, _IP, _IP, _DP, _DP, _DP, _DP]
     lib.mxn_fit_init.restype = ct.c_int
     lib.mxn_fit_init.argtypes = [
         ct.c_int, _DP, ct.c_int, _DP, ct.c_int, _IP, _IP,
@@ -357,6 +450,9 @@ class _LlvmFit:
         self.lib.mxn_fit_set_cancel_fn(
             ct.cast(_CANCEL_CALLBACK, ct.c_void_p) if on else None
         )
+
+    def set_priors(self, args: list[Arg]) -> int:
+        return int(call_llvm(self.lib.mxn_fit_set_priors, args))
 
     def init(self, args: list[Arg]) -> int:
         return int(call_llvm(self.lib.mxn_fit_init, args))
@@ -413,6 +509,9 @@ class _WasmFit:
         index = self.rt.host_index(_cancel_requested) if on else 0
         self._call("mxn_fit_set_cancel_fn", [("i", index)])
 
+    def set_priors(self, args: list[Arg]) -> int:
+        return int(self._call("mxn_fit_set_priors", args))
+
     def init(self, args: list[Arg]) -> int:
         return int(self._call("mxn_fit_init", args))
 
@@ -455,6 +554,10 @@ def _run(
         # stops the fit within one evaluation (one ODE solve)
         fit.set_cancel(on=True)
         try:
+            # Taken over by the next init: every fit sets them, so none leak
+            if (rc := fit.set_priors(_prior_args(p))) != 0:
+                msg = f"the compiled fit couldn't store its priors (code {rc})"
+                raise NativeUnsupported(msg)
             rc = fit.init(args)
             if rc != 0:
                 msg = f"the compiled fit couldn't start (code {rc})"
@@ -525,6 +628,29 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     )
 
 
+def _off_box_edges(
+    values: dict[str, float], priors: list[_PriorRow], log: set[str]
+) -> dict[str, float]:
+    """Log-fitted start values within 1e-12 of a hard box's bound moved 1e-12 inside it.
+
+    A start on a bound is legal, but log-fitted values make round trips that
+    are a few ULP off (up to about |ln theta| / 2): theta = 10**log10(p0) from
+    the minimizer's log10 space, and exp(ln theta) in the compiled loop, which
+    fits x = ln theta. Either can land just outside the box.
+    """
+    out = dict(values)
+    for r in priors:
+        v = out[r.name]
+        if r.name not in log or r.scale != 0 or r.transform != 0:
+            continue
+        mid = (r.lo + r.hi) / 2
+        if abs(v - r.lo) <= 1e-12 * abs(r.lo):
+            out[r.name] = min(r.lo * (1 + 1e-12), mid)
+        elif abs(v - r.hi) <= 1e-12 * abs(r.hi):
+            out[r.name] = max(r.hi * (1 - 1e-12), mid)
+    return out
+
+
 def least_squares(
     residual_fn: Residual,
     p0: dict[str, float],
@@ -540,33 +666,34 @@ def least_squares(
     Runs compiled on Native's llvm or wasm backend: the runner's if its `Native`
     names one, else the first that works (llvm, then wasm). A named backend that
     can't be used raises ImportError.
+    Priors run compiled as extra residual rows: Normal, LogNormal, SoftBounds,
+    Uniform and LogUniform, also with some of their parameters fixed and with a
+    weight. A start outside the support of a prior (outside a Uniform's or
+    LogUniform's bounds, or <= 0 under a LogNormal or log SoftBounds) is a
+    failed fit, and a fit ending on a Uniform's or LogUniform's bound warns
+    (Levenberg-Marquardt stops there when every step leaves the box).
     Fits the compiled loop can't express fall back to the scipy backend with a
     one-time warning: models that don't lower or use arrays, events, a
     `postprocess_fn`, fitted initial values or initial values depending on
-    fitted parameters, relative noise, scenarios, priors and penalties, joint
-    fits, no working Native backend, and a trap in the wasm backend (for that
-    fit only).
+    fitted parameters, relative noise, scenarios, other priors (Laplace, Beta,
+    Skewnorm, GaussianKde) and penalties, joint fits, no working Native
+    backend, and a trap in the wasm backend (for that fit only).
     """
     # Progress tracking can't see into the compiled loop, only the fallbacks
     tracked_fn, residual_fn = residual_fn, untracked(residual_fn)
-    if isinstance(residual_fn, _Penalised) or isinstance(
-        getattr(residual_fn, "inner", None), _Penalised
-    ):
-        _warn_once(
-            "Fitting with scipy instead of the compiled loop, as priors and penalties can't be compiled"
-        )
-        return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
-            tracked_fn, p0, bounds
-        )
     try:
-        residual, log = _unwrap(residual_fn)
+        residual, log, penalised = _unwrap(residual_fn)
     except TypeError:
         if not callable(getattr(residual_fn, "residuals", None)):
             raise
         # e.g. joint fits, whose residual vectors span several models
-        _warn_once(
-            "Fitting with scipy instead of the compiled loop, as it only runs single fits"
+        reason = (
+            "priors and penalties without residual derivatives can't be compiled"
+            if isinstance(residual_fn, _Penalised)
+            or isinstance(getattr(residual_fn, "inner", None), _Penalised)
+            else "it only runs single fits"
         )
+        _warn_once(f"Fitting with scipy instead of the compiled loop, as {reason}")
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
             tracked_fn, p0, bounds
         )
@@ -575,7 +702,14 @@ def least_squares(
     runner = residual.settings.runner
     try:
         backend, solver, rtol, atol = _solver_settings(runner)
+        names = list(values)
+        priors = [] if penalised is None else _prior_rows(penalised, names)
+        values = _off_box_edges(values, priors, log)
+        if outside := [r.name for r in priors if not r.contains(values[r.name])]:
+            msg = f"p0 of {outside[0]!r} lies outside the support of its prior"
+            return Result(FitFailure(extra_info=[msg]))
         problem = _build(residual, values, log, backend)
+        problem.priors = priors
         info, pars = _run(
             problem,
             solver=solver,
@@ -592,6 +726,10 @@ def least_squares(
         )
 
     fitted = {k: float(pars[i]) for k, i in zip(values, problem.theta, strict=True)}
+    for name in dict.fromkeys(r.name for r in priors if r.at_edge(fitted[r.name])):
+        _LOGGER.warning(
+            "The fit stopped at the edge of the support of the prior of %r", name
+        )
     # Back to the minimizer's (possibly log10) parameters
     parameters = {k: float(np.log10(v)) if k in log else v for k, v in fitted.items()}
     # Through the tracker, so the callback sees the optimum
