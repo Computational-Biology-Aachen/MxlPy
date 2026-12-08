@@ -296,10 +296,10 @@ differentiable_op_fields:
 switch_time_sensitivities:
   description: Derivatives w.r.t. step durations / switch times (jump terms, cumulative boundaries, `from`-offset shift)
   providers:
-    - analysis._switch_times.forward_jump
-    - analysis._switch_times.adjoint_jump
-    - analysis._switch_times.boundaries
-    - analysis._switch_times.offset_derivatives
+    - analysis._switch_times.bind_durations
+    - analysis._switch_times.end_expressions
+    - analysis._ops.ForwardCarrier
+    - analysis._ops.AdjointRecorder
   requirers:
     - design._gradient_eig._tree_pce_gradient
 

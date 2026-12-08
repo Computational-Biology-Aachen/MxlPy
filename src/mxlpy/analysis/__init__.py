@@ -39,6 +39,7 @@ from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy.analysis import _expr, _frame, _model, _ops
 from mxlpy.analysis._integrator import Fallbacks, default_integrator
 from mxlpy.analysis._spec import Analysis, Scenario, from_file
+from mxlpy.analysis._switch_times import bind_durations
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -245,7 +246,8 @@ def execute(
         executor = _ops.Executor(model, choose)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             raw = executor.execute(
-                _ops.lower(analysis.scenarios), set(analysis.scenarios)
+                _ops.lower(bind_durations(analysis.scenarios, model)),
+                set(analysis.scenarios),
             )
     columns = next((df.columns for df in raw.values() if df is not None), pd.Index([]))
     scenarios: dict[str, pd.DataFrame] = {}

@@ -276,6 +276,7 @@ def _with_values(candidate: Candidate, values: Array) -> Candidate:
     times: Any = candidate.times
     crn = candidate._crn_times  # noqa: SLF001
     columns: set[int] = set()
+    durations: dict[int, float] = {}
     i = 0
     for _, location, free in locations:
         v = values[i : i + free.size]
@@ -292,9 +293,13 @@ def _with_values(candidate: Candidate, values: Array) -> Candidate:
             case ("protocol", row, col):
                 cast("pd.DataFrame", protocol).iloc[row, col] = float(v[0])
                 columns.add(col)
+            case ("durations", row):
+                durations[row] = float(v[0])
     if protocol is not None:
         for col in columns:
             protocol.isetitem(col, protocol.iloc[:, col].astype(float))
+        if durations:
+            protocol.index = _step_ends(protocol.index, durations)
     return replace(
         candidate,
         times=times,
@@ -303,6 +308,19 @@ def _with_values(candidate: Candidate, values: Array) -> Candidate:
         protocol=protocol,
         _crn_times=crn,
     )
+
+
+def _step_ends(index: pd.Index, free: Mapping[int, float]) -> pd.Index:
+    """Step ends of an index of durations (`Free` ones given by `free`)."""
+    seconds = [
+        free[i]
+        if i in free
+        else pd.Timedelta(d).total_seconds()
+        if isinstance(d, pd.Timedelta)
+        else float(d)
+        for i, d in enumerate(index)
+    ]
+    return pd.Index(pd.to_timedelta(np.cumsum(seconds), unit="s"), name=index.name)
 
 
 def _multistart(

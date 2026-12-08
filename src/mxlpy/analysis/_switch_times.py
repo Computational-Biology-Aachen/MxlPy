@@ -3,21 +3,29 @@
 """Differentiable switch times of scenarios and protocols (#288 Phase 3b, #294).
 
 Durations are bound via `design.Free` and via expression-valued step
-durations in Python-built scenarios / protocols (lowering evaluates a
-duration as a `Value`). Allowing `param.` in step durations of analysis
-FILES is a follow-up in mxl-schemas, not part of this.
+durations in Python-built scenarios / protocols (`{"duration": <Value>}`).
+Allowing `param.` in step durations of analysis FILES is a follow-up in
+mxl-schemas, not part of this.
+
+`bind_durations` evaluates the expressions at the model's parameter values
+before a scenario runs (keeping each under `"durationExpr"`), so offsets,
+retimed output times and lowering see numbers; `_ops._protocol_ops` gives
+every `IntegrateTo` of such a protocol its start and end as expressions on
+the run's clock (cumulative: a duration moves every later boundary).
 
 Every op boundary is a switch time τ in absolute output time; data times
-stay fixed. The optimiser / `design.Free` sees durations (bounds ≥ 0,
-`min_spacing`), internally they are cumulative: a duration moves every later
-boundary, and a prefix's end moves its children's local clocks (the chain
-through `_conditions.start_offset` / `output_window`).
+stay fixed. At τ the state is reset by g (a `SetValues`; identity for a pure
+parameter step) and the right-hand side switches from f(x⁻, p⁻) to
+f(x⁺, p⁺). The derivative carriers apply this split across the boundary,
+which also covers a prefix's end moving its continuations' clocks (`from`
+offsets) and `pre` runs (whose boundaries aren't on the output clock):
 
-At τ the state is reset by g (a `SetValues`; identity for a pure parameter
-step) and the right-hand side switches from f(x⁻, p⁻) to f(x⁺, p⁺):
-
-- forward: S⁺ += ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺)) dτ
-- adjoint: d/dτ = λ(τ⁺)ᵀ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺))   (AMICI's stauB)
+- forward: S += f(x_end)·dτ_end after an op, S -= f(x_start)·dτ_start
+  before the next one, so across a switch
+  S⁺ += ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺)) dτ;
+- adjoint: θ += (λ_endᵀ f(x_end)) dτ_end - (λ_startᵀ f(x_start)) dτ_start
+  per op, so across a switch d/dτ = λ(τ⁺)ᵀ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺))
+  (AMICI's stauB).
 
 An observation exactly on a switch keeps MxlPy's convention: a time point on
 a step's end belongs to that step (left limit; AMICI uses the right limit).
@@ -26,27 +34,26 @@ The objective is non-smooth where τ crosses an observation time.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import functools
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from mxlpy._planned import todo
-from mxlpy.analysis._conditions import start_offset
-from mxlpy.analysis._model import evaluate_value
+from mxlpy.analysis._model import Ids, evaluate_value
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
-    from mxlpy.analysis._model import Ids
-    from mxlpy.analysis._spec import Scenario, Value
-    from mxlpy.types import Array
+    from mxlpy.analysis._spec import Node, Scenario, Value
+    from mxlpy.types import Array, DynamicModel
 
 __all__ = [
-    "adjoint_jump",
-    "boundaries",
+    "bind_durations",
+    "duration_number",
     "duration_values",
-    "forward_jump",
-    "offset_derivatives",
+    "end_expressions",
+    "moves",
 ]
 
 
@@ -58,41 +65,139 @@ def duration_values(
 ) -> Array:
     """Step durations evaluated as `Value`s (numbers or expressions), each ≥ 0.
 
-    Raises for negative durations; their gradients w.r.t. fitted / design
-    names come from `_model.value_gradient`.
+    Raises for negative or non-finite durations; their gradients w.r.t.
+    fitted / design names come from `_model.value_gradient`.
     """
     values = np.array(
         [evaluate_value(d, parameters, variables, ids) for d in durations],
         dtype=float,
     )
-    todo(294, values)
+    if bad := [float(v) for v in values if not np.isfinite(v) or v < 0]:
+        msg = f"Step durations must be finite and >= 0, not {bad}"
+        raise ValueError(msg)
+    return values
 
 
-def boundaries(durations: Array, offset: float) -> tuple[Array, Array]:
-    """Switch times τ_i = offset + Σ_{j≤i} d_j and dτ/d(durations).
+def _runs(s: Scenario) -> list[Node]:
+    """Every run node of `s` itself (not its prefix): `pre`, stages, simulate."""
+    out = list(s.pre)
+    if s.stages is not None:
+        out += [st["simulate"] for st in s.stages]
+    elif s.simulate is not None:
+        out.append(s.simulate)
+    return out
 
-    The Jacobian is lower-triangular ones: a duration moves every later
-    boundary. `offset` is the scenario's start in output time (its `from`
-    chain's end), whose own derivatives come from `offset_derivatives`.
+
+def moves(s: Scenario) -> bool:
+    """Whether a step duration of the chain of `s` is an expression (bound or not)."""
+    return any(
+        isinstance(_expression(step), dict)
+        for c in s.chain()
+        for run in _runs(c)
+        if run.get("kind") == "protocol"
+        for step in run["steps"]
+    )
+
+
+def duration_number(step: Mapping[str, Any]) -> float:
+    """A step's duration as a number; raises for an unbound expression."""
+    d = step["duration"]
+    if isinstance(d, dict):
+        msg = (
+            "Expression step durations depend on parameter values: "
+            "`_switch_times.bind_durations` evaluates them for a model"
+        )
+        raise ValueError(msg)  # noqa: TRY004
+    return float(d)
+
+
+def _expression(step: Mapping[str, Any]) -> Value:
+    """A step's duration as given: its expression if bound, else itself."""
+    return step.get("durationExpr", step["duration"])
+
+
+def _bind_run(
+    sim: Node | None, parameters: Callable[[], Mapping[str, float]], ids: Ids
+) -> Any:
+    """A run node with its expression durations evaluated (itself without any)."""
+    if sim is None or sim.get("kind") != "protocol":
+        return sim
+    steps = list(sim["steps"])
+    if not any(isinstance(_expression(s), dict) for s in steps):
+        return sim
+    values = duration_values([_expression(s) for s in steps], parameters(), {}, ids)
+    bound = [
+        {**s, "duration": float(v), "durationExpr": _expression(s)}
+        if isinstance(_expression(s), dict)
+        else s
+        for s, v in zip(steps, values, strict=True)
+    ]
+    return {**sim, "steps": bound}
+
+
+def bind_durations(
+    scenarios: Mapping[str, Scenario], model: DynamicModel
+) -> dict[str, Scenario]:
+    """`scenarios` with their expression durations evaluated at `model`'s values.
+
+    Scenarios (and `from` prefixes) without expression durations are kept
+    as they are, so their identity (the prefix cache's key) doesn't change.
+    Bound steps keep the expression under `"durationExpr"`, so binding again
+    re-evaluates it. Durations read parameters only (`param.<id>`); the
+    model's parameter values are only computed when some duration needs them.
     """
-    taus = offset + np.cumsum(durations)
-    todo(294, taus, np.tril(np.ones((len(durations), len(durations)))))
+    ids = Ids.of(model)
+    parameters = functools.cache(lambda: dict(model.get_parameter_values()))
+    memo: dict[int, Scenario] = {}
+
+    def bind(s: Scenario) -> Scenario:
+        if (done := memo.get(id(s))) is not None:
+            return done
+        parent = None if s.from_ is None else bind(s.from_)
+        pre = tuple(_bind_run(p, parameters, ids) for p in s.pre)
+        simulate = _bind_run(s.simulate, parameters, ids)
+        stages = (
+            None
+            if s.stages is None
+            else tuple(
+                st
+                if (run := _bind_run(st["simulate"], parameters, ids)) is st["simulate"]
+                else {**st, "simulate": run}
+                for st in s.stages
+            )
+        )
+        same = (
+            parent is s.from_
+            and simulate is s.simulate
+            and all(a is b for a, b in zip(pre, s.pre, strict=True))
+            and (
+                stages is None
+                or all(a is b for a, b in zip(stages, s.stages or (), strict=True))
+            )
+        )
+        out = (
+            s
+            if same
+            else replace(s, from_=parent, pre=pre, simulate=simulate, stages=stages)
+        )
+        memo[id(s)] = out
+        return out
+
+    return {name: bind(s) for name, s in scenarios.items()}
 
 
-def offset_derivatives(s: Scenario, names: Sequence[str]) -> dict[str, float]:
-    """D `start_offset(s)` / d (duration-bound names): the `from`-offset shift.
+def end_expressions(steps: Sequence[Mapping[str, Any]]) -> list[Value] | None:
+    """The steps' ends τ_i = Σ_{j≤i} d_j on the run's clock, as expressions.
 
-    A prefix's end moves its children's local clocks, so the data times of a
-    continuation, fixed in output time, move on its own clock.
+    None if no step has an expression duration (`"durationExpr"`, see
+    `bind_durations`): then no boundary moves.
     """
-    todo(294, start_offset(s), names)
-
-
-def forward_jump(dg_dx: Array, f_minus: Array, f_plus: Array) -> Array:
-    """dS⁺/dτ at a switch: (∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺) (one column of S per τ)."""
-    todo(294, dg_dx @ f_minus - f_plus)
-
-
-def adjoint_jump(lam_plus: Array, dg_dx: Array, f_minus: Array, f_plus: Array) -> float:
-    """D objective / dτ at a switch: λ(τ⁺)ᵀ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺))."""
-    todo(294, float(lam_plus @ forward_jump(dg_dx, f_minus, f_plus)))
+    if not any("durationExpr" in s for s in steps):
+        return None
+    out: list[Value] = []
+    terms: list[Value] = []
+    for s in steps:
+        d = s.get("durationExpr", s["duration"])
+        terms.append(d if isinstance(d, dict) else {"type": "Num", "value": float(d)})
+        out.append({"type": "Add", "children": list(terms)})
+    return out

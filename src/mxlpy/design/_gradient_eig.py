@@ -30,7 +30,6 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit, log_ndtr
 
-from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import (
     AdjointSensitivities,
     Pullback,
@@ -81,6 +80,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from mxlpy.analysis._spec import Scenario, Value
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import Requirement
     from mxlpy.design._information import CandidateInformation
@@ -382,10 +382,6 @@ def _pce_gradient(
     parameters, steady states, or a simulation the pullback doesn't
     reproduce.
     """
-    if any(b.path.startswith("durations.") for b in blocks):
-        # #294 (Phase 3b): free step durations (switch times) only have the
-        # op-tree gradient; protocol / scenario candidates switch to it too
-        todo(294, _tree_pce_gradient(info, candidate, criterion, blocks))
     if candidate.local:
         return None
     if candidate.protocol is not None or candidate.scenario is not None:
@@ -406,50 +402,113 @@ def _time_course_pullback(
 
 
 _CELL = re.compile(r"(?P<column>.+)\[(?P<row>\d+)\]")
+_DURATION = re.compile(r"durations\.(?P<row>\d+)")
 
 
-def _cell_parameter(cell: str) -> str:
-    """The stand-in parameter of the free protocol cell `<column>[<row>]`."""
-    match = cast("re.Match[str]", _CELL.fullmatch(cell))
-    return f"_protocol_cell_{match['column']}_{match['row']}"
+def _free_name(block: _Block) -> str:
+    """The name a free variable is differentiated by.
 
-
-def _free_cells(blocks: list[_Block]) -> list[str]:
-    """The free protocol cells among `blocks`, as `<column>[<row>]`."""
-    return [
-        b.path.removeprefix("protocol.")
-        for b in blocks
-        if b.path.startswith("protocol.")
-    ]
-
-
-# (structure, cells) -> the model with the cells' stand-in parameters, so the
-# per-sample copies of one candidate share their compiled derivatives
-_CELL_MODELS: dict[tuple[str, tuple[str, ...]], DynamicModel] = {}
-
-
-def _with_cell_parameters(
-    base: DynamicModel, candidate: Candidate, cells: list[str]
-) -> DynamicModel:
-    """`base` with a stand-in parameter per free protocol cell, at the cell's value.
-
-    The cells are differentiated as levels reading their stand-ins (#288
-    Phase 3a), see `_tree_pullback`.
+    Model names for `y0.` / `parameters.`, `<column>[<row>]` for protocol
+    cells, the whole path for step durations (`durations.<row>`).
     """
-    protocol = cast("pd.DataFrame", candidate.protocol)
+    if _DURATION.fullmatch(block.path):
+        return block.path
+    return block.path.split(".", 1)[1]
+
+
+def _stand_in(name: str) -> str | None:
+    """The stand-in parameter of a free protocol cell / step duration, else None."""
+    if match := _DURATION.fullmatch(name):
+        return f"_protocol_duration_{match['row']}"
+    if match := _CELL.fullmatch(name):
+        return f"_protocol_cell_{match['column']}_{match['row']}"
+    return None
+
+
+def _stand_in_values(protocol: pd.DataFrame, names: list[str]) -> dict[str, float]:
+    """Stand-ins of the free cells / durations among `names` at the protocol's values."""
     grid = protocol.to_numpy(dtype=float)
-    values = {}
-    for cell in cells:
-        match = cast("re.Match[str]", _CELL.fullmatch(cell))
-        column = cast("int", protocol.columns.get_loc(match["column"]))
-        values[_cell_parameter(cell)] = float(grid[int(match["row"]), column])
-    key = (cast(Any, base)._structure.key, tuple(cells))  # noqa: SLF001
-    if (model := _CELL_MODELS.get(key)) is None:
+    ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
+    durations = np.diff(ends, prepend=0.0)
+    out = {}
+    for name in names:
+        if match := _DURATION.fullmatch(name):
+            value = durations[int(match["row"])]
+        elif match := _CELL.fullmatch(name):
+            column = cast("int", protocol.columns.get_loc(match["column"]))
+            value = grid[int(match["row"]), column]
+        else:
+            continue
+        out[cast("str", _stand_in(name))] = float(value)
+    return out
+
+
+# (structure, stand-ins) -> the model with the stand-in parameters, so the
+# per-sample copies of one candidate share their compiled derivatives
+_STAND_IN_MODELS: dict[tuple[str, tuple[str, ...]], DynamicModel] = {}
+
+
+def _with_stand_ins(
+    base: DynamicModel, candidate: Candidate, names: list[str]
+) -> DynamicModel:
+    """`base` with a stand-in parameter per free protocol cell / step duration.
+
+    At the candidate's values; the cells (levels, #288 Phase 3a) and
+    durations (switch times, Phase 3b) read their stand-ins, see
+    `_tree_pullback`.
+    """
+    values = _stand_in_values(cast("pd.DataFrame", candidate.protocol), names)
+    key = (cast(Any, base)._structure.key, tuple(values))  # noqa: SLF001
+    if (model := _STAND_IN_MODELS.get(key)) is None:
         model = deepcopy(base)
         model.add_parameters(values)
-        _CELL_MODELS[key] = model
+        _STAND_IN_MODELS[key] = model
     model.update_parameters({**base.get_parameter_values(), **values})
     return model
+
+
+def _protocol_scenario(
+    protocol: pd.DataFrame, times: Array, durations: Mapping[int, Value], ids: Ids
+) -> Scenario:
+    """A protocol (cells may be expressions) as a scenario with these step durations."""
+    from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
+
+    ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
+    fixed = np.diff(ends, prepend=0.0)
+    steps = [
+        {
+            "duration": durations.get(i, float(fixed[i])),
+            "set": {ids.id(str(k)): v for k, v in row.items()},
+        }
+        for i, (_, row) in enumerate(protocol.iterrows())
+    ]
+    return Scenario(
+        name="protocol",
+        simulate={
+            "kind": "protocol",
+            "tEval": [float(t) for t in times],
+            "steps": steps,
+        },
+    )
+
+
+def _renamed(pullback: Pullback, back: Mapping[str, str], names: list[str]) -> Pullback:
+    """`pullback` with its gradient's stand-ins renamed to the free names."""
+
+    def backward(
+        cotangents: pd.DataFrame | pd.Series,
+    ) -> Result[AdjointSensitivities]:
+        out = pullback(cotangents)
+        if isinstance(val := out.value, Exception):
+            return out
+        return Result(replace(val, gradient=val.gradient.rename(index=back)))
+
+    return Pullback(
+        simulated=pullback.simulated,
+        wrt=list(names),
+        method=pullback.method,
+        _backward=backward,
+    )
 
 
 def _tree_pullback(
@@ -457,9 +516,10 @@ def _tree_pullback(
 ) -> Result[Pullback]:
     """A protocol's or scenario's pullback, both lowered onto the op tree.
 
-    Free protocol cells (`<column>[<row>]` among `names`) read their
-    stand-in parameters (`_with_cell_parameters`), whose gradients are the
-    cells'.
+    Free protocol cells (`<column>[<row>]`) and step durations
+    (`durations.<row>`) among `names` read their stand-in parameters
+    (`_with_stand_ins`), whose gradients are theirs: a protocol with free
+    durations runs as a scenario with expression durations.
     """
     times = _times(candidate)
     columns = list(candidate.observables)
@@ -475,45 +535,40 @@ def _tree_pullback(
             return Result(tree)
         return Result(tree.leaf(candidate.name))
     protocol = cast("pd.DataFrame", candidate.protocol)
-    stand_ins = {n: _cell_parameter(n) for n in names if _CELL.fullmatch(n)}
+    stand_ins = {n: p for n in names if (p := _stand_in(n)) is not None}
+    ids = Ids.of(model)
+
+    def read(parameter: str) -> Value:
+        return {"type": "Name", "value": f"param.{ids.id(parameter)}"}
+
     if stand_ins:
         grid = protocol.to_numpy(dtype=object).copy()
-        ids = Ids.of(model)
-        for cell, parameter in stand_ins.items():
-            match = cast("re.Match[str]", _CELL.fullmatch(cell))
-            column = cast("int", protocol.columns.get_loc(match["column"]))
-            grid[int(match["row"]), column] = {
-                "type": "Name",
-                "value": f"param.{ids.id(parameter)}",
-            }
+        for name, parameter in stand_ins.items():
+            if match := _CELL.fullmatch(name):
+                column = cast("int", protocol.columns.get_loc(match["column"]))
+                grid[int(match["row"]), column] = read(parameter)
         protocol = pd.DataFrame(grid, index=protocol.index, columns=protocol.columns)
-    res = protocol_time_course_pullback(
-        model,
-        protocol,
-        times,
-        [stand_ins.get(n, n) for n in names],
-        columns=columns,
-    )
+    wrt = [stand_ins.get(n, n) for n in names]
+    durations = {
+        int(match["row"]): read(parameter)
+        for name, parameter in stand_ins.items()
+        if (match := _DURATION.fullmatch(name))
+    }
+    if durations:
+        scenario = _protocol_scenario(protocol, times, durations, ids)
+        tree = scenario_pullback(
+            model, {"protocol": scenario}, {"protocol": times}, wrt, columns=columns
+        )
+        if isinstance(val := tree.value, Exception):
+            return Result(val)
+        res = Result(val.leaf("protocol"))
+    else:
+        res = protocol_time_course_pullback(
+            model, protocol, times, wrt, columns=columns
+        )
     if not stand_ins or isinstance(inner := res.value, Exception):
         return res
-    back = {v: k for k, v in stand_ins.items()}
-
-    def backward(
-        cotangents: pd.DataFrame | pd.Series,
-    ) -> Result[AdjointSensitivities]:
-        out = inner(cotangents)
-        if isinstance(val := out.value, Exception):
-            return out
-        return Result(replace(val, gradient=val.gradient.rename(index=back)))
-
-    return Result(
-        Pullback(
-            simulated=inner.simulated,
-            wrt=list(names),
-            method=inner.method,
-            _backward=backward,
-        )
-    )
+    return Result(_renamed(inner, {v: k for k, v in stand_ins.items()}, names))
 
 
 def _pce_terms(
@@ -544,7 +599,7 @@ def _pce_terms(
         return None
     used = np.flatnonzero(np.abs(g_pred).sum(axis=1) > 0)
     g_pred = g_pred.reshape(len(g_pred), len(times), n_obs)
-    names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
+    names = [_free_name(b) for b in blocks if b.kind != "times"]
     by_name: dict[str, float] = {}
     if names:
         found = _pullback_gradient(
@@ -569,7 +624,7 @@ def _pce_terms(
                 return None
             out.append(dt)
         else:
-            out.append(np.array([by_name[b.path.split(".", 1)[1]]]))
+            out.append(np.array([by_name[_free_name(b)]]))
     return np.concatenate(out)
 
 
@@ -692,10 +747,13 @@ def _tree_pce_gradient(
     second-order sensitivities. None if a simulation fails.
     """
     base = None
-    if cells := _free_cells(blocks):
+    if candidate.protocol is not None and any(
+        _stand_in(_free_name(b)) for b in blocks if b.kind != "times"
+    ):
         name = info._model_name(None)  # noqa: SLF001
         model = cast("DynamicModel", info._models[name])  # noqa: SLF001
-        base = _with_cell_parameters(model, candidate, cells)
+        names = [_free_name(b) for b in blocks if b.kind != "times"]
+        base = _with_stand_ins(model, candidate, names)
     return _pce_terms(info, candidate, criterion, blocks, _tree_pullback, base=base)
 
 

@@ -46,6 +46,7 @@ from mxlpy.analysis._ops import (
     protocol_ops,
 )
 from mxlpy.analysis._spec import Scenario
+from mxlpy.analysis._switch_times import bind_durations, duration_number
 from mxlpy.forward_sensitivities._core import (
     ForwardSensitivities,
     _output_names,
@@ -104,7 +105,7 @@ def _end_offset(s: Scenario) -> float:
                 offset += (
                     float(sim["tEval"][-1])
                     if sim.get("tEval") is not None
-                    else float(sum(step["duration"] for step in sim["steps"]))
+                    else float(sum(duration_number(step) for step in sim["steps"]))
                 )
     return offset
 
@@ -207,7 +208,7 @@ def output_window(s: Scenario) -> tuple[float, float]:
     """
     start = start_offset(s)
     if (steps := s.protocol) is not None:
-        return start, start + float(sum(float(step["duration"]) for step in steps))
+        return start, start + float(sum(duration_number(step) for step in steps))
     return start, math.inf
 
 
@@ -433,6 +434,8 @@ def _execute_on_executor(
     executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
     restore = dict(model.get_parameter_values())
     wrt = carrier.wrt if isinstance(carrier, ForwardCarrier) else None
+    # expression durations at the current values (#288 Phase 3b)
+    scenario = bind_durations({"": scenario}, model)[""]
     try:
         chain = scenario.chain()
         cp = executor.initial()

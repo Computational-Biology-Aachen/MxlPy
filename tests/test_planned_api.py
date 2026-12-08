@@ -11,9 +11,7 @@ hand-offs are valid design inputs).
 from __future__ import annotations
 
 import pickle
-from typing import TYPE_CHECKING
 
-import numpy as np
 import pandas as pd
 import pytest
 
@@ -27,12 +25,7 @@ from mxlpy import (
     select,
 )
 from mxlpy._planned import planned, todo
-from mxlpy.adjoint_sensitivities._tree import OpVjp, _op_vjp
-from mxlpy.analysis._switch_times import adjoint_jump, boundaries
 from mxlpy.design._candidate import _times
-
-if TYPE_CHECKING:
-    from mxlpy.analysis._ops import OpRecord
 
 
 def test_todo_and_planned_markers() -> None:
@@ -218,14 +211,3 @@ def _flow_continuous(model: Model, candidate: design.Candidate) -> design.Policy
     return design.train_policy(
         model, {"k": distributions.LogNormal(0.0, 0.3)}, candidate, horizon=3
     )
-
-
-def _flow_294_op_vjp_chain(records: list[OpRecord], points: pd.DataFrame) -> pd.Series:
-    """Backwards over a node's records: each op's start adjoint is the next one's end."""
-    after = OpVjp(lam=pd.Series({"x": 0.0}), theta=pd.Series({"k": 0.0}))
-    for record in reversed(records):
-        after = _op_vjp(record, points, after)
-    durations = np.array([1.0, 2.0])
-    taus, dtau = boundaries(durations, 0.0)
-    d_tau = adjoint_jump(after.lam.to_numpy(), np.eye(1), np.ones(1), np.zeros(1))
-    return after.theta + float(d_tau * dtau[-1].sum() + taus[-1])

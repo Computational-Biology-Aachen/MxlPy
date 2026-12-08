@@ -269,6 +269,7 @@ def _check_scenario(
 
     """
     from mxlpy.analysis._conditions import output_window  # noqa: PLC0415
+    from mxlpy.analysis._switch_times import moves  # noqa: PLC0415
 
     s = scenario
     if y0 is not None or protocol is not None:
@@ -294,7 +295,8 @@ def _check_scenario(
             else f"Scenario {s.name!r} records a {kind}: a {owner} in it needs a time"
         )
         raise ValueError(msg)
-    if kind != "steadyState":
+    # expression durations move the window with the fitted values
+    if kind != "steadyState" and not moves(s):
         t = np.asarray(list(times), dtype=float)
         start, end = output_window(s)
         tol = 1e-9 * max(1.0, abs(start), 0.0 if math.isinf(end) else abs(end))

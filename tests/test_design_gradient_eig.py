@@ -356,6 +356,59 @@ def test_pce_gradient_of_free_protocol_cells_matches_finite_differences() -> Non
     assert abs(g[0] - fd) / abs(fd) < 1e-4, (g, fd)
 
 
+def test_pce_gradient_of_a_free_step_duration_matches_finite_differences() -> None:
+    """A Free in the index frees a step's duration (#288 Phase 3b)."""
+    samples = _cloud(30, mean=0.7)
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    template = design.Candidate(
+        name="tpl",
+        observables=["x"],
+        times=[0.5, 1.5, 3.0, 4.5],
+        protocol=pd.DataFrame(
+            {"kin": [0.8, 0.1]},
+            # durations: the first free, the second 4 s
+            index=pd.Index([design.Free(1.2, bounds=(0.2, 2.5)), 4.0], name="Time"),
+        ),
+    )
+    values = _start_values(template)
+    fixed = _with_values(template, values)
+    ends = fixed.protocol.index.total_seconds().to_numpy()  # type: ignore[union-attr]
+    np.testing.assert_allclose(ends, [1.2, 5.2])
+    criterion = design.Pce(n_outer=30, n_contrastive=11, seed=6)
+    info = _info(_inflow(), samples, [fixed], noise=noise)
+    blocks = _blocks(template)
+    assert [b.path for b in blocks] == ["durations.0"]
+    g = ge._pce_gradient(info, fixed, criterion, blocks)
+    assert g is not None
+    h = 1e-5 * max(abs(values[0]), 1.0)
+    f = [
+        _score(
+            criterion,
+            _inflow(),
+            samples,
+            _with_values(template, values + d),
+            noise=noise,
+        )[0]
+        for d in (h, -h)
+    ]
+    fd = (f[0] - f[1]) / (2 * h)
+    # |g - fd| / |fd|
+    assert abs(g[0] - fd) / abs(fd) < 1e-4, (g, fd)
+
+
+def test_free_step_durations_need_a_lower_bound_of_zero() -> None:
+    with pytest.raises(ValueError, match="lower bound >= 0"):
+        design.Candidate(
+            name="c",
+            observables=["x"],
+            times=[1.0],
+            protocol=pd.DataFrame(
+                {"kin": [0.8]},
+                index=pd.Index([design.Free(1.0, bounds=(-1.0, 2.0))], name="Time"),
+            ),
+        )
+
+
 def test_optimise_with_pce_rescores_out_of_sample() -> None:
     samples = _cloud(40, mean=0.7)
     template = design.Candidate(

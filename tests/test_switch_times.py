@@ -1,0 +1,274 @@
+# Copyright 2026 Marvin van Aalst, Anna Matuszyńska
+
+"""Differentiable switch times: expression step durations (#288 Phase 3b, #294)."""
+
+from __future__ import annotations
+
+import functools
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mxlpy import Model, adjoint_sensitivities, analysis
+from mxlpy.analysis import _conditions
+from mxlpy.analysis._switch_times import bind_durations, duration_values, moves
+from mxlpy.integrators import Native, Scipy
+from mxlpy.runners import KineticRunner
+
+T1 = {"type": "Name", "value": "param.t1"}
+# 2 t1: a duration reading the switch parameter with a factor
+TWICE_T1 = {"type": "Mul", "children": [{"type": "Num", "value": 2}, T1]}
+WRT = ["k_in", "k_out", "t1"]
+SCIPY = functools.partial(Scipy, rtol=1e-11, atol=1e-12)
+NATIVE = functools.partial(Native, rtol=1e-11, atol=1e-12)
+
+
+def _model() -> Model:
+    m = Model()
+    m.add_parameters({"k_in": 1.0, "k_out": 0.5, "s_in": 1.0, "t1": 1.2})
+    m.add_variables({"x": 0.5, "y": 0.0})
+    m.add_reaction(
+        "v_in", lambda k, s: k * s, args=["k_in", "s_in"], stoichiometry={"x": 1}
+    )
+    m.add_reaction(
+        "v_xy",
+        lambda k, x: k * x,
+        args=["k_out", "x"],
+        stoichiometry={"x": -1, "y": 1},
+    )
+    m.add_reaction("v_y", lambda y: 0.3 * y, args=["y"], stoichiometry={"y": -1})
+    return m
+
+
+def _scenarios() -> dict[str, analysis.Scenario]:
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "dark": {"pre": [{"kind": "steadyState"}]},
+                        "steps": {
+                            "from": "dark",
+                            "simulate": {
+                                "kind": "protocol",
+                                "tEval": [0.5, 1.0, 2.0, 3.0],
+                                "steps": [
+                                    {"duration": 1, "set": {"s_in": 2.0}},
+                                    {"duration": 2, "set": {"s_in": 0.5}},
+                                ],
+                            },
+                        },
+                        "lead": {
+                            "from": "dark",
+                            "simulate": {
+                                "kind": "protocol",
+                                "steps": [
+                                    {"duration": 1, "set": {"s_in": 2.0}},
+                                    {"duration": 1, "set": {"s_in": 0.2}},
+                                ],
+                            },
+                        },
+                        "after": {
+                            "from": "lead",
+                            "parameters": {"s_in": 1.0},
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+                        },
+                        "primed": {
+                            "pre": [
+                                {
+                                    "kind": "protocol",
+                                    "steps": [{"duration": 1, "set": {"s_in": 3.0}}],
+                                }
+                            ],
+                            "simulate": {"kind": "timeCourse", "tEval": [0.5, 1.5]},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    sc = dict(a.scenarios)
+    # analysis files take numbers only; Python-built scenarios take expressions
+    _set_durations(sc["steps"], [T1, 2])
+    _set_durations(sc["lead"], [T1, TWICE_T1])
+    pre = dict(sc["primed"].pre[0])
+    pre["steps"] = [{**pre["steps"][0], "duration": T1}]
+    object.__setattr__(sc["primed"], "pre", (pre,))
+    return sc
+
+
+def _set_durations(s: analysis.Scenario, durations: list[Any]) -> None:
+    sim = dict(s.simulate or {})
+    sim["steps"] = [
+        {**step, "duration": d} for step, d in zip(sim["steps"], durations, strict=True)
+    ]
+    object.__setattr__(s, "simulate", sim)
+
+
+CASES = {
+    # a moving switch inside a protocol, observations fixed
+    "steps": ({"steps"}, {"steps": [0.5, 1.0, 2.0, 3.0]}),
+    # a moving prefix end shifts its continuation's clock (output 3 t1 + ...)
+    "offset": ({"after"}, {"after": [3.7, 4.0, 4.5]}),
+    # a `pre` run's duration only changes the state it hands on
+    "pre": ({"primed"}, {"primed": [0.5, 1.5]}),
+}
+
+
+def _pullbacks(case: str, integrator: Any, method: str) -> tuple[Any, Any]:
+    names, times = CASES[case]
+    sc = _scenarios()
+    chosen = {n: sc[n] for n in names}
+    kwargs: dict[str, Any] = {"columns": ["x", "y"], "integrator": integrator}
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        chosen,
+        times,
+        WRT,
+        method=method,  # type: ignore[arg-type]
+        **kwargs,
+    ).unwrap_or_err()
+    fd = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        chosen,
+        times,
+        WRT,
+        method="finite_difference",
+        displacement=1e-5,
+        **kwargs,
+    ).unwrap_or_err()
+    return pb, fd
+
+
+def _cotangents(simulated: dict[str, Any]) -> dict[str, Any]:
+    rng = np.random.default_rng(1)
+    return {
+        k: pd.DataFrame(rng.normal(size=v.shape), index=v.index, columns=v.columns)
+        for k, v in simulated.items()
+    }
+
+
+def _at(df: Any, times: np.ndarray) -> np.ndarray:
+    """The rows at the output `times` (results contain step ends as well)."""
+    rows = [int(np.argmin(np.abs(df.index.to_numpy(dtype=float) - t))) for t in times]
+    return df.iloc[rows].to_numpy(dtype=float)
+
+
+def _rel(a: pd.Series, b: pd.Series) -> float:
+    return float((a - b).abs().max() / b.abs().max())
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+@pytest.mark.parametrize(
+    ("integrator", "method", "tol"),
+    [
+        (SCIPY, "adjoint", 1e-6),
+        (SCIPY, "forward", 1e-6),
+        (NATIVE, "discrete_adjoint", 1e-4),
+    ],
+    ids=["scipy-continuous", "scipy-forward", "native-discrete"],
+)
+def test_switch_time_gradient_matches_finite_differences(
+    case: str, integrator: Any, method: str, tol: float
+) -> None:
+    pb, fd = _pullbacks(case, integrator, method)
+    cot = _cotangents(pb.simulated)
+    grad = pb(cot).unwrap_or_err().gradient
+    ref = fd(cot).unwrap_or_err().gradient
+    assert abs(ref["t1"]) > 1e-3 * ref.abs().max()
+    # max |g - fd| / max |fd| over k_in, k_out, t1
+    assert _rel(grad, ref) < tol, (grad, ref)
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_forward_sensitivities_of_switch_times(case: str) -> None:
+    names, times = CASES[case]
+    [name] = names
+    sc = _scenarios()[name]
+    t = np.asarray(times[name])
+    model = _model()
+    runner = KineticRunner(integrator=SCIPY)  # type: ignore[arg-type]
+    sens = _conditions.sensitivities(model, sc, t, WRT, runner).unwrap_or_err()
+
+    def values(**p: float) -> np.ndarray:
+        m = _model()
+        m.update_parameters(p)
+        res = _conditions.simulate(m, sc, t, runner).unwrap_or_err()
+        return _at(res.get_variables()[["x", "y"]], t)
+
+    base = model.get_parameter_values()
+    for k in WRT:
+        h = 1e-5 * base[k]
+        fd = (values(**{k: base[k] + h}) - values(**{k: base[k] - h})) / (2 * h)
+        got = _at(sens.derivatives[k][["x", "y"]], t)
+        # max |S - fd| / max |fd|
+        assert float(np.abs(got - fd).max() / np.abs(fd).max()) < 1e-5, k
+
+
+def test_bind_durations_keeps_scenarios_without_expressions() -> None:
+    sc = _scenarios()
+    bound = bind_durations(sc, _model())
+    assert bound["dark"] is sc["dark"]
+    assert bound["steps"] is not sc["steps"]
+    assert bound["after"].from_ is bound["lead"]
+    step = (bound["steps"].simulate or {})["steps"][0]
+    assert step["duration"] == pytest.approx(1.2)
+    assert step["durationExpr"] == T1
+    # binding again re-evaluates the expression
+    m = _model()
+    m.update_parameter("t1", 0.7)
+    again = bind_durations(bound, m)
+    assert (again["steps"].simulate or {})["steps"][0]["duration"] == pytest.approx(0.7)
+    assert moves(sc["after"])
+    assert not moves(sc["dark"])
+
+
+def test_negative_durations_are_rejected() -> None:
+    from mxlpy.analysis._model import Ids  # noqa: PLC0415
+
+    model = _model()
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        duration_values([T1, -1.0], {"t1": 1.0}, {}, Ids.of(model))
+
+
+@pytest.mark.parametrize("derivatives", ["forward", "adjoint"])
+def test_fitting_a_switch_time(derivatives: str) -> None:
+    """A fitted name read by a step duration: loss gradients through the jump terms."""
+    from mxlpy import fit  # noqa: PLC0415
+    from mxlpy.fit._gradient import GradientResidual  # noqa: PLC0415
+    from mxlpy.fit.abstract import _Settings  # noqa: PLC0415
+    from mxlpy.fit.residuals import scenario_residual  # noqa: PLC0415
+
+    sc = _scenarios()["steps"]
+    times = np.array([0.5, 1.0, 2.0, 3.0])
+    runner = KineticRunner(integrator=SCIPY, derivatives=derivatives)  # type: ignore[arg-type]
+    truth = _conditions.simulate(_model(), sc, times, runner).unwrap_or_err()
+    data = pd.DataFrame(_at(truth.get_variables()[["x", "y"]], times), index=times)
+    data.columns = ["x", "y"]
+    start = {"k_out": 0.6, "t1": 1.4}
+    settings = _Settings(
+        model=_model(),
+        data=data,
+        y0=None,
+        p_names=list(start),
+        v_names=[],
+        runner=runner,  # type: ignore[arg-type]
+        loss_fn=fit.mean_squared,
+        standard_scale=False,
+        scenario=sc,
+    )
+    residual = GradientResidual(scenario_residual, settings)
+    grad = residual.gradient(start)
+    fd = []
+    for k, v in start.items():
+        h = 1e-5 * v
+        fd.append(
+            (residual(start | {k: v + h}) - residual(start | {k: v - h})) / (2 * h)
+        )
+    ref = np.array(fd)
+    # max |g - fd| / max |fd|
+    assert float(np.abs(grad - ref).max() / np.abs(ref).max()) < 1e-5, (grad, ref)

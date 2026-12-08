@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
-from mxlpy._planned import todo
-
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -27,7 +25,11 @@ class Free:
     `times=Free([5, 10, 20, 40], bounds=(0, 60))` frees n = len(value) sampling
     times (`min_spacing` applies), `y0={"S": Free(1.0, (0.1, 10))}` an initial
     value, `parameters={"k_in": Free(...)}` a parameter (incl. `fns_input`
-    parameters) and a `Free` cell in a `protocol` a protocol value.
+    parameters), a `Free` cell in a `protocol` a protocol value, and a
+    `Free` in a protocol's index a step duration (switch times, #288 Phase
+    3b): with one there, the index holds every step's duration (fixed ones
+    as numbers / Timedeltas, in seconds) instead of its end, and the steps
+    end at their cumulative sums. Free durations need a lower bound >= 0.
     `design.optimise` optimises them; `information` / `batch` raise on
     candidates that still contain one.
 
@@ -84,15 +86,16 @@ type _Location = (
     tuple[Literal["times"]]
     | tuple[Literal["y0", "parameters"], str]
     | tuple[Literal["protocol"], int, int]
+    | tuple[Literal["durations"], int]
 )
-"""Where a free variable sits: `times`, a y0 / parameters key, a protocol cell (row, column)."""
+"""Where a free variable sits: `times`, a y0 / parameters key, a protocol cell (row, column), a step duration (row)."""
 
 
 def _free_locations(setting: Setting) -> list[tuple[str, _Location, Free]]:
     """(path, location, free variable) of a setting, in a fixed order.
 
-    Paths: `times`, `y0.<name>`, `parameters.<name>` and
-    `protocol.<column>[<row>]` (row by position).
+    Paths: `times`, `y0.<name>`, `parameters.<name>`,
+    `protocol.<column>[<row>]` and `durations.<row>` (rows by position).
     """
     out: list[tuple[str, _Location, Free]] = []
     times: Any = getattr(setting, "times", None)
@@ -106,11 +109,14 @@ def _free_locations(setting: Setting) -> list[tuple[str, _Location, Free]]:
             if isinstance(v, Free)
         )
     if setting.protocol is not None:
-        if any(isinstance(t, Free) for t in setting.protocol.index):
-            # #294 (Phase 3b): free step durations (`durations.<row>`); the
-            # optimiser sees durations (bounds >= 0, `min_spacing`), the
-            # boundaries are cumulative (`analysis._switch_times.boundaries`)
-            todo(294, list(setting.protocol.index))
+        for i, d in enumerate(setting.protocol.index):
+            if isinstance(d, Free):
+                if d.bounds[0] < 0:
+                    msg = (
+                        f"A free step duration needs a lower bound >= 0, not {d.bounds}"
+                    )
+                    raise ValueError(msg)
+                out.append((f"durations.{i}", ("durations", i), d))
         cells = setting.protocol.to_numpy(dtype=object)
         for j, column in enumerate(setting.protocol.columns):
             out.extend(

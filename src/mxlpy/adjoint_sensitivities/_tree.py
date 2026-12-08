@@ -148,7 +148,25 @@ def _integrate_vjp(
     w.loc[w.index[-1], states] += lam.to_numpy(dtype=float)
     out = _unwrap(pullback(w))
     adjoint = out.method in ("discrete_adjoint", "continuous_adjoint")
-    return OpVjp(_start(out, states, read_adjoint=adjoint), _theta(out, states, after))
+    lam_start = _start(out, states, read_adjoint=adjoint)
+    theta = _theta(out, states, after)
+    if record.shift is not None:
+        # moving boundaries (`_switch_times`): transposed S -= f dτ_start,
+        # S += f dτ_end of `ForwardCarrier`
+        d_start, f_start, d_end, f_end = record.shift
+        at_end = float(lam.to_numpy(dtype=float) @ f_end.reindex(states).to_numpy())
+        at_start = float(
+            lam_start.to_numpy(dtype=float) @ f_start.reindex(states).to_numpy()
+        )
+        moved = pd.Series(
+            {
+                k: at_end * d_end.get(k, 0.0) - at_start * d_start.get(k, 0.0)
+                for k in {*d_start, *d_end}
+            },
+            dtype=float,
+        )
+        theta = theta.add(moved, fill_value=0.0)
+    return OpVjp(lam_start, theta)
 
 
 def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
@@ -787,10 +805,27 @@ def _tree_values(
     return out
 
 
+def _lowered(
+    model: DynamicModel,
+    scenarios: Mapping[str, Scenario],
+    output_times: Mapping[str, ArrayLike | None],
+) -> tuple[list[TreeNode], dict[int, str]]:
+    """The op tree of `scenarios` at `model`'s values, and its reported nodes.
+
+    Expression durations are evaluated (`bind_durations`) before retiming,
+    as the output offsets they move retime the continuations.
+    """
+    from mxlpy.analysis._ops import lower  # noqa: PLC0415
+    from mxlpy.analysis._switch_times import bind_durations  # noqa: PLC0415
+
+    requested = _retimed_scenarios(bind_durations(scenarios, model), output_times)
+    return lower(requested), {id(s): name for name, s in requested.items()}
+
+
 def _tree_finite_difference(
     model: DynamicModel,
-    roots: list[TreeNode],
-    reported: Mapping[int, str],
+    scenarios: Mapping[str, Scenario],
+    output_times: Mapping[str, ArrayLike | None],
     wrt: list[str],
     columns: list[str],
     *,
@@ -799,10 +834,14 @@ def _tree_finite_difference(
     tolerance: float,
     rel_norm: bool,
 ) -> ScenarioPullback:
-    """Whole-tree central differences (models with events, time-dependent ops)."""
+    """Whole-tree central differences (models with events, time-dependent ops).
+
+    Lowered again per perturbed model, as durations may read the names.
+    """
     from copy import deepcopy  # noqa: PLC0415
 
     def values(m: DynamicModel) -> dict[str, pd.DataFrame | pd.Series]:
+        roots, reported = _lowered(m, scenarios, output_times)
         return _tree_values(
             m,
             roots,
@@ -922,12 +961,10 @@ def scenario_pullback(
         Executor,
         ScenarioFailed,
         TimeDependent,
-        lower,
     )
 
-    requested = _retimed_scenarios(scenarios, output_times)
-    roots = lower(requested)
-    reported = {id(s): name for name, s in requested.items()}
+    # expression durations at the model's values (#288 Phase 3b)
+    roots, reported = _lowered(model, scenarios, output_times)
     first = candidates[0]
 
     def finite_difference() -> Result[ScenarioPullback]:
@@ -935,8 +972,8 @@ def scenario_pullback(
             return Result(
                 _tree_finite_difference(
                     model,
-                    roots,
-                    reported,
+                    scenarios,
+                    output_times,
                     wrt,
                     columns,
                     integrator=integrator,

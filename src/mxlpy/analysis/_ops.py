@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import todo
 from mxlpy.analysis._model import (
     Ids,
     apply_edits,
@@ -116,11 +115,18 @@ class Restart:
 
 @dataclass(frozen=True)
 class IntegrateTo:
-    """Integrate to `t_end` on the run's clock (`steps` samples or at `t_eval`)."""
+    """Integrate to `t_end` on the run's clock (`steps` samples or at `t_eval`).
+
+    `start` / `end`: the op's start and end on the run's clock as
+    expressions, if they move with expression durations (#288 Phase 3b,
+    `_switch_times`); the derivative carriers add the switch-time terms.
+    """
 
     t_end: float
     steps: int | None = None
     t_eval: tuple[float, ...] | None = None
+    start: Value | None = field(default=None, compare=False)
+    end: Value | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -263,29 +269,40 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
 
 def _protocol_ops(sim: Node) -> tuple[list[Op], tuple[float, ...] | None]:
     """A protocol as the steps `simulate_protocol(_time_course)` takes."""
+    from mxlpy.analysis._switch_times import end_expressions  # noqa: PLC0415
+
     steps = list(sim["steps"])
-    if durations := [s["duration"] for s in steps if isinstance(s["duration"], dict)]:
+    if any(isinstance(s["duration"], dict) for s in steps):
         # Expression-valued durations of Python-built scenarios / protocols
-        # (`design.Free`, `param.` over fitted names): `_switch_times`
-        todo(294, durations)
+        msg = "Expression step durations need values: `_switch_times.bind_durations`"
+        raise ValueError(msg)
     ends = np.cumsum([float(s["duration"]) for s in steps])
+    moving = end_expressions(steps) or [None] * len(steps)
+    starts = [None, *moving[:-1]]
     ops: list[Op] = []
     if (t_eval := sim.get("tEval")) is not None:
         grid = np.union1d(ends, np.asarray(t_eval, dtype=float))
         t_start = 0.0
-        for step, t_end in zip(steps, ends, strict=True):
+        for step, t_end, a, b in zip(steps, ends, starts, moving, strict=True):
             points = grid[(grid > t_start) & (grid <= t_end)]
             ops += [
                 SetValues(parameters=dict(step["set"])),
-                IntegrateTo(float(t_end), t_eval=tuple(float(t) for t in points)),
+                IntegrateTo(
+                    float(t_end),
+                    t_eval=tuple(float(t) for t in points),
+                    start=a,
+                    end=b,
+                ),
             ]
             t_start = float(t_end)
         return ops, tuple(float(t) for t in t_eval)
     per_step = int(sim.get("pointsPerStep", 10))
-    for step, t_end in zip(steps, ends, strict=True):
+    for step, t_end, a, b in zip(steps, ends, starts, moving, strict=True):
         ops += [
             SetValues(parameters=dict(step["set"])),
-            IntegrateTo(float(t_end), steps=int(step.get("points", per_step))),
+            IntegrateTo(
+                float(t_end), steps=int(step.get("points", per_step)), start=a, end=b
+            ),
         ]
     return ops, None
 
@@ -402,6 +419,10 @@ class OpRecord:
     factors
         Of an `initialise`: d x0 / d wrt of the initial values at the new
         parameters (`_chain_factors`' s0)
+    shift
+        Of an `IntegrateTo` whose start or end moves in output time
+        (`_switch_times`): (dτ_start / d parameters, f(x_start),
+        dτ_end / d parameters, f(x_end)), f at the op's parameters
 
     """
 
@@ -414,6 +435,7 @@ class OpRecord:
         default_factory=dict
     )
     factors: pd.DataFrame | None = None
+    shift: tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None = None
 
 
 class DerivativeCarrier(Protocol):
@@ -471,6 +493,27 @@ class DerivativeCarrier(Protocol):
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """End a recorded run (the derivatives of its output rows) at offset `cp.offset`."""
         ...
+
+
+def _plus(a: Array | None, b: Array | None) -> Array | None:
+    """Sum of two optional rows (None: zero)."""
+    if a is None:
+        return b
+    return a if b is None else a + b
+
+
+def _plus_dict(a: Mapping[str, float], b: Mapping[str, float]) -> dict[str, float]:
+    """Sum of two sparse rows by name."""
+    out = dict(a)
+    for k, v in b.items():
+        out[k] = out.get(k, 0.0) + v
+    return out
+
+
+def _rhs(model: DynamicModel, x: Array, names: list[str], time: float) -> Array:
+    """f(x) of `model` at its current parameter values, in the order of `names`."""
+    rhs = model.get_right_hand_side(dict(zip(names, map(float, x), strict=True)), time)
+    return rhs.reindex(names).to_numpy(dtype=float)
 
 
 def _simulate(
@@ -583,8 +626,10 @@ class ForwardCarrier:
     each op a fresh IVP from the carried state at the op's start on its
     run's clock; `ToSteadyState`: the implicit function theorem with the
     conserved totals of the incoming state (`_steady_state_sensitivities`).
-    Switch times add the jump S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ
-    (`_switch_times.forward_jump`, Phase 3b).
+    Moving op boundaries (expression durations and the `from` offsets they
+    shift, Phase 3b) add S -= f(x_start) dτ_start before an op and
+    S += f(x_end) dτ_end after it, so across a switch
+    S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ (`_switch_times`).
 
     Attributes
     ----------
@@ -618,6 +663,22 @@ class ForwardCarrier:
     )
     # chain rows of the parameters set so far, d p / d wrt
     _set_rows: dict[str, Array] = field(default_factory=dict, repr=False)
+    # d (output time of the run's start, of the run's clock) / d wrt (None: 0),
+    # and the depth of `pre` runs (off the output clock)
+    _origin: Array | None = field(default=None, repr=False)
+    _clock: Array | None = field(default=None, repr=False)
+    _depth: int = field(default=0, repr=False)
+
+    def _moves(self, expr: Value | None, cp: Checkpoint, ids: Ids) -> Array | None:
+        """D (a boundary on the run's clock) / d wrt, None if it doesn't move."""
+        if expr is None:
+            return None
+        incoming = self.s if self.s is not None else self.setup.s0
+        return self._row(expr, cp, incoming, ids)
+
+    def _in_output_time(self, local: Array | None) -> Array | None:
+        origin = self._origin if self._depth == 0 else None
+        return _plus(origin, local)
 
     def set_values(
         self,
@@ -717,6 +778,16 @@ class ForwardCarrier:
         names = self.setup.var_names
         x0 = np.array([cp.variables[k] for k in names], dtype=float)
         s0 = self.s if self.s is not None else self.setup.s0
+        end_row = None
+        if isinstance(op, IntegrateTo):
+            ids = Ids.of(model)
+            local_end = self._moves(op.end, cp, ids)
+            start_row = self._in_output_time(self._moves(op.start, cp, ids))
+            end_row = self._in_output_time(local_end)
+            if start_row is not None:
+                # a later start: the state at fixed output times comes earlier
+                s0 = s0 - np.outer(_rhs(model, x0, names, self._t), start_row)
+            self._clock = local_end
         if isinstance(op, ToSteadyState):
             sim = Simulator(model, y0=dict(cp.variables), integrator=integrator)
             _simulate(sim, op, self.tolerance, rel_norm=self.rel_norm)
@@ -749,7 +820,11 @@ class ForwardCarrier:
             self._t = float(op.t_end)
         if self.recording:
             self._record(model, time, xs, ss)
-        self.s = ss[-1]
+        s_end = ss[-1]
+        if end_row is not None:
+            # a later end: the state handed on is that much further along
+            s_end = s_end + np.outer(_rhs(model, xs[-1], names, self._t), end_row)
+        self.s = s_end
         frame = pd.DataFrame(xs, index=time, columns=names)
         return replace(
             cp, variables=dict(zip(names, map(float, xs[-1]), strict=True))
@@ -775,14 +850,22 @@ class ForwardCarrier:
         if isinstance(op, Restart):
             self._t = 0.0
             self._segments = []
+            self._clock = None
         elif isinstance(op, Discard):
             self._segments = []
+        elif isinstance(op, Push):
+            self._depth += 1
+        elif isinstance(op, Pop):
+            self._depth -= 1
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """The run's `ForwardSensitivities` at `op.keep`, on the output clock."""
         from mxlpy.forward_sensitivities import ForwardSensitivities  # noqa: PLC0415
         from mxlpy.forward_sensitivities._core import _select_times  # noqa: PLC0415
 
+        if op.keep is None and self._depth == 0:
+            # the output offset moves on by the run's end (`Executor.run`)
+            self._origin = _plus(self._origin, self._clock)
         segments, self._segments = self._segments, []
         if not self.recording or not segments:
             return
@@ -893,6 +976,11 @@ class AdjointRecorder:
     tolerance: float = 1e-6
     rel_norm: bool = False
     _t: float = field(default=0.0, repr=False)
+    # d (output time of the run's start, of the run's clock) / d parameters,
+    # and the depth of `pre` runs (off the output clock), as `ForwardCarrier`
+    _origin: dict[str, float] = field(default_factory=dict, repr=False)
+    _clock: dict[str, float] = field(default_factory=dict, repr=False)
+    _depth: int = field(default=0, repr=False)
 
     def _parameters(self, model: DynamicModel) -> list[str]:
         free = model.get_parameter_values()
@@ -947,6 +1035,7 @@ class AdjointRecorder:
         states = model.get_variable_names()
         parameters = self._parameters(model)
         columns = self._columns(model)
+        t0 = self._t
         if isinstance(op, ToSteadyState):
             res = steady_state_pullback(
                 model,
@@ -1000,9 +1089,46 @@ class AdjointRecorder:
         )
         frame.index = pd.Index(times, dtype=float)
         after = replace(cp, variables={k: float(frame[k].iloc[-1]) for k in states})
+        shift = None
+        if isinstance(op, IntegrateTo):
+            shift = self._shift(model, op, (cp, after), states, (t0, self._t))
         if self.recording:
-            self.records.append(OpRecord(op, cp, after, times, pullback))
+            self.records.append(OpRecord(op, cp, after, times, pullback, shift=shift))
         return after, frame
+
+    def _shift(
+        self,
+        model: DynamicModel,
+        op: IntegrateTo,
+        checkpoints: tuple[Checkpoint, Checkpoint],
+        states: list[str],
+        clock: tuple[float, float],
+    ) -> tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None:
+        """The op's moving boundaries in output time and f at its ends (`OpRecord.shift`)."""
+        ids = Ids.of(model)
+        before, after = checkpoints
+
+        def moves(expr: Value | None) -> dict[str, float]:
+            if expr is None:
+                return {}
+            dp, _ = value_gradient(expr, before.parameters, before.variables, ids)
+            return dp
+
+        origin = self._origin if self._depth == 0 else {}
+        local_end = moves(op.end)
+        start = _plus_dict(origin, moves(op.start))
+        end = _plus_dict(origin, local_end)
+        self._clock = local_end
+        if not start and not end:
+            return None
+        x0 = np.array([before.variables[k] for k in states], dtype=float)
+        x1 = np.array([after.variables[k] for k in states], dtype=float)
+        return (
+            start,
+            pd.Series(_rhs(model, x0, states, clock[0]), index=states),
+            end,
+            pd.Series(_rhs(model, x1, states, clock[1]), index=states),
+        )
 
     def step(
         self,
@@ -1014,10 +1140,18 @@ class AdjointRecorder:
         """Record a bookkeeping op (where cotangents go, which values apply)."""
         if isinstance(op, Restart):
             self._t = 0.0
+            self._clock = {}
+        elif isinstance(op, Push):
+            self._depth += 1
+        elif isinstance(op, Pop):
+            self._depth -= 1
         self.records.append(OpRecord(op, before, after))
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """Record where the run's output rows (cotangents) go."""
+        if op.keep is None and self._depth == 0:
+            # the output offset moves on by the run's end (`Executor.run`)
+            self._origin = _plus_dict(self._origin, self._clock)
         self.records.append(OpRecord(op, cp, cp))
 
 
