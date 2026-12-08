@@ -178,6 +178,7 @@
    "DataFrame|Fit|Mapping[str,float]|Posterior",
    "Fit|Mapping[str,float]",
    "Mapping[str,float]",
+   "_Parameters",
    "dict[str,ArrayLike]",
    "dict[str,Distribution]",
    "dict[str,Iterable[float]]",
