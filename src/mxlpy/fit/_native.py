@@ -42,7 +42,7 @@ from mxlpy.integrators._native.compiled import (
 )
 from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
-from mxlpy.parallel import _check_cancelled
+from mxlpy.parallel import Cancelled, _active_token, _check_cancelled
 from mxlpy.types import FitFailure, Result
 
 if TYPE_CHECKING:
@@ -60,9 +60,11 @@ _SOLVERS = {"Radau": 0, "LSODA": 3}
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
 _TIME_COURSE, _STEADY_STATE = 0, 1
 _MAXFEV_CHUNK = 100
-# MINPACK info codes: 1-4 converged, 5 out of evaluations
+# MINPACK info codes: 1-4 converged, 5 out of evaluations; -3 is mxl-solvers' own,
+# the cancel function asked to stop
 _CONVERGED = range(1, 5)
 _OUT_OF_EVALUATIONS = 5
+_CANCELLED = -3
 
 
 def _warn_once(msg: str) -> None:
@@ -299,12 +301,29 @@ def _init_args(
     ]  # fmt: skip
 
 
+def _cancel_requested() -> int:
+    """The compiled loop's cancel function: 1 once the active CancelToken is cancelled.
+
+    Polled after every evaluation (mxn_fit_set_cancel_fn), from C in the thread
+    running the fit, so the token of its `with token:` block is the active one.
+    Must not raise: an exception in a callback traps in wasm.
+    """
+    token = _active_token()
+    return int(token is not None and token.cancelled)
+
+
+# Lives as long as the module: the C side keeps the address between fits
+_CANCEL_CALLBACK = ct.CFUNCTYPE(ct.c_int)(_cancel_requested)
+
+
 def _library() -> ct.CDLL:
     import mxlpy_native  # noqa: PLC0415
 
     lib = mxlpy_native.load()
     lib.mxn_fit_set_fns.argtypes = [ct.c_void_p] * 4
     lib.mxn_fit_set_fns.restype = None
+    lib.mxn_fit_set_cancel_fn.argtypes = [ct.c_void_p]
+    lib.mxn_fit_set_cancel_fn.restype = None
     lib.mxn_fit_init.restype = ct.c_int
     lib.mxn_fit_init.argtypes = [
         ct.c_int, _DP, ct.c_int, _DP, ct.c_int, _IP, _IP,
@@ -333,6 +352,11 @@ class _LlvmFit:
 
     def set_fns(self, pointers: list[int]) -> None:
         self.lib.mxn_fit_set_fns(*pointers)
+
+    def set_cancel(self, *, on: bool) -> None:
+        self.lib.mxn_fit_set_cancel_fn(
+            ct.cast(_CANCEL_CALLBACK, ct.c_void_p) if on else None
+        )
 
     def init(self, args: list[Arg]) -> int:
         return int(call_llvm(self.lib.mxn_fit_init, args))
@@ -383,6 +407,12 @@ class _WasmFit:
     def set_fns(self, pointers: list[int]) -> None:
         self._call("mxn_fit_set_fns", [("i", p) for p in pointers])
 
+    def set_cancel(self, *, on: bool) -> None:
+        if self.trapped:
+            return
+        index = self.rt.host_index(_cancel_requested) if on else 0
+        self._call("mxn_fit_set_cancel_fn", [("i", index)])
+
     def init(self, args: list[Arg]) -> int:
         return int(self._call("mxn_fit_init", args))
 
@@ -421,12 +451,14 @@ def _run(
     args = _init_args(p, solver=solver, rtol=rtol, atol=atol, ss_tol=ss_tol)
     with _LOCK:
         fit.set_fns(pointers(p.compiled))
-        rc = fit.init(args)
-        if rc != 0:
-            fit.free()
-            msg = f"the compiled fit couldn't start (code {rc})"
-            raise NativeUnsupported(msg)
+        # Polled after every evaluation, also those of init: a cancelled token
+        # stops the fit within one evaluation (one ODE solve)
+        fit.set_cancel(on=True)
         try:
+            rc = fit.init(args)
+            if rc != 0:
+                msg = f"the compiled fit couldn't start (code {rc})"
+                raise NativeUnsupported(msg)
             info, used = _OUT_OF_EVALUATIONS, 0
             while info == _OUT_OF_EVALUATIONS and used < max_nfev:
                 _check_cancelled()
@@ -437,7 +469,12 @@ def _run(
                 used += n
             pars = fit.params(len(p.pars))
         finally:
+            fit.set_cancel(on=False)
             fit.free()
+    if info == _CANCELLED:
+        _check_cancelled()
+        # The token was reset between the poll and here: still a cancelled fit
+        raise Cancelled
     return info, pars
 
 

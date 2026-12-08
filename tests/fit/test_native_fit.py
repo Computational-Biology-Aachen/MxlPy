@@ -515,6 +515,47 @@ def test_cancelled_token_stops_the_compiled_fit(
         assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
 
 
+class _CancelAfter(parallel.CancelToken):
+    """Cancels itself at its `at`-th poll of `cancelled` (the compiled loop polls it)."""
+
+    def __init__(self, at: int) -> None:
+        super().__init__()
+        self.at = at
+        self.polls = 0
+
+    @property
+    def cancelled(self) -> bool:
+        self.polls += 1
+        if self.polls >= self.at:
+            self.cancel()
+        return cast(bool, parallel.CancelToken.cancelled.fget(self))  # type: ignore[attr-defined]
+
+
+def test_cancel_inside_a_chunk_stops_within_one_evaluation(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, backend: _Backend
+) -> None:
+    """The compiled loop polls the token after every evaluation, not per chunk of 100."""
+    spy = _ChunkSpy()
+    adapter = _native._adapter
+    monkeypatch.setattr(_native, "_adapter", lambda b: spy.wrap(adapter(b)))
+    # Poll 1 is mxn_fit_init's residual, so 8 is a few evaluations into chunk 1
+    token = _CancelAfter(at=8)
+    with token, pytest.raises(parallel.Cancelled):
+        _fit(caplog, data=_data())
+    _assert_native(caplog, backend)
+    # Not one evaluation after the poll that cancelled, inside the first chunk
+    assert token.polls == 8
+    assert (spy.chunks, spy.freed) == (1, 1)
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(_native_lock_is_free).result()
+
+    # Unregistered after the fit: a later fit runs to the optimum
+    res = _fit(caplog, data=_data())
+    _assert_native(caplog, backend)
+    for k, v in TRUE.items():
+        assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
+
+
 def _native_lock_is_free() -> bool:
     if not _LOCK.acquire(blocking=False):
         return False
@@ -657,6 +698,7 @@ def test_no_working_backend_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
 
 _FIT_FUNCTIONS = [
     "mxn_fit_set_fns",
+    "mxn_fit_set_cancel_fn",
     "mxn_fit_init",
     "mxn_fit_chunk",
     "mxn_fit_residual_norm",
@@ -871,7 +913,7 @@ def test_wasm_trap_in_a_chunk_frees_nothing_into_the_new_instance(
     rt = _runtime()
     generation = rt.generation
     calls: list[str] = []
-    call_wasm = _native.call_wasm
+    call_wasm = _native.call_wasm  # pyright: ignore[reportPrivateImportUsage]
 
     def recording(runtime: Any, name: str, args: list[Any]) -> Any:
         calls.append(name)

@@ -234,6 +234,19 @@ class _Runtime:
         self.solver["_initialize"](self.store)
         self.memory: Any = self.solver["memory"]
         self.table: Any = self.solver["__indirect_function_table"]
+        self._hosts: dict[Callable[[], int], int] = {}
+
+    def host_index(self, fn: Callable[[], int]) -> int:
+        """Table index of a host function `() -> i32` calling `fn`.
+
+        Grown into the table once per `fn` and instance (a rebuilt instance has a
+        new table), so callers read it right before the call that uses it. `fn`
+        must not raise: an exception in a host function traps.
+        """
+        if (index := self._hosts.get(fn)) is None:
+            func = wt.Func(self.store, wt.FuncType([], [wt.ValType.i32()]), fn)
+            index = self._hosts[fn] = self.table.grow(self.store, 1, func)
+        return index
 
     def rebuild(self) -> None:
         """Replace the solver instance after a trap, see the class docstring."""

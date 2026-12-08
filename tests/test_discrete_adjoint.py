@@ -350,33 +350,35 @@ def _sqrt_at_zero() -> KineticModelBuilder:
 
 
 @pytest.mark.parametrize("method", ["LSODA", "CVODE_BDF"])
-def test_infinite_vjp_fails_loudly_instead_of_a_nan_gradient(method: str) -> None:
-    """`auto` continues after a failed / non-finite adjoint, then lists every method.
+def test_infinite_vjp_entry_with_zero_cotangent_drops_out(method: str) -> None:
+    """The discrete adjoint drops inf * 0 terms of the vjp, the continuous one fails loudly.
 
-    The continuous adjoint used to return a silent NaN / -inf gradient here.
-    Radau's discrete adjoint never evaluates the vjp at the initial state
-    and is exact.
+    d/dx k sqrt(x) is infinite at x(0) = 0, where the cotangent of x is 0: the
+    term contributes 0 (mxl-solvers 04910cd), so LSODA's and CVODE's discrete
+    adjoints are exact, like Radau's. The continuous adjoint integrates through
+    the infinite entry and used to return a silent NaN / -inf gradient; it
+    still fails with an error instead.
     """
     model, wrt = _sqrt_at_zero(), ["k", "a"]
     w = pd.DataFrame(1.0, index=[0.5, 1.0, 2.0], columns=["y"])
-    res = adjoint_sensitivities.time_course(
-        model, w, wrt, integrator=_native(method=method)
-    )
-    assert isinstance(res.value, ArithmeticError)
-    assert "discrete_adjoint, continuous_adjoint, forward" in str(res.value)
-    # a requested adjoint doesn't return a non-finite gradient either
-    for requested in ("discrete_adjoint", "continuous_adjoint"):
-        explicit = adjoint_sensitivities.time_course(
+    # y(t) = k sqrt(a) (2/3) t^(3/2)
+    s = float(np.sum(np.asarray(w.index, dtype=float) ** 1.5))
+    exact = [2 / 3 * s, 1 / 3 * s]  # at k = a = 1
+    for requested in ("auto", "discrete_adjoint"):
+        res = adjoint_sensitivities.time_course(
             model, w, wrt, method=requested, integrator=_native(method=method)
-        )
-        assert isinstance(explicit.value, ArithmeticError), requested
+        ).unwrap_or_err()
+        assert res.method == "discrete_adjoint", requested
+        # measured 2.6e-8 (LSODA), 2.0e-7 (CVODE_BDF) at the default tolerances
+        assert _relative_error(res.gradient.loc[wrt], exact) < 1e-6, requested
+    continuous = adjoint_sensitivities.time_course(
+        model, w, wrt, method="continuous_adjoint", integrator=_native(method=method)
+    )
+    assert isinstance(continuous.value, ArithmeticError)
     radau = adjoint_sensitivities.time_course(
         model, w, wrt, integrator=_native(method="Radau", rtol=1e-10, atol=1e-12)
     ).unwrap_or_err()
     assert radau.method == "discrete_adjoint"
-    # y(t) = k sqrt(a) (2/3) t^(3/2)
-    s = float(np.sum(np.asarray(w.index, dtype=float) ** 1.5))
-    exact = [2 / 3 * s, 1 / 3 * s]  # at k = a = 1
     assert _relative_error(radau.gradient.loc[wrt], exact) < 1e-6
 
 
