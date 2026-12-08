@@ -7,6 +7,11 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING
 
+from ._steady_state import (
+    AnalyticalSteadyState,
+    PositivityCheck,
+    analytical_steady_state,
+)
 from .jacobian import jacobian_fn
 from .symbolic_model import SymbolicModel, to_symbolic_model
 
@@ -23,7 +28,10 @@ def __getattr__(name: str) -> object:
 
 
 __all__ = [
+    "AnalyticalSteadyState",
+    "PositivityCheck",
     "SymbolicModel",
+    "analytical_steady_state",
     "check_identifiability",
     "jacobian_fn",
     "to_symbolic_model",
