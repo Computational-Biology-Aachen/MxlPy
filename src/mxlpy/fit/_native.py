@@ -33,7 +33,6 @@ from mxlpy.fit.losses import GaussianNll, as_noise
 from mxlpy.fit.penalties import (
     PriorPenalty,
     _FixedPenalty,
-    _Penalised,
     _PenalisedGradient,
     _prior_row,
 )
@@ -138,9 +137,17 @@ class _PriorRow:
         return self.scale > 0 or self.lo <= value <= self.hi
 
     def at_edge(self, value: float) -> bool:
-        """Whether `value` lies on a bound of a hard box, within lmder's xtol scale."""
-        return self.scale == 0 and any(
-            abs(value - b) <= 1e-6 * max(1.0, abs(b))
+        """Whether `value` lies on a bound of a hard box, within lmder's xtol scale.
+
+        Relative to the bound (lmder's xtol is relative), or to the box's width
+        for a bound at 0: an absolute 1e-6 would flag the whole of a box like
+        [1e-9, 1e-5].
+        """
+        if self.scale != 0:
+            return False
+        width = self.hi - self.lo
+        return any(
+            abs(value - b) <= 1e-6 * (abs(b) if b != 0 else width)
             for b in (self.lo, self.hi)
             if math.isfinite(b)
         )
@@ -595,6 +602,9 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     A named backend that can't be used raises ImportError like Native does,
     rather than silently fitting with another one.
     """
+    from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+        _unwrap as unwrap_integrator,
+    )
     from mxlpy.integrators._native.compiled import native_options  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
 
@@ -602,14 +612,17 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     try:
         backend, get = native_options(integrator)  # type: ignore[arg-type]
     except NativeUnsupported:
-        # Not Native (or "auto" with no backend working): Native's defaults
+        # Not Native (or "auto" with no backend working): the integrator's
+        # method and tolerances where it names them, else Native's defaults
         try:
             backend = _pick_backend()
         except ImportError as e:
             raise NativeUnsupported(str(e)) from e
+        _, keywords = unwrap_integrator(integrator)  # type: ignore[arg-type]
+        kwargs = cast(dict[str, Any], keywords)
 
         def get(name: str) -> Any:
-            return getattr(Native, name)
+            return kwargs.get(name, getattr(Native, name))
 
     method = get("method")
     if method not in _SOLVERS:
@@ -677,13 +690,9 @@ def least_squares(
         if not callable(getattr(residual_fn, "residuals", None)):
             raise
         # e.g. joint fits, whose residual vectors span several models
-        reason = (
-            "priors and penalties without residual derivatives can't be compiled"
-            if isinstance(residual_fn, _Penalised)
-            or isinstance(getattr(residual_fn, "inner", None), _Penalised)
-            else "it only runs single fits"
+        _warn_once(
+            "Fitting with scipy instead of the compiled loop, as it only runs single fits"
         )
-        _warn_once(f"Fitting with scipy instead of the compiled loop, as {reason}")
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
             tracked_fn, p0, bounds
         )

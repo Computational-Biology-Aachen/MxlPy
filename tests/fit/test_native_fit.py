@@ -594,6 +594,17 @@ def test_start_outside_the_support_fails(
     assert not backend.runs  # rejected before the compiled loop
 
 
+def test_edge_warning_is_relative_to_the_bound() -> None:
+    box = _native._PriorRow("k", 0, 0, 1e-9, 1e-5, 0.0, 1.0)
+    assert not box.at_edge(1e-7)  # mid-box on a log scale
+    assert box.at_edge(1e-9 * (1 + 1e-7))
+    assert box.at_edge(1e-5 * (1 - 1e-7))
+    at_zero = _native._PriorRow("k", 0, 0, 0.0, 2.0, 0.0, 1.0)
+    assert at_zero.at_edge(1e-6)
+    assert not at_zero.at_edge(1e-3)
+    assert not _native._PriorRow("k", 0, 0, 1.0, 2.0, 0.5, 1.0).at_edge(1.0)
+
+
 @pytest.mark.parametrize("edge", ["lower", "upper"])
 def test_start_on_a_box_edge_is_legal(
     caplog: pytest.LogCaptureFixture, backend: _Backend, edge: str
@@ -632,12 +643,30 @@ def _l1() -> dict[str, object]:
     return {"penalty": fit.L1Penalty(["k1"], weight=1e-3)}
 
 
+@dataclasses.dataclass(frozen=True)
+class _Ridge:
+    """A custom Penalty with residuals: (k1 - k2)^2 / 2."""
+
+    names: tuple[str, ...] = ("k1", "k2")
+
+    def __call__(self, values: np.ndarray) -> float:
+        return float(0.5 * (values[0] - values[1]) ** 2)
+
+    def residuals(self, values: np.ndarray) -> np.ndarray:
+        return np.array([values[0] - values[1]])
+
+
+def _custom() -> dict[str, object]:
+    return {"penalty": _Ridge()}
+
+
 @pytest.mark.parametrize(
     ("make", "reason"),
     [
         (_laplace, "the prior of 'k1' (Laplace) can't be compiled"),
         (_beta, "the prior of 'k1' (Beta) can't be compiled"),
         (_l1, "the penalty L1Penalty can't be compiled"),
+        (_custom, "the penalty _Ridge can't be compiled"),
     ],
 )
 def test_other_priors_and_penalties_fall_back_to_scipy(
@@ -865,6 +894,17 @@ def test_backend_follows_the_runners_native_integrator(
     assert _native._solver_settings(_runner())[0] == "picked"
     # Other integrators take Native's order too, whatever their own keywords
     assert _native._solver_settings(KineticRunner())[0] == "picked"
+
+
+def test_other_integrators_keep_their_method_and_tolerances() -> None:
+    from mxlpy.integrators import Scipy  # noqa: PLC0415
+
+    runner = KineticRunner(integrator=partial(Scipy, rtol=1e-10, atol=1e-12))  # type: ignore[arg-type]
+    _, solver, rtol, atol = _native._solver_settings(runner)
+    assert (solver, rtol, atol) == (_native._SOLVERS[Native.method], 1e-10, 1e-12)
+    bdf = KineticRunner(integrator=partial(Scipy, method="BDF"))  # type: ignore[arg-type]
+    with pytest.raises(NativeUnsupported, match="not 'BDF'"):
+        _native._solver_settings(bdf)
 
 
 def test_named_unusable_backend_raises(monkeypatch: pytest.MonkeyPatch) -> None:
