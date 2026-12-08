@@ -12,6 +12,8 @@ A scenario may continue `from` another scenario's final state (ADR 0016), so
 a shared pre-equilibration runs once for every scenario continuing from it.
 Scenarios also serve as fit conditions: `fit.Condition(data, scenario=...)`.
 
+Structural (EFM / conservation) analysis: `mxlpy.structural`.
+
 Examples
 --------
     >>> from mxlpy import analysis

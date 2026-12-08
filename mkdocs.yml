@@ -22,6 +22,7 @@ nav:
       - Model composition: composition.ipynb
       - Scans: scans.ipynb
       - MCA: mca.ipynb
+      - Structural analysis (EFMs): structural.ipynb
       - Sensitivity analysis: sensitivity.ipynb
       - Parameter sensitivities: forward-sensitivities.ipynb
       - Adjoint gradients: adjoint-sensitivities.ipynb

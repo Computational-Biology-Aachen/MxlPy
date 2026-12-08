@@ -2100,6 +2100,23 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 )
         return pd.DataFrame(stoich_by_cpds).T.fillna(0)
 
+    def _non_constant_stoichiometries(self) -> tuple[list[str], list[str]]:
+        """Fluxes whose stoichiometry depends on variables, and variable terms.
+
+        Both make the derivatives differ from the constant `N · v` that
+        structural analyses (`mxlpy.structural`) work on:
+        `get_stoichiometries` evaluates dynamic coefficients at one point,
+        and variable terms never enter the stoichiometric matrix.
+        """
+        if (cache := self._cache) is None:
+            cache = self._create_cache()
+        dynamic = sorted({k for s in cache.dyn_stoich_by_cpds.values() for k in s})
+        variables = set(cache.var_names)  # hidden states included
+        var_terms = sorted(
+            k for k, node in cache.term_nodes.items() if node.term.target in variables
+        )
+        return dynamic, var_terms
+
     def get_stoichiometries_of_variable(
         self,
         variable: str,

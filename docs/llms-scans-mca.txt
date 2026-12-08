@@ -136,3 +136,25 @@ rc.plot()
 ```
 
 For Monte-Carlo–distributed MCA (robustness of coefficients over a parameter distribution), see [fitting](llms-fitting.txt) (`mc.variable_elasticities`, `mc.response_coefficients`, …).
+
+## Structural analysis (`mxlpy.structural`)
+
+Depends only on the stoichiometry, exact integer arithmetic. Reactions are **irreversible unless listed in `reversible`** (net-rate reactions `kf*S - kr*P` must be listed; a `UserWarning` names undeclared reactions with negative flux at the initial conditions). Refuses variable-dependent stoichiometries and variable terms.
+
+```python
+from mxlpy import structural
+
+efms = structural.elementary_flux_modes(
+    model,
+    reversible=["v_pgi"],
+    external=["P_pool"],   # boundary variables: rows dropped, net production allowed
+    exclude=["v_ko"],      # knockouts, zero in every EFM
+    two_cycles=True,       # False drops 2-reaction futile cycles (DSL r_fwd / r_rev)
+    max_modes=100_000, timeout=600.0,  # raise ValueError / TimeoutError, never a partial result
+)
+len(efms); efms[0]              # pd.Series reaction -> flux (primitive integers)
+efms.to_frame()                 # EFMs x reactions; efms.reversible flags all-reversible modes (stored with one sign)
+efms.involving("v_uptake", "v_export")      # EFMResult with all listed reactions non-zero
+efms.max_yield(product="v_export", substrate="v_uptake")  # max product/substrate over EFMs
+
+```

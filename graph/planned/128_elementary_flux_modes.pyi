@@ -101,6 +101,16 @@ Fold-ins:
   same laws. A variable with an all-zero row is its own single-variable law. Dynamic stoichiometries → ValueError
   (same check as above). `qa._n_conservation_relations` stays the numpy rank count. (auto, DA: don't write a
   second implementation with a different pivot convention)
+Implementation deviations (2026-12-08):
+- `two_cycles=False` drops 2-support EFMs whose columns are equal *or* opposite, compared over all variables
+  (external rows included): over the balanced rows only, an uptake `-> S` and `S -> P` with P external are
+  opposite and would be dropped although they are a pathway; equal columns (duplicated reversible reactions)
+  form the same futile cycle as opposite ones.
+- Parameter-dependent stoichiometries are accepted (the cache evaluates them to constants); only
+  variable-dependent ones are refused. Variable terms (`add_term(target=<variable>)`) are refused too: they
+  change derivatives outside N.
+- Columns are ordered as the model's reactions (then surrogate fluxes), not as `get_stoichiometries()`, whose
+  order follows dict insertion per variable (`r1 r2 r5 r3 …`).
 Devil's advocate: folded in: ±v for reversible EFMs in `max_yield`; wall-clock `timeout` next to `max_modes`;
   pair-count row ordering + blocked-reaction removal; `external=`; dynamic-stoichiometry detection via the cache,
   not `get_stoichiometries()`; `two_cycles` opt-out; 2**53 guard on float output; conservation laws share #225's
@@ -120,60 +130,3 @@ Start here:
   dsl.py (240-300 reversible split), symbolic/_steady_state.py (562-621), qa.py:124, mca.py (module layout / docs
   style), docs next to the MCA docs.
 """
-
-from collections.abc import Iterator, Sequence
-
-import pandas as pd
-
-from mxlpy._kinetic_builder import KineticModelBuilder
-
-class EFMResult:
-    """Elementary flux modes of a model: a sequence of flux vectors (pd.Series, reaction → flux).
-
-    Module: mxlpy.structural
-    """
-
-    modes: pd.DataFrame
-    reversible: pd.Series
-
-    def __len__(self) -> int:
-        """Number of EFMs."""
-
-    def __iter__(self) -> Iterator[pd.Series]:
-        """Iterate over the EFMs as Series."""
-
-    def to_frame(self) -> pd.DataFrame:
-        """Copy of the EFMs × reactions table."""
-
-    def involving(self, *reactions: str) -> EFMResult:
-        """EFMs in which every listed reaction carries non-zero flux."""
-
-    def max_yield(self, product: str, substrate: str) -> float:
-        """Maximum product / substrate flux ratio over the EFMs (CNA yield definition)."""
-
-def elementary_flux_modes(
-    model: KineticModelBuilder,
-    *,
-    reversible: Sequence[str] = (),
-    external: Sequence[str] = (),
-    exclude: Sequence[str] = (),
-    two_cycles: bool = True,
-    max_modes: int = 100_000,
-    timeout: float | None = 600.0,
-) -> EFMResult:
-    """Enumerate the elementary flux modes of the model's stoichiometry (exact double description).
-
-    Module: mxlpy.structural
-    Calls: KineticModelBuilder.get_stoichiometries
-    """
-
-def conservation_laws(
-    model: KineticModelBuilder,
-    *,
-    external: Sequence[str] = (),
-) -> pd.DataFrame:
-    """Integer basis of the mass-conservation relations (left null space of N).
-
-    Module: mxlpy.structural
-    Calls: KineticModelBuilder.get_stoichiometries
-    """
