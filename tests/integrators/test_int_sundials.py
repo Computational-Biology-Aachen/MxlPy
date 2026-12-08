@@ -17,7 +17,7 @@ pytest.importorskip("sundials4py")
 
 from mxlpy import Model, Scipy, Simulator, fns, forward_sensitivities
 from mxlpy.fns import mass_action_2s
-from mxlpy.integrators.int_sundials import Sundials, SundialsError
+from mxlpy.integrators.int_sundials import _SENS_RHS_FLAGS, Sundials, SundialsError
 from mxlpy.types import IntegrationFailure, NoSteadyState, Result
 
 from .test_int_native import chain, driven, lotka, robertson
@@ -249,35 +249,50 @@ def test_steps_past_convergence_failures() -> None:
 
 
 def test_forward_sensitivities_past_convergence_failures() -> None:
-    """The augmented system meets more failed Newton iterations than the model itself.
+    """Forward sensitivities on the kinked model of issue #284, by CVODES' corrector.
 
-    At rtol 1e-6 (the tolerance of the issue; the synthetic model passes at the
-    default 1e-8 either way) the model alone happens to pass with a single allowed
-    convergence failure, its forward sensitivities don't (issue #284). The
-    augmented solve therefore allows 10 unless `maxncf` is set explicitly.
+    At rtol 1e-6 the augmented system of states and sensitivities failed with a
+    single allowed convergence failure (#284), so forward sensitivities allow
+    10 unless `maxncf` is set. CVODES' own corrector iterates with the
+    model's n x n Newton matrix (block diagonal for the sensitivities), and
+    both settings pass.
+    Error: max norm relative to the largest sensitivity, against rtol 1e-10.
     """
     time_points = np.linspace(1, 50, 50)
     wrt = ["kf", "cap", "k_in", "k_b"]
     integrator = partial(Sundials, rtol=1e-6, atol=1e-8)
-    strict = forward_sensitivities.time_course(
-        _kinked(), time_points, wrt, integrator=partial(integrator, maxncf=1)
-    )
-    assert isinstance(strict.value, SundialsError)
-
-    got = forward_sensitivities.time_course(
-        _kinked(), time_points, wrt, integrator=integrator
-    ).unwrap_or_err()
-    assert got.method == "forward"
     expected = forward_sensitivities.time_course(
         _kinked(),
         time_points,
         wrt,
         integrator=partial(Sundials, rtol=1e-10, atol=1e-12),
     ).unwrap_or_err()
-    # Max-norm error relative to the largest sensitivity: crossing the kink
-    # costs accuracy (2e-3 at rtol 1e-6)
-    error = np.abs(got.to_array() - expected.to_array()).max()
-    assert error < 1e-2 * np.abs(expected.to_array()).max()
+    scale = np.abs(expected.to_array()).max()
+    for settings in (integrator, partial(integrator, maxncf=1)):
+        got = forward_sensitivities.time_course(
+            _kinked(), time_points, wrt, integrator=settings
+        ).unwrap_or_err()
+        assert got.method == "forward"
+        # crossing the kink costs accuracy (2e-3 at rtol 1e-6)
+        error = np.abs(got.to_array() - expected.to_array()).max()
+        assert error < 1e-2 * scale
+
+
+def test_forward_sensitivity_failure_names_the_sensitivities() -> None:
+    """A sensitivity right-hand side that keeps failing fails the solve, saying so."""
+
+    def broken(_t: float, _x: np.ndarray, _s: np.ndarray) -> np.ndarray:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    solver = Sundials(rhs=lambda _, y: tuple(-v for v in y), y0=(1.0,))
+    res = solver.integrate_time_course_sensitivities(
+        time_points=np.array([1.0]), s0=np.ones((1, 1)), sens_rhs=broken
+    )
+    assert isinstance(err := res.value, SundialsError)
+    assert err.flag in _SENS_RHS_FLAGS
+    assert "sensitivity solve failed" in str(err)
+    assert isinstance(err.__cause__, RuntimeError)
 
 
 def test_finite_differences_dont_accumulate_memory() -> None:

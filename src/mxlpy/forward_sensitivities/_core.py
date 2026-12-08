@@ -491,24 +491,87 @@ def _native_too_large(
     )
 
 
+def _is_sundials(integrator: IntegratorType) -> bool:
+    """Whether the integrator is `Sundials` (CVODES), which has its own sensitivities."""
+    base = _base_integrator(integrator)
+    try:
+        from mxlpy.integrators.int_sundials import Sundials  # noqa: PLC0415
+    except ImportError:  # sundials4py isn't installed
+        return False
+    return isinstance(base, type) and issubclass(base, Sundials)
+
+
+def _cvodes_time_course(
+    model: DynamicModel,
+    time_points: Array,
+    x0: Array,
+    integrator: IntegratorType,
+    setup: _Setup,
+    *,
+    t0: float,
+) -> tuple[Array, Array, Array] | Exception:
+    """States and sensitivities by CVODES' own corrector (`Sundials`).
+
+    The model is integrated with its analytic Jacobian; the sensitivity
+    right-hand side `J S + df/dtheta chain` evaluates the compiled derivatives
+    once per call for all directions.
+    """
+    derivs, chain = setup.derivs, setup.chain
+
+    def rhs(t: float, x: Array) -> Array:
+        return np.asarray(model(t + t0, x), dtype=float)
+
+    def jacobian(t: float, x: Array) -> Array:
+        return derivs.rhs(t + t0, np.asarray(x, dtype=float))[0]
+
+    def sens_rhs(t: float, x: Array, s: Array) -> Array:
+        jac, dfdp = derivs.rhs(t + t0, np.asarray(x, dtype=float))
+        return jac @ s + dfdp @ chain
+
+    solver = cast(
+        "Any",
+        _augmented_integrator(integrator)(cast("Rhs", rhs), tuple(x0), jacobian),
+    )
+    res = solver.integrate_time_course_sensitivities(
+        time_points=np.asarray(time_points, dtype=float) - t0,
+        s0=setup.s0,
+        sens_rhs=sens_rhs,
+    )
+    if isinstance(out := res.value, Exception):
+        return out
+    tc, s = out
+    time = np.asarray(tc.time, dtype=float) + t0
+    return time, np.asarray(tc.values, dtype=float), np.asarray(s, dtype=float)
+
+
 def _python_time_course(
     model: DynamicModel,
     time_points: Array,
     x0: Array,
     integrator: IntegratorType,
     setup: _Setup,
+    *,
+    t0: float = 0.0,
 ) -> tuple[Array, Array, Array] | Exception:
+    """States and sensitivities with a Python integrator, from model time `t0`.
+
+    `Sundials` integrates the sensitivities with CVODES' own corrector, every
+    other integrator the augmented system of n (1 + m) equations.
+    """
+    if _is_sundials(integrator) and setup.chain.shape[1] > 0:
+        return _cvodes_time_course(model, time_points, x0, integrator, setup, t0=t0)
     n, m = x0.size, setup.chain.shape[1]
-    rhs = _AugmentedRhs(model, setup)
+    rhs = _AugmentedRhs(model, setup, t0=t0)
     z0 = np.concatenate([x0, setup.s0.ravel()])
     # Integrators accept arrays as rhs return values, not only tuples
     res = _augmented_integrator(integrator)(
         cast("Rhs", rhs), tuple(z0), rhs.jacobian
-    ).integrate_time_course(time_points=time_points)
+    ).integrate_time_course(time_points=np.asarray(time_points, dtype=float) - t0)
     if isinstance(tc := res.value, Exception):
         return tc
     z = np.asarray(tc.values, dtype=float)
-    return np.asarray(tc.time, dtype=float), z[:, :n], z[:, n:].reshape(len(z), n, m)
+    time = np.asarray(tc.time, dtype=float) + t0
+    return time, z[:, :n], z[:, n:].reshape(len(z), n, m)
 
 
 def _resume(
@@ -545,17 +608,7 @@ def _resume(
             )
         except _native.NativeUnsupported as e:
             raise _NativeFallback(str(e)) from e
-    n, m = x0.size, setup.chain.shape[1]
-    rhs = _AugmentedRhs(model, setup, t0=t0)
-    z0 = np.concatenate([x0, setup.s0.ravel()])
-    res = _augmented_integrator(integrator)(
-        cast("Rhs", rhs), tuple(z0), rhs.jacobian
-    ).integrate_time_course(time_points=np.asarray(time_points, dtype=float) - t0)
-    if isinstance(tc := res.value, Exception):
-        return tc
-    z = np.asarray(tc.values, dtype=float)
-    time = np.asarray(tc.time, dtype=float) + t0
-    return time, z[:, :n], z[:, n:].reshape(len(z), n, m)
+    return _python_time_course(model, time_points, x0, integrator, setup, t0=t0)
 
 
 def _steady_state_sensitivities(

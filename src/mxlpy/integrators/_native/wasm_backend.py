@@ -429,6 +429,46 @@ class _Compiled:
         rt.free(py, pp, pt, po)
         return int(idid), out
 
+    def solve_sensitivities(
+        self,
+        y0: np.ndarray,
+        pars: np.ndarray,
+        t_out: np.ndarray,
+        *,
+        model: int,
+        n: int,
+        rtol: float,
+        atol: float,
+        nmax: int,
+        adams: bool,
+        ism: int,
+        jacobian: int = 0,
+    ) -> tuple[int, np.ndarray, np.ndarray]:
+        """States and sensitivities by CVODES' corrector, this function as their RHS.
+
+        As the LLVM backend's: `model` and `jacobian` are table indices. A trap
+        rebuilds the runtime and returns -5 with NaN values.
+        """
+        rt, size, n_out = self._current(), len(y0), len(t_out)
+        py, pp, pt = (
+            self._write(np.asarray(y0, dtype=float)),
+            self._write(pars),
+            self._write(t_out),
+        )
+        po, ps = rt.malloc(size * n_out), rt.malloc(6)
+        try:
+            idid = rt.solver["mxn_cvode_sens"](
+                rt.store, model, jacobian, self._index, n, size // n - 1, py, pp,
+                rtol, atol, nmax, int(adams), ism, n_out, pt, po, ps,
+            )  # fmt: skip
+        except wt.Trap:
+            rt.rebuild()
+            return -5, np.full((n_out, size), np.nan), np.zeros(6)
+        out = rt.view(po, size * n_out).reshape(n_out, size).copy()
+        stats = rt.view(ps, 6).copy()
+        rt.free(py, pp, pt, po, ps)
+        return int(idid), out, stats
+
 
 def compile_model(low: Lowered, *, adjoint: int | None = None) -> _Compiled:
     """Compile a lowered model to WASM, see `to_wat` for `adjoint`."""

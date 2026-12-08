@@ -254,8 +254,8 @@ mxlpy = { workspace = true }
 # resolves plain `torch>=2.5.1` however the installer normally would
 # (the CUDA build on Linux, unless the end user configures otherwise).
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
-# Unreleased mxlpy-native (solver ABI 7: the fit's cancel hook and priors), built from
-# source by `uv sync` here and in CI until 0.9.0 is on PyPI. Bump the rev (and re-lock)
+# Unreleased mxlpy-native (solver ABI 8: CVODES sensitivities, lmder_bc fits), built from
+# source by `uv sync` here and in CI until 0.10.0 is on PyPI. Bump the rev (and re-lock)
 # with every mxlpy-native change; at the release drop this line and require
-# mxlpy-native>=0.9.0 in the `native` extra. Like the torch line, not published metadata.
-mxlpy-native = { git = "https://github.com/Computational-Biology-Aachen/mxlpy-native", rev = "4fa9aa5dabed18e437441792f68efe4cfb0f488a" }
+# mxlpy-native>=0.10.0 in the `native` extra. Like the torch line, not published metadata.
+mxlpy-native = { git = "https://github.com/Computational-Biology-Aachen/mxlpy-native", rev = "771da753ab952f2325eb3f675842ace1d075ab89" }

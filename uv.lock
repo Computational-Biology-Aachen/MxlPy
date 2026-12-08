@@ -2568,7 +2568,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.9.2" },
     { name = "mike", specifier = ">=2.1.3" },
     { name = "more-itertools", specifier = ">=10.5.0" },
-    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", git = "https://github.com/Computational-Biology-Aachen/mxlpy-native?rev=4fa9aa5dabed18e437441792f68efe4cfb0f488a" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", git = "https://github.com/Computational-Biology-Aachen/mxlpy-native?rev=771da753ab952f2325eb3f675842ace1d075ab89" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1.2" },
     { name = "optax", marker = "extra == 'jax'", specifier = ">=0.2.5" },
@@ -2625,8 +2625,8 @@ dev = [
 
 [[package]]
 name = "mxlpy-native"
-version = "0.9.0"
-source = { git = "https://github.com/Computational-Biology-Aachen/mxlpy-native?rev=4fa9aa5dabed18e437441792f68efe4cfb0f488a#4fa9aa5dabed18e437441792f68efe4cfb0f488a" }
+version = "0.10.0"
+source = { git = "https://github.com/Computational-Biology-Aachen/mxlpy-native?rev=771da753ab952f2325eb3f675842ace1d075ab89#771da753ab952f2325eb3f675842ace1d075ab89" }
 dependencies = [
     { name = "llvmlite" },
 ]

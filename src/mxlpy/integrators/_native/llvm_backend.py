@@ -227,6 +227,13 @@ def _solver() -> ct.CDLL:
     lib.mxn_lsoda.argtypes = [*head, ct.c_int, _DP, _DP]
     lib.mxn_cvode.restype = ct.c_int
     lib.mxn_cvode.argtypes = [*head, ct.c_int, ct.c_int, _DP, _DP]
+    # (model, jac, augmented, n_y, n_s, y_aug, pars, rtol, atol, nmax, adams, ism,
+    #  n_out, t_out, y_out, stats)
+    lib.mxn_cvode_sens.restype = ct.c_int
+    lib.mxn_cvode_sens.argtypes = [
+        ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, _DP, _DP,
+        ct.c_double, ct.c_double, ct.c_int, ct.c_int, ct.c_int, ct.c_int, _DP, _DP, _DP,
+    ]  # fmt: skip
     return lib
 
 
@@ -335,6 +342,38 @@ class _Compiled:
         else:
             idid = self._lib.mxn_radau(*head, int(reuse_jacobian), *tail)
         return int(idid), out
+
+    def solve_sensitivities(
+        self,
+        y0: np.ndarray,
+        pars: np.ndarray,
+        t_out: np.ndarray,
+        *,
+        model: int,
+        n: int,
+        rtol: float,
+        atol: float,
+        nmax: int,
+        adams: bool,
+        ism: int,
+        jacobian: int = 0,
+    ) -> tuple[int, np.ndarray, np.ndarray]:
+        """States and sensitivities by CVODES' corrector, this function as their RHS.
+
+        This is the augmented system (`differentiate.augmented`), `model` the
+        address of the plain model (n states), `y0` the augmented start
+        [y, S_0, ...]. Returns mxn_cvode_sens' flag, the rows at `t_out` and
+        its 6 counters (see mxlpy-native).
+        """
+        y = np.array(y0, dtype=float)
+        out, stats = np.empty((len(t_out), len(y))), np.zeros(6)
+        idid = self._lib.mxn_cvode_sens(
+            model, jacobian or None, self._ptr, n, len(y) // n - 1,
+            y.ctypes.data_as(_DP), pars.ctypes.data_as(_DP), rtol, atol, nmax,
+            int(adams), ism, len(t_out), t_out.ctypes.data_as(_DP),
+            out.ctypes.data_as(_DP), stats.ctypes.data_as(_DP),
+        )  # fmt: skip
+        return int(idid), out, stats
 
 
 def compile_model(low: Lowered, *, adjoint: int | None = None) -> _Compiled:

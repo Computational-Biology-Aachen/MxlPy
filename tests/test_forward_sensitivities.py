@@ -71,6 +71,75 @@ def _reversible() -> KineticModelBuilder:
     )
 
 
+def _robertson() -> KineticModelBuilder:
+    """Robertson's stiff chemical kinetics."""
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k1": 0.04, "k2": 3e7, "k3": 1e4})
+        .add_variables({"a": 1.0, "b": 0.0, "c": 0.0})
+        .add_reaction(
+            "v1", fns.mass_action_1s, args=["a", "k1"], stoichiometry={"a": -1, "b": 1}
+        )
+        .add_reaction(
+            "v2",
+            fns.mass_action_2s,
+            args=["b", "b", "k2"],
+            stoichiometry={"b": -1, "c": 1},
+        )
+        .add_reaction(
+            "v3",
+            fns.mass_action_2s,
+            args=["b", "c", "k3"],
+            stoichiometry={"b": -1, "a": 1},
+        )
+    )
+
+
+# model, wrt, time points, bound of the error at rtol 1e-8 (5-10x the largest
+# measured over the CVODES paths, 2026-12-08: 2.0e-7, 1.1e-7, 2.1e-6)
+_CVODES_PARITY = {
+    "chain": (_chain, ["k1", "k2", "x"], T, 1e-6),
+    "reversible": (_reversible, ["kf", "kr", "A"], T, 1e-6),
+    "robertson": (_robertson, ["k1", "k2", "k3"], np.geomspace(1e-3, 1e3, 13), 1e-5),
+}
+
+
+@pytest.mark.parametrize(
+    "path", ["sundials-bdf", "sundials-adams", "native-cvode-bdf", "native-cvode-adams"]
+)
+@pytest.mark.parametrize("model", list(_CVODES_PARITY))
+def test_cvodes_sensitivities_match_a_tight_reference(model: str, path: str) -> None:
+    """CVODES' sensitivities against the augmented system at rtol 1e-12.
+
+    Error: max |S - S_ref| / (|S_ref| + atol / rtol) over time, states and
+    directions, at rtol 1e-8, atol 1e-10.
+    """
+    if model == "robertson" and path.endswith("adams"):
+        pytest.skip("Adams isn't for stiff models")
+    if path.startswith("native"):
+        _native(method="CVODE_BDF")  # skips without a backend
+    integrator = _integrators().get(path)
+    if integrator is None:
+        pytest.skip("sundials4py isn't installed")
+    build, wrt, time_points, bound = _CVODES_PARITY[model]
+    rtol, atol = 1e-8, 1e-10
+    got = forward_sensitivities.time_course(
+        build(),
+        time_points,
+        wrt,
+        integrator=functools.partial(integrator, rtol=rtol, atol=atol),  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    ref = forward_sensitivities.time_course(
+        build(),
+        time_points,
+        wrt,
+        integrator=functools.partial(Scipy, method="Radau", rtol=1e-12, atol=1e-14),  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    s, s_ref = got.to_array(), ref.to_array()
+    error = (np.abs(s - s_ref) / (np.abs(s_ref) + atol / rtol)).max()
+    assert error < bound
+
+
 def test_compile_derivatives_parameters_and_outputs() -> None:
     compiled = compile_derivatives(_chain(), wrt=["k1", "k2"], outputs=["v1", "v2"])
     values = compiled.fn(
@@ -95,13 +164,37 @@ def test_compile_derivatives_rejects_unknown_wrt() -> None:
         compile_derivatives(_chain(), wrt=["x"])
 
 
-@pytest.mark.parametrize("method", ["forward", "finite_difference"])
-def test_time_course_matches_analytic(method: str) -> None:
+def _integrators() -> dict[str, object]:
+    """The integrators of every forward-sensitivity path: CVODES (Python Sundials,
+    Native CVODE) and the augmented system (Scipy)."""
+    from mxlpy.integrators import Native  # noqa: PLC0415
+
+    out: dict[str, object] = {
+        "default": None,
+        "scipy": Scipy,
+        "native-cvode-bdf": functools.partial(Native, method="CVODE_BDF"),
+        "native-cvode-adams": functools.partial(Native, method="CVODE_Adams"),
+    }
+    try:
+        from mxlpy.integrators import Sundials  # noqa: PLC0415
+    except ImportError:
+        return out
+    out["sundials-bdf"] = Sundials
+    out["sundials-adams"] = functools.partial(Sundials, method="Adams")
+    return out
+
+
+@pytest.mark.parametrize(
+    ("method", "integrator"),
+    [*(("forward", k) for k in _integrators()), ("finite_difference", "default")],
+)
+def test_time_course_matches_analytic(method: str, integrator: str) -> None:
     sens = forward_sensitivities.time_course(
         _chain(),
         T,
         ["k1", "k2", "x"],
         method=method,  # type: ignore[arg-type]
+        integrator=_integrators()[integrator],  # type: ignore[arg-type]
     ).unwrap_or_err()
     assert sens.method == method
     assert sens.wrt == ["k1", "k2", "x"]

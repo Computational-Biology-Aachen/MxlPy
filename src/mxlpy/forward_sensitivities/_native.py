@@ -3,9 +3,12 @@
 """Forward sensitivities in compiled code, for the `Native` integrator.
 
 The augmented system (states and their sensitivities, `differentiate.augmented`)
-is compiled by Native's LLVM or wasm backend and solved like a model by the
-same C solvers, as the compiled Levenberg-Marquardt fit does. The solvers
-difference the Jacobian of the whole augmented system.
+is compiled by Native's LLVM or wasm backend. Radau and LSODA solve it like a
+model, differencing the Jacobian of the whole augmented system. The CVODE
+methods integrate only the states as a model (with Native's Jacobian) and the
+sensitivities with CVODES' own corrector (mxlpy-native's `mxn_cvode_sens`),
+the compiled augmented system as their right-hand side for all directions at
+once: the Newton matrix stays n x n.
 
 The compiled code only depends on the model's structure: one direction per
 compiled parameter with S(0) = 0, and one state-seeded direction per requested
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
 __all__ = [
     "RADAU_MAX_SIZE",
     "NativeUnsupported",
+    "SensitivityFailure",
     "TooLarge",
     "free_directions",
     "supports",
@@ -47,9 +51,40 @@ __all__ = [
 # Largest augmented system n (1 + directions) Radau solves faster than finite
 # differences of Native simulations: it factorises the dense system nearly
 # every step. Measured 2026-12-01 on the mxl-perf chain (rtol 1e-8, 20 points):
-# 1.4x faster at 294, 2.1x slower at 448. LSODA and CVODE reuse their
-# factorisations and have no cap.
+# 1.4x faster at 294, 2.1x slower at 448. LSODA reuses its factorisations and
+# CVODE factorises only the states' n x n matrix (CVODES), so they have no cap.
 RADAU_MAX_SIZE = 300
+
+# CVODES' sensitivity corrector for the CVODE methods: 1 simultaneous, 2 staggered.
+# Simultaneous: as fast as staggered here, and staggered stalled on a stiff case
+# simultaneous solves (#233 benchmark, 2026-12-08)
+_SENS_ISM = 1
+# mxn_cvode_sens' flags of a sensitivity right-hand side that kept failing
+_SENS_RHS_FLAGS = range(-44, -40)
+
+
+class SensitivityFailure(IntegrationFailure):
+    """Native's CVODE failed on the forward sensitivities' time course.
+
+    Names the sensitivity solve when mxn_cvode_sens' counters show it failed:
+    they only count in CVODES' staggered corrector, so with the simultaneous
+    one (`_SENS_ISM`) only a failing sensitivity right-hand side is named.
+    """
+
+    def __init__(self, flag: int, stats: Array) -> None:
+        """From mxn_cvode_sens' flag and counters."""
+        msg = f"CVODE failed with flag {flag}"
+        _, _, _, err, solve, conv = (int(v) for v in stats)
+        if flag in _SENS_RHS_FLAGS:
+            msg += ": the sensitivity solve failed (its right-hand side kept failing)"
+        elif flag in (-3, -4) and (err or solve or conv):
+            msg += (
+                f": the sensitivity solve failed ({solve} steps with failed "
+                f"sensitivity solves, {conv} sensitivity convergence failures, "
+                f"{err} sensitivity error test failures)"
+            )
+        Exception.__init__(self, msg)
+        self.flag = flag
 
 
 class TooLarge(NativeUnsupported):
@@ -105,7 +140,10 @@ def time_course(
     `TooLarge` if `capped` and Radau would be slower than finite differences.
     """
     from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
-    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+    from mxlpy.integrators.int_native import (  # noqa: PLC0415
+        _LOCK,
+        _compile_jacobian,
+    )
     from mxlpy.integrators.int_native import _compile as _compile_plain  # noqa: PLC0415
 
     native_options(integrator)
@@ -139,6 +177,30 @@ def time_course(
     )
     if t_out[-1] == t_out[0]:
         z = np.tile(z0, (len(t_out), 1))
+    elif method.startswith("CVODE"):
+        with _LOCK:
+            jac = (
+                _compile_jacobian(
+                    model, backend, t0, np.asarray(x0, dtype=float), plain
+                )
+                if native.jacobian_method == "analytic"
+                else None
+            )
+            flag, z, stats = augmented.solve_sensitivities(
+                z0,
+                pars,
+                t_out,
+                model=plain.compiled.address,
+                n=n,
+                rtol=float(native.rtol),
+                atol=float(native.atol),
+                nmax=int(native.nmax),
+                adams=method == "CVODE_Adams",
+                ism=_SENS_ISM,
+                jacobian=0 if jac is None else jac.compiled.address,
+            )
+        if flag <= 0:
+            return SensitivityFailure(flag, stats)
     else:
         with _LOCK:
             idid, z = augmented.solve(
