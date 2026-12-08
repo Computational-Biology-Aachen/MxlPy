@@ -1,0 +1,296 @@
+# Copyright 2026 Marvin van Aalst, Anna Matuszyńska
+
+"""Adjoints over the op tree (`adjoint_sensitivities.scenario_pullback`, #294).
+
+Gradients are checked against whole-tree central differences of the same
+values; errors are max |adjoint - fd| / max |fd| over the gradient. Tight
+integrator tolerances make the agreement meaningful: the adjoint is exact
+for the computation split into ops, the differences for `Simulator`'s.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mxlpy import Model, adjoint_sensitivities, analysis
+from mxlpy.integrators import Scipy
+from mxlpy.integrators.int_native import Native
+from mxlpy.runners import KineticRunner
+
+T = [0.0, 0.5, 1.0, 2.0, 3.0]
+WRT = ["k_in", "k_out", "kf", "y", "a"]
+COLUMNS = ["x", "y", "a", "b", "tot"]
+
+
+def _model() -> Model:
+    m = Model()
+    m.add_parameters({"k_in": 1.0, "k_out": 0.5, "s_in": 1.0, "kf": 2.0, "kr": 1.0})
+    m.add_variables({"x": 0.0, "y": 0.0, "a": 1.0, "b": 0.5})
+    m.add_reaction(
+        "v_in", lambda k, s: k * s, args=["k_in", "s_in"], stoichiometry={"x": 1}
+    )
+    m.add_reaction(
+        "v_xy", lambda k, x: k * x, args=["k_out", "x"], stoichiometry={"x": -1, "y": 1}
+    )
+    m.add_reaction("v_y", lambda y: 0.3 * y, args=["y"], stoichiometry={"y": -1})
+    # a + b is conserved: the steady-state prefix's IFT needs the totals
+    m.add_reaction(
+        "v_ab",
+        lambda kf, kr, a, b, x: kf * a * x - kr * b,
+        args=["kf", "kr", "a", "b", "x"],
+        stoichiometry={"a": -1, "b": 1},
+    )
+    m.add_derived("tot", lambda x, y: x + 2 * y, args=["x", "y"])
+    return m
+
+
+def _name(v: str) -> dict[str, Any]:
+    return {"type": "Name", "value": v}
+
+
+SCENARIOS: dict[str, Any] = {
+    "dark": {"pre": [{"kind": "steadyState"}]},
+    "light": {
+        "from": "dark",
+        "parameters": {"s_in": 3.0},
+        "simulate": {"kind": "timeCourse", "tEval": T},
+    },
+    "bolus": {
+        "from": "light",
+        "initial": {
+            "x": {
+                "type": "Mul",
+                "children": [
+                    _name("init.x"),
+                    _name("param.k_out"),
+                    {"type": "Num", "value": 2},
+                ],
+            }
+        },
+        "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]},
+    },
+    "steps": {
+        "from": "dark",
+        "simulate": {
+            "kind": "protocol",
+            "tEval": [0.5, 1.0, 2.0, 3.0],
+            "steps": [
+                {"duration": 1, "set": {"s_in": 2.0}},
+                {"duration": 2, "set": {"s_in": 0.5}},
+            ],
+        },
+    },
+    "pulsed": {
+        "pre": [{"kind": "timeCourse", "tEval": [0.0, 1.0], "set": {"k_in": 3.0}}],
+        "simulate": {"kind": "timeCourse", "tEval": T},
+    },
+    "settled": {
+        "from": "light",
+        "parameters": {"s_in": 2.0},
+        "simulate": {"kind": "steadyState"},
+    },
+}
+LEAVES = ["light", "bolus", "steps", "pulsed", "settled"]
+
+
+def _scenarios() -> dict[str, analysis.Scenario]:
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": SCENARIOS}]}
+    )
+    return a.scenarios
+
+
+def _cotangents(
+    simulated: dict[str, pd.DataFrame | pd.Series],
+) -> dict[str, pd.DataFrame | pd.Series]:
+    rng = np.random.default_rng(0)
+    out: dict[str, pd.DataFrame | pd.Series] = {}
+    for name, v in simulated.items():
+        if isinstance(v, pd.Series):
+            out[name] = pd.Series(rng.normal(size=len(v)), index=v.index)
+        else:
+            out[name] = pd.DataFrame(
+                rng.normal(size=v.shape), index=v.index, columns=v.columns
+            )
+    return out
+
+
+def _rel(a: pd.Series, b: pd.Series) -> float:
+    return float((a - b).abs().max() / b.abs().max())
+
+
+def _pullbacks(
+    names: list[str], integrator: Any, method: str, displacement: float
+) -> tuple[Any, Any]:
+    sc = _scenarios()
+    chosen = {n: sc[n] for n in names}
+    times = dict.fromkeys(names)
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        chosen,
+        times,
+        WRT,
+        columns=COLUMNS,
+        integrator=integrator,
+        method=method,  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    fd = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        chosen,
+        times,
+        WRT,
+        columns=COLUMNS,
+        integrator=integrator,
+        method="finite_difference",
+        displacement=displacement,
+    ).unwrap_or_err()
+    return pb, fd
+
+
+SCIPY = functools.partial(Scipy, rtol=1e-11, atol=1e-12)
+NATIVE = functools.partial(Native, rtol=1e-11, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("integrator", "method", "expected", "displacement"),
+    [
+        (SCIPY, "adjoint", "continuous_adjoint", 1e-5),
+        (SCIPY, "forward", "forward", 1e-5),
+        # Native's solution is noisy beyond ~1e-5 relative steps
+        (NATIVE, "discrete_adjoint", "discrete_adjoint", 1e-4),
+        (NATIVE, "continuous_adjoint", "continuous_adjoint", 1e-4),
+    ],
+    ids=["scipy-continuous", "scipy-forward", "native-discrete", "native-continuous"],
+)
+def test_tree_gradient_matches_finite_differences(
+    integrator: Any, method: str, expected: str, displacement: float
+) -> None:
+    """`from` branches, a steady-state prefix with a conserved moiety, an
+    `init.` / `param.` expression, protocol steps, a `pre` run and a
+    steady-state leaf, all in one tree."""
+    pb, fd = _pullbacks(LEAVES, integrator, method, displacement)
+    assert pb.method == expected
+    cot = _cotangents(pb.simulated)
+    for name in LEAVES:
+        sim, ref = pb.simulated[name], fd.simulated[name]
+        assert float(np.abs(np.asarray(sim) - np.asarray(ref)).max()) < 1e-7, name
+    got = pb(cot).unwrap_or_err().gradient
+    want = fd(cot).unwrap_or_err().gradient
+    assert _rel(got, want) < 1e-6
+
+
+def test_leaf_is_the_tree_with_one_cotangent() -> None:
+    pb, _ = _pullbacks(LEAVES, SCIPY, "adjoint", 1e-5)
+    cot = _cotangents(pb.simulated)
+    leaf = pb.leaf("bolus")
+    assert isinstance(leaf, adjoint_sensitivities.Pullback)
+    one = leaf(cot["bolus"]).unwrap_or_err()
+    tree = pb({"bolus": cot["bolus"]}).unwrap_or_err()
+    pd.testing.assert_series_equal(one.gradient, tree.gradient)
+    pd.testing.assert_frame_equal(one.simulated, pb.simulated["bolus"])  # type: ignore[arg-type]
+
+
+def test_shared_prefix_sums_its_leaves() -> None:
+    """The gradient of several leaves is the sum of each leaf's (linearity)."""
+    pb, _ = _pullbacks(["light", "steps", "settled"], SCIPY, "adjoint", 1e-5)
+    cot = _cotangents(pb.simulated)
+    total = pb(cot).unwrap_or_err().gradient
+    parts = sum(pb({k: v}).unwrap_or_err().gradient for k, v in cot.items())
+    assert _rel(total, parts) < 1e-12  # type: ignore[arg-type]
+
+
+def test_pure_prefix_cotangent_weights_its_state() -> None:
+    pb, fd = _pullbacks(["dark", "light"], SCIPY, "adjoint", 1e-5)
+    assert len(pb.simulated["dark"]) == 1
+    cot = {
+        "dark": pd.DataFrame(
+            {"x": [1.0], "a": [-2.0]}, index=pb.simulated["dark"].index
+        ),
+        "light": _cotangents(pb.simulated)["light"],
+    }
+    assert (
+        _rel(pb(cot).unwrap_or_err().gradient, fd(cot).unwrap_or_err().gradient) < 1e-6
+    )
+
+
+def test_output_times_retime_a_leaf_not_its_prefix() -> None:
+    """A retimed leaf records at its output times; its prefix runs unchanged."""
+    sc = _scenarios()
+    times = {"light": [5.0, 6.0], "bolus": None}
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(),
+        {"light": sc["light"], "bolus": sc["bolus"]},
+        times,
+        WRT,
+        integrator=SCIPY,
+    ).unwrap_or_err()
+    np.testing.assert_allclose(pb.simulated["light"].index, [5.0, 6.0])
+    # bolus continues from light's own end (t = 3), not from the retimed one
+    np.testing.assert_allclose(pb.simulated["bolus"].index, [3.0, 4.0, 5.0])
+
+
+def test_invalid_cotangents_raise() -> None:
+    pb, _ = _pullbacks(["light", "settled"], SCIPY, "adjoint", 1e-5)
+    with pytest.raises(ValueError, match="Unknown scenarios"):
+        pb({"nope": pd.DataFrame()})
+    with pytest.raises(ValueError, match="Unknown cotangent columns"):
+        pb({"light": pd.DataFrame({"v_in": [1.0]}, index=[0.0])})
+    with pytest.raises(TypeError, match="are a Series"):
+        pb({"settled": pd.DataFrame({"x": [1.0]})})
+    with pytest.raises(ValueError, match="weren't simulated"):
+        pb({"light": pd.DataFrame({"x": [1.0]}, index=[0.25])})
+
+
+def test_runner_forwards_to_scenario_pullback() -> None:
+    sc = _scenarios()
+    runner = KineticRunner(integrator=SCIPY)
+    pb = runner.scenario_pullback(
+        _model(), {"light": sc["light"]}, {"light": None}, ["k_in"]
+    )
+    gradient = (
+        pb.unwrap_or_err()({"light": pd.DataFrame({"x": np.ones(len(T))}, index=T)})
+        .unwrap_or_err()
+        .gradient
+    )
+    assert gradient.index.tolist() == ["k_in"]
+    assert np.isfinite(gradient.to_numpy()).all()
+
+
+def test_time_dependent_model_falls_back_to_finite_differences(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Per-op pullbacks start at t = 0: a later protocol step can't read time."""
+    m = _model()
+    m.add_parameter("w", 0.4)
+    m.add_reaction(
+        "v_t", lambda w, t: w * t, args=["w", "time"], stoichiometry={"y": 1}
+    )
+    s = analysis.Scenario(
+        name="steps",
+        simulate={
+            "kind": "protocol",
+            "tEval": [0.5, 1.0, 2.0],
+            "steps": [
+                {"duration": 1, "set": {"s_in": 2.0}},
+                {"duration": 1, "set": {"s_in": 0.5}},
+            ],
+        },
+    )
+    with caplog.at_level(logging.WARNING):
+        pb = adjoint_sensitivities.scenario_pullback(
+            m, {"steps": s}, {"steps": None}, ["k_in", "w"], integrator=SCIPY
+        ).unwrap_or_err()
+    assert pb.method == "finite_difference"
+    assert "reads time" in caplog.text
+    # a single time course starts at 0: adjoints are exact
+    tc = analysis.Scenario(name="tc", simulate={"kind": "timeCourse", "tEval": T})
+    pb = adjoint_sensitivities.scenario_pullback(
+        m, {"tc": tc}, {"tc": None}, ["k_in", "w"], integrator=SCIPY, method="adjoint"
+    ).unwrap_or_err()
+    assert pb.method == "continuous_adjoint"

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import planned, todo
+from mxlpy._planned import todo
 from mxlpy.analysis._model import (
     Ids,
     apply_edits,
@@ -67,11 +67,14 @@ __all__ = [
     "Pop",
     "Push",
     "Restart",
+    "ScenarioFailed",
     "SetValues",
+    "TimeDependent",
     "ToSteadyState",
     "TreeNode",
     "lower",
     "protocol_ops",
+    "reads_time",
 ]
 
 _LOGGER = logging.getLogger(__name__)
@@ -341,7 +344,6 @@ type DerivativeMode = Literal["none", "forward", "adjoint"]
 """What an executor run carries besides values; part of the prefix cache key."""
 
 
-@planned(294)
 @dataclass
 class OpRecord:
     """What an op's vector-Jacobian product needs, recorded by `AdjointRecorder`.
@@ -368,6 +370,12 @@ class OpRecord:
         `before` with every state in `wrt` where the backend can't expose
         λ(t0) (discrete tape: free; continuous adjoint: reads λ(t0) instead
         of adding N_x all-zero quadratures; steady state: transposed IFT)
+    jacobian
+        Of a `SetValues`: ∂(set value)/∂(parameters, variables) per set
+        name (`_model.value_gradient`, at the values before the op)
+    factors
+        Of an `initialise`: d x0 / d wrt of the initial values at the new
+        parameters (`_chain_factors`' s0)
 
     """
 
@@ -376,6 +384,10 @@ class OpRecord:
     after: Checkpoint
     times: tuple[float, ...] = ()
     pullback: Pullback | None = None
+    jacobian: Mapping[str, tuple[dict[str, float], dict[str, float]]] = field(
+        default_factory=dict
+    )
+    factors: pd.DataFrame | None = None
 
 
 class DerivativeCarrier(Protocol):
@@ -732,17 +744,55 @@ class ForwardCarrier:
         )
 
 
-@planned(294)
+class TimeDependent(ValueError):
+    """A time-dependent model's op starts after its run's t = 0.
+
+    Per-op pullbacks integrate a fresh IVP from the op's local t = 0, exact
+    only for autonomous models (until the backends take a start time).
+    """
+
+
+def reads_time(model: DynamicModel) -> bool:
+    """Whether a model's right-hand side (or a value) reads `time`.
+
+    Conservative: a model whose parts can't be listed counts as reading it.
+    """
+    getters = [
+        "get_raw_derived",
+        "get_raw_reactions",
+        "get_raw_diff_eqs",
+        "get_raw_readouts",
+        "get_raw_surrogates",
+    ]
+    found = False
+    for name in getters:
+        if (getter := getattr(model, name, None)) is None:
+            continue
+        found = True
+        for part in getter(as_copy=False).values():
+            if "time" in (getattr(part, "args", None) or ()):
+                return True
+    return not found
+
+
 @dataclass
 class AdjointRecorder:
     """Records every op's `OpRecord` for the adjoint transform (#288 Phase 2b).
 
     Integrating ops record a per-backend pullback started at the op's
-    incoming state: the discrete tape on compiled Native (Radau / LSODA),
-    the continuous adjoint otherwise (`_core._first_pullback`'s fallback
-    chain: `TapeTooLarge` beyond `max_tape_bytes` → continuous). Prefix
-    tapes are kept until the backward pass of the tree is done, so one
-    backward pass per prefix serves all its leaves.
+    incoming state, a fresh IVP on the op's local clock: the discrete tape
+    on compiled Native (Radau / LSODA), the continuous adjoint otherwise
+    (`_core._first_pullback`'s fallback chain: `TapeTooLarge` beyond
+    `max_tape_bytes` → continuous). The values handed on are the pullback's
+    own, so the gradient is exact for what was recorded. Prefix tapes are
+    kept until the backward pass of the tree is done, so one backward pass
+    per prefix serves all its leaves.
+
+    Pullbacks are w.r.t. the free parameters among `wrt` and `relevant` (the
+    in-force values the tree's expressions read or set): their cotangents
+    flow back by name. λ at an op's start is read from the adjoint backend;
+    `forward` pullbacks (and steady states, whose λ0 is the gradient w.r.t.
+    the conserved totals) are w.r.t. all states as well.
 
     Attributes
     ----------
@@ -750,23 +800,71 @@ class AdjointRecorder:
         Names gradients are w.r.t. (θ; states are added per op where the
         backend can't expose λ(t0))
     method
-        Derivative method of the per-op pullbacks (`_core._candidates`)
+        Derivative method of the per-op pullbacks: `adjoint` (discrete where
+        possible, else continuous), `continuous_adjoint` or `forward`
     records
         The records, in op order
+    columns
+        Values cotangents may weight besides the variables
+    relevant
+        Further parameters whose in-force cotangents are needed
+    displacement
+        Relative step of the finite differences of initial assignments
+    tolerance
+        Steady-state tolerance of `ToSteadyState` without its own
+    rel_norm
+        Whether steady states use the relative norm
 
     """
 
     wrt: list[str]
-    method: str = "auto"
+    method: str = "adjoint"
     records: list[OpRecord] = field(default_factory=list)
     mode: DerivativeMode = "adjoint"
     recording: bool = True
+    columns: list[str] = field(default_factory=list)
+    relevant: set[str] = field(default_factory=set)
+    displacement: float = 1e-3
+    tolerance: float = 1e-6
+    rel_norm: bool = False
+    _t: float = field(default=0.0, repr=False)
+
+    def _parameters(self, model: DynamicModel) -> list[str]:
+        free = model.get_parameter_values()
+        wanted = [*self.wrt, *sorted(self.relevant - set(self.wrt))]
+        return [k for k in wanted if k in free]
+
+    def _columns(self, model: DynamicModel) -> list[str]:
+        names = model.get_variable_names()
+        known = set(model.ids)
+        return [*names, *(c for c in self.columns if c not in names and c in known)]
 
     def set_values(
         self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
     ) -> None:
-        """Record the op; its VJP needs only the values before and after."""
-        todo(294, OpRecord(op, before, after), model)
+        """Record the op with ∂(set value)/∂(parameters, variables) per set name.
+
+        With `initialise`, also the initial values' chain factors at the new
+        parameters (d x0 / d wrt, `_chain_factors`).
+        """
+        from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
+
+        ids = Ids.of(model)
+        jacobian = {
+            ids.name(k): value_gradient(v, before.parameters, before.variables, ids)
+            for k, v in [*op.parameters.items(), *op.variables.items()]
+        }
+        factors = None
+        if op.initialise:
+            _, _, s0 = _chain_factors(
+                model, self.wrt, y0_from_model=True, displacement=self.displacement
+            )
+            factors = pd.DataFrame(
+                s0, index=model.get_variable_names(), columns=self.wrt
+            )
+        self.records.append(
+            OpRecord(op, before, after, jacobian=jacobian, factors=factors)
+        )
 
     def integrate(
         self,
@@ -782,27 +880,74 @@ class AdjointRecorder:
         )
 
         states = model.get_variable_names()
-        wrt = [*self.wrt, *(k for k in states if k not in self.wrt)]
+        parameters = self._parameters(model)
+        columns = self._columns(model)
         if isinstance(op, ToSteadyState):
             res = steady_state_pullback(
-                model, wrt, y0=dict(cp.variables), integrator=integrator
+                model,
+                [*parameters, *states],
+                columns=columns,
+                y0=dict(cp.variables),
+                integrator=integrator,
+                method="auto" if self.method != "forward" else "forward",
+                displacement=self.displacement,
+                tolerance=self.tolerance if op.tolerance is None else op.tolerance,
+                rel_norm=self.rel_norm,
             )
+            times: tuple[float, ...] = (self._t,)
         else:
-            times = np.asarray(op.t_eval if op.t_eval is not None else [op.t_end])
+            start = self._t
+            if op.t_eval is not None:
+                points = np.asarray(op.t_eval, dtype=float)
+            elif op.steps is not None:
+                points = np.linspace(start, op.t_end, op.steps)
+            else:
+                points = np.array([op.t_end])
+            if start != 0 and reads_time(model):
+                msg = "per-op adjoints of a time-dependent model need each op to start at t = 0"
+                raise TimeDependent(msg)
+            wrt = parameters if self.method != "forward" else [*parameters, *states]
             res = time_course_pullback(
-                model, times, wrt, y0=dict(cp.variables), integrator=integrator
+                model,
+                points - start,
+                wrt,
+                columns=columns,
+                y0=dict(cp.variables),
+                integrator=integrator,
+                method=self.method,  # type: ignore[arg-type]
+                displacement=self.displacement,
             )
-        todo(294, res, self.records)
+            times = tuple(float(t) for t in points)
+            self._t = float(op.t_end)
+        if isinstance(pullback := res.value, Exception):
+            raise ScenarioFailed(str(pullback), cause=pullback)
+        simulated = pullback.simulated
+        frame = (
+            simulated.to_frame().T
+            if isinstance(simulated, pd.Series)
+            else simulated.copy()
+        )
+        frame.index = pd.Index(times, dtype=float)
+        after = replace(cp, variables={k: float(frame[k].iloc[-1]) for k in states})
+        if self.recording:
+            self.records.append(OpRecord(op, cp, after, times, pullback))
+        return after, frame
 
     def step(
-        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: Op
+        self,
+        model: DynamicModel,  # noqa: ARG002
+        before: Checkpoint,
+        after: Checkpoint,
+        op: Op,
     ) -> None:
         """Record a bookkeeping op (where cotangents go, which values apply)."""
-        todo(294, OpRecord(op, before, after), model)
+        if isinstance(op, Restart):
+            self._t = 0.0
+        self.records.append(OpRecord(op, before, after))
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """Record where the run's output rows (cotangents) go."""
-        todo(294, OpRecord(op, cp, cp))
+        self.records.append(OpRecord(op, cp, cp))
 
 
 ###############################################################################

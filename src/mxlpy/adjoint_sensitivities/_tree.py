@@ -27,13 +27,13 @@ executor (#278 / #280); the per-op VJPs map 1:1 onto its ops. No JAX executor.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import planned, todo
+from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import _discrete
 from mxlpy.adjoint_sensitivities._core import (
     AdjointSensitivities,
@@ -43,6 +43,7 @@ from mxlpy.adjoint_sensitivities._core import (
 )
 from mxlpy.forward_sensitivities._core import _check_names, _warn_once
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.types import Result
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -51,7 +52,7 @@ if TYPE_CHECKING:
     from mxlpy.analysis._ops import OpRecord, TreeNode
     from mxlpy.analysis._spec import Scenario
     from mxlpy.integrators import IntegratorType
-    from mxlpy.types import ArrayLike, DerivativeMethod, DynamicModel, Result
+    from mxlpy.types import Array, ArrayLike, DerivativeMethod, DynamicModel
 
 __all__ = ["OpVjp", "ScenarioPullback", "scenario_pullback"]
 
@@ -61,7 +62,14 @@ __all__ = ["OpVjp", "ScenarioPullback", "scenario_pullback"]
 ###############################################################################
 
 
-@planned(294)
+class _VjpFailed(Exception):
+    """A per-op pullback failed during the backward pass."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
 @dataclass(frozen=True)
 class OpVjp:
     """The adjoint at one point of the tree: what flows backwards through an op.
@@ -82,7 +90,36 @@ class OpVjp:
 
     def __add__(self, other: OpVjp) -> OpVjp:
         """Sum of two adjoints, e.g. of the leaves at a `from` branch point."""
-        todo(294, self.lam.add(other.lam, fill_value=0.0))
+        return OpVjp(
+            self.lam.add(other.lam, fill_value=0.0),
+            self.theta.add(other.theta, fill_value=0.0),
+        )
+
+
+def _unwrap(res: Result[AdjointSensitivities]) -> AdjointSensitivities:
+    if isinstance(out := res.value, Exception):
+        raise _VjpFailed(out)
+    return out
+
+
+def _start(
+    out: AdjointSensitivities, states: list[str], *, read_adjoint: bool
+) -> pd.Series:
+    """λ at an op's start: from the adjoint backend, else the gradient w.r.t. the states."""
+    if read_adjoint and out.adjoint is not None:
+        adjoint = out.adjoint
+        row = adjoint.iloc[int(np.argmin(adjoint.index.to_numpy(dtype=float)))]
+        return row.reindex(states).astype(float).fillna(0.0)
+    if missing := [k for k in states if k not in out.gradient.index]:
+        msg = f"The {out.method} pullback gives no λ at the op's start for {missing}"
+        raise _VjpFailed(ValueError(msg))
+    return out.gradient.loc[states].astype(float)
+
+
+def _theta(out: AdjointSensitivities, states: list[str], after: OpVjp) -> pd.Series:
+    """The op's in-force parameter cotangents added onto `after.theta`."""
+    own = out.gradient.drop(states, errors="ignore").astype(float)
+    return after.theta.add(own, fill_value=0.0)
 
 
 def _integrate_vjp(
@@ -95,12 +132,24 @@ def _integrate_vjp(
     (`AdjointSensitivities.adjoint` at t0: free for the discrete tape, the
     continuous adjoint reads λ(t0) instead of N_x all-zero quadratures, as
     CVODES / SciMLSensitivity return du0 = λ(t0)). Only where a backend can't
-    expose λ0 the record's pullback is w.r.t. θ and all states. The θ-gradient
-    is w.r.t. the parameter values in force during the op.
+    expose λ0 (`forward` pullbacks) the record's pullback is w.r.t. θ and all
+    states. The θ-gradient is w.r.t. the parameter values in force during
+    the op. `cotangents` are rows at the record's output points, in order.
     """
-    assert record.pullback is not None  # noqa: S101
-    res = record.pullback(cotangents if cotangents is not None else pd.DataFrame())
-    todo(294, res, after)
+    pullback = record.pullback
+    assert pullback is not None  # noqa: S101
+    simulated = pullback.simulated
+    assert isinstance(simulated, pd.DataFrame)  # noqa: S101
+    w = pd.DataFrame(0.0, index=simulated.index, columns=simulated.columns)
+    if cotangents is not None:
+        values = cotangents.reindex(columns=simulated.columns).fillna(0.0)
+        w.iloc[:, :] = values.to_numpy(dtype=float)
+    states = list(record.before.variables)
+    lam = after.lam.reindex(states).fillna(0.0)
+    w.loc[w.index[-1], states] += lam.to_numpy(dtype=float)
+    out = _unwrap(pullback(w))
+    adjoint = out.method in ("discrete_adjoint", "continuous_adjoint")
+    return OpVjp(_start(out, states, read_adjoint=adjoint), _theta(out, states, after))
 
 
 def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
@@ -110,17 +159,50 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     coordinates; θ-grad += (∂e/∂θ)ᵀ λ_set (`analysis._model.value_gradient`),
     and set parameters pass their in-force cotangent on to the names their
     expressions read (#288 Phase 3a). `initialise=True` runs the initial
-    assignments, whose chain rule the caller (the root's `_chain_factors`)
-    already applies: no double counting.
+    assignments, whose chain rule (d x0 / d wrt, `record.factors`) applies
+    here once, to every variable's cotangent: expressions read the state
+    before the op as the initial values (as `ForwardCarrier`), so nothing is
+    counted twice.
     """
     from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
 
     op = record.op
     assert isinstance(op, SetValues)  # noqa: S101
-    todo(294, op.variables, op.parameters, op.initialise, record.before, after)
+    variables = list(record.after.variables)
+    lam: dict[str, float] = after.lam.reindex(variables).fillna(0.0).to_dict()
+    theta: dict[str, float] = after.theta.to_dict()
+    set_variables = {k for k in record.jacobian if k in record.after.variables}
+    set_parameters = [k for k in record.jacobian if k not in record.after.variables]
+    lam_out = {k: 0.0 if k in set_variables else v for k, v in lam.items()}
+    theta_out = {k: v for k, v in theta.items() if k not in set_parameters}
+    for name, (dp, dx) in record.jacobian.items():
+        weight = lam[name] if name in set_variables else theta.get(name, 0.0)
+        if weight == 0:
+            continue
+        for k, g in dp.items():
+            theta_out[k] = theta_out.get(k, 0.0) + weight * g
+        for k, g in dx.items():
+            lam_out[k] = lam_out.get(k, 0.0) + weight * g
+    lam_in = pd.Series(lam_out, dtype=float)
+    theta_in = pd.Series(theta_out, dtype=float)
+    if op.initialise:
+        factors = record.factors
+        assert factors is not None  # noqa: S101
+        through = factors.reindex(lam_in.index).fillna(0.0)
+        initial = pd.Series(
+            through.to_numpy(dtype=float).T @ lam_in.to_numpy(dtype=float),
+            index=through.columns,
+        )
+        theta_in = theta_in.add(initial, fill_value=0.0)
+        lam_in = pd.Series(0.0, index=list(record.before.variables))
+    else:
+        lam_in = lam_in.reindex(list(record.before.variables)).fillna(0.0)
+    return OpVjp(lam_in, theta_in)
 
 
-def _steady_state_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
+def _steady_state_vjp(
+    record: OpRecord, cotangents: pd.DataFrame | None, after: OpVjp
+) -> OpVjp:
     """VJP of a `ToSteadyState`: the transposed implicit function theorem.
 
     One transposed solve per tree with the conserved totals of the incoming
@@ -129,29 +211,78 @@ def _steady_state_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     as today, no finite differences. The gradient is exact only at a
     converged fixed point.
     """
-    assert record.pullback is not None  # noqa: S101
-    final = after.lam.reindex(record.pullback.simulated.index).fillna(0.0)
-    todo(294, record.pullback(final), after.theta)
+    pullback = record.pullback
+    assert pullback is not None  # noqa: S101
+    simulated = pullback.simulated
+    assert isinstance(simulated, pd.Series)  # noqa: S101
+    final = after.lam.reindex(simulated.index).fillna(0.0)
+    if cotangents is not None:
+        final = final + cotangents.iloc[-1].reindex(simulated.index).fillna(0.0)
+    states = list(record.before.variables)
+    out = _unwrap(pullback(final))
+    return OpVjp(_start(out, states, read_adjoint=False), _theta(out, states, after))
 
 
-def _op_vjp(record: OpRecord, cotangents: pd.DataFrame | None, after: OpVjp) -> OpVjp:
+def _op_vjp(
+    record: OpRecord,
+    cotangents: pd.DataFrame | None,
+    after: OpVjp,
+    stack: list[pd.Series] | None = None,
+) -> OpVjp:
     """VJP of one recorded op (cotangents at its output points + `after` → its start).
 
     `Push` / `Pop` / `Restart` / `Emit` / `Discard` have no derivative effect
     beyond which parameter values apply (a `Pop` hands the cotangents of the
-    restored values back to the matching `Push`) and where cotangents are
-    placed (an `Emit` turns a leaf's cotangent rows into the op's points).
+    restored values back to the matching `Push`, through `stack`) and where
+    cotangents are placed (an `Emit` turns a leaf's cotangent rows into the
+    op's points). An `Edit` keeps the cotangents of the variables both
+    structures have; an `EmitState` adds its row's cotangent to λ.
     """
     # analysis (scipy via its expressions) loads lazily, as `import mxlpy` must stay light
-    from mxlpy.analysis._ops import SetValues, ToSteadyState  # noqa: PLC0415
+    from mxlpy.analysis._ops import (  # noqa: PLC0415
+        Edit,
+        EmitState,
+        IntegrateTo,
+        Pop,
+        Push,
+        SetValues,
+        ToSteadyState,
+    )
 
     match record.op:
         case SetValues():
-            todo(294, _set_values_vjp(record, after))
+            return _set_values_vjp(record, after)
         case ToSteadyState():
-            todo(294, _steady_state_vjp(record, after))
+            return _steady_state_vjp(record, cotangents, after)
+        case IntegrateTo():
+            return _integrate_vjp(record, cotangents, after)
+        case Pop():
+            if stack is None:
+                msg = "A Pop needs the backward stack"
+                raise ValueError(msg)
+            stack.append(after.theta)
+            return OpVjp(after.lam, pd.Series(dtype=float))
+        case Push():
+            if stack is None:
+                msg = "A Push needs the backward stack"
+                raise ValueError(msg)
+            return OpVjp(after.lam, after.theta.add(stack.pop(), fill_value=0.0))
+        case Edit():
+            states = list(record.before.variables)
+            return OpVjp(after.lam.reindex(states).fillna(0.0), after.theta)
+        case EmitState() if cotangents is not None:
+            row = cotangents.iloc[-1]
+            if bad := [
+                c for c in row.index if c not in record.before.variables and row[c]
+            ]:
+                msg = f"Cotangents of a pure prefix only weight variables, not {bad}"
+                raise _VjpFailed(ValueError(msg))
+            lam = after.lam.add(
+                row.reindex(list(record.before.variables)).fillna(0.0), fill_value=0.0
+            )
+            return OpVjp(lam, after.theta)
         case _:
-            todo(294, _integrate_vjp(record, cotangents, after))
+            return after
 
 
 ###############################################################################
@@ -159,7 +290,6 @@ def _op_vjp(record: OpRecord, cotangents: pd.DataFrame | None, after: OpVjp) -> 
 ###############################################################################
 
 
-@planned(294)
 @dataclass
 class _RecordedTree:
     """A lowered node with its forward records, and its continuations.
@@ -172,12 +302,56 @@ class _RecordedTree:
         Its ops' records (`AdjointRecorder.records`), in op order
     children
         Continuations from its final checkpoint (`from`)
+    reported
+        Whether the node is one of the requested scenarios (else a prefix
+        lowered for its continuations only)
 
     """
 
     node: TreeNode
     records: list[OpRecord]
     children: list[_RecordedTree] = field(default_factory=list)
+    reported: bool = True
+
+
+def _steady(tree: _RecordedTree) -> bool:
+    s = tree.node.scenario
+    return (
+        s.stages is None
+        and s.simulate is not None
+        and s.simulate.get("kind") == "steadyState"
+    )
+
+
+def _runs(tree: _RecordedTree) -> list[tuple[int, list[int]]]:
+    """Every `Emit` / `EmitState` record with the output records of its run."""
+    from mxlpy.analysis._ops import (  # noqa: PLC0415
+        Discard,
+        Emit,
+        EmitState,
+        IntegrateTo,
+        Restart,
+        ToSteadyState,
+    )
+
+    out: list[tuple[int, list[int]]] = []
+    run: list[int] = []
+    for i, r in enumerate(tree.records):
+        match r.op:
+            case Restart() | Discard():
+                run = []
+            case IntegrateTo() | ToSteadyState():
+                run.append(i)
+            case Emit():
+                out.append((i, run))
+                run = []
+            case EmitState():
+                out.append((i, []))
+    return out
+
+
+def _close(a: Array, b: float) -> Any:
+    return np.abs(a - b) <= 1e-9 * max(1.0, abs(b))
 
 
 def _leaf_cotangents(
@@ -186,9 +360,46 @@ def _leaf_cotangents(
     """Cotangents per output op (record index), from those of the leaves' outputs.
 
     Output times are shifted back by each run's offset onto its own clock;
-    rows on a step's end belong to that step (left limit).
+    rows on a step's end belong to that step (left limit): every row goes
+    to the first output point (in op order) at its time.
     """
-    todo(294, tree.records, cotangents)
+    from mxlpy.analysis._ops import Emit  # noqa: PLC0415
+
+    name = tree.node.scenario.name
+    if not tree.reported or name not in cotangents:
+        return {}
+    given = cotangents[name]
+    if isinstance(given, pd.Series):
+        given = given.to_frame().T
+        given.index = pd.Index([np.nan])
+    frame = given.astype(float).fillna(0.0)
+    rows = frame.index.to_numpy(dtype=float)
+    left = np.ones(len(rows), dtype=bool)
+    out: dict[int, pd.DataFrame] = {}
+    for emit, run in _runs(tree):
+        record = tree.records[emit]
+        offset = record.before.offset
+        targets = run if isinstance(record.op, Emit) else [emit]
+        for i in targets:
+            times = (
+                (np.asarray(tree.records[i].times, dtype=float) + offset)
+                if isinstance(record.op, Emit)
+                else np.array([offset])
+            )
+            points = np.zeros((len(times), len(frame.columns)))
+            hit = False
+            for j, t in enumerate(times):
+                at = left & (np.isnan(rows) | _close(rows, float(t)))
+                if at.any():
+                    points[j] = frame.to_numpy(dtype=float)[at].sum(axis=0)
+                    left &= ~at
+                    hit = True
+            if hit:
+                out[i] = pd.DataFrame(points, columns=frame.columns)
+    if left.any():
+        msg = f"Cotangent time points {list(rows[left])} of {name!r} weren't simulated"
+        raise ValueError(msg)
+    return out
 
 
 def _tree_pullback(
@@ -202,7 +413,52 @@ def _tree_pullback(
     """
     ends = [_tree_pullback(child, cotangents) for child in tree.children]
     points = _leaf_cotangents(tree, cotangents)
-    todo(294, ends, points, _op_vjp)
+    final = tree.records[-1].after if tree.records else None
+    carry = OpVjp(
+        pd.Series(0.0, index=list(final.variables) if final else [], dtype=float),
+        pd.Series(dtype=float),
+    )
+    for end in ends:
+        carry = carry + end
+    stack: list[pd.Series] = []
+    for i in reversed(range(len(tree.records))):
+        carry = _op_vjp(tree.records[i], points.get(i), carry, stack)
+    return carry
+
+
+def _node_values(tree: _RecordedTree, columns: list[str]) -> pd.DataFrame | pd.Series:
+    """A reported node's output on the output clock, as `Executor` emits it."""
+    from mxlpy.analysis._ops import Emit  # noqa: PLC0415
+
+    frames: list[pd.DataFrame] = []
+    for emit, run in _runs(tree):
+        record = tree.records[emit]
+        op = record.op
+        offset = record.before.offset
+        if not isinstance(op, Emit):
+            row = pd.DataFrame([dict(record.before.variables)], index=[offset])
+            frames.append(row.reindex(columns=[c for c in columns if c in row]))
+            continue
+        parts = []
+        for i in run:
+            pullback = tree.records[i].pullback
+            assert pullback is not None  # noqa: S101
+            sim = pullback.simulated
+            df = sim.to_frame().T if isinstance(sim, pd.Series) else sim.copy()
+            df.index = pd.Index(tree.records[i].times, dtype=float)
+            parts.append(df[columns])
+        df = pd.concat(parts)
+        df = df.loc[~df.index.duplicated(keep="first")]
+        if op.keep is not None:
+            times = df.index.to_numpy(dtype=float)
+            df = df.iloc[[int(np.argmin(np.abs(times - k))) for k in op.keep]]
+            df.index = pd.Index(op.keep, dtype=float)
+        df.index = df.index + offset
+        frames.append(df if op.first or not frames else df.iloc[1:])
+    out = pd.concat(frames)
+    if _steady(tree):
+        return out.iloc[-1].rename(None)
+    return out
 
 
 ###############################################################################
@@ -210,7 +466,35 @@ def _tree_pullback(
 ###############################################################################
 
 
-@planned(294)
+def _check_cotangents(
+    simulated: Mapping[str, pd.DataFrame | pd.Series],
+    cotangents: Mapping[str, pd.DataFrame | pd.Series],
+) -> None:
+    if unknown := sorted(set(cotangents) - set(simulated)):
+        msg = f"Unknown scenarios {unknown}, choose from {sorted(simulated)}"
+        raise ValueError(msg)
+    for name, w in cotangents.items():
+        sim = simulated[name]
+        if isinstance(sim, pd.Series):
+            if not isinstance(w, pd.Series):
+                msg = f"Cotangents of the steady state {name!r} are a Series"
+                raise TypeError(msg)
+            if unknown := [c for c in w.index if c not in sim.index]:
+                msg = f"Unknown cotangent entries {unknown} of {name!r}"
+                raise ValueError(msg)
+            continue
+        if not isinstance(w, pd.DataFrame):
+            msg = f"Cotangents of the time course {name!r} are a DataFrame"
+            raise TypeError(msg)
+        if unknown := [c for c in w.columns if c not in sim.columns]:
+            msg = f"Unknown cotangent columns {unknown} of {name!r}, choose from {list(sim.columns)}"
+            raise ValueError(msg)
+
+
+def _as_frame(values: pd.DataFrame | pd.Series) -> pd.DataFrame:
+    return values.to_frame().T if isinstance(values, pd.Series) else values
+
+
 @dataclass(eq=False)
 class ScenarioPullback:
     """Several scenarios (an op tree) and the vector-Jacobian products of their values.
@@ -229,8 +513,9 @@ class ScenarioPullback:
     wrt
         Names gradients are w.r.t.
     method
-        `discrete_adjoint`, `continuous_adjoint` or `finite_difference`
-        (whole-tree, models with events)
+        `discrete_adjoint`, `continuous_adjoint`, `forward` (per-op forward
+        sensitivities) or `finite_difference` (whole-tree, models with
+        events)
 
     """
 
@@ -238,6 +523,10 @@ class ScenarioPullback:
     wrt: list[str]
     method: _Method
     _trees: list[_RecordedTree] = field(default_factory=list, repr=False)
+    # finite differences: d simulated[s] / d wrt[j]
+    _derivatives: dict[str, dict[str, pd.DataFrame | pd.Series]] = field(
+        default_factory=dict, repr=False
+    )
 
     def __call__(
         self, cotangents: Mapping[str, pd.DataFrame | pd.Series]
@@ -246,16 +535,62 @@ class ScenarioPullback:
 
         `AdjointSensitivities.simulated` concatenates the scenarios' values
         (keys: scenario names), `adjoint` is λ at the roots' start.
+        Cotangents are NaN or missing where they weight nothing.
         """
-        vjps = [_tree_pullback(tree, cotangents) for tree in self._trees]
-        todo(294, vjps, self.wrt)
+        _check_cotangents(self.simulated, cotangents)
+        simulated = pd.concat(
+            {k: _as_frame(v) for k, v in self.simulated.items()}, names=["scenario"]
+        )
+        if self.method == "finite_difference":
+            gradient = pd.Series(0.0, index=self.wrt)
+            for name, w in cotangents.items():
+                for k in self.wrt:
+                    d = _as_frame(self._derivatives[name][k])
+                    aligned = _as_frame(w).reindex(index=d.index, columns=d.columns)
+                    gradient[k] += float((aligned.fillna(0.0) * d).to_numpy().sum())
+            return Result(
+                AdjointSensitivities(
+                    simulated=simulated, gradient=gradient, method=self.method
+                )
+            )
+        try:
+            vjps = [_tree_pullback(tree, cotangents) for tree in self._trees]
+        except _VjpFailed as e:
+            return Result(e.cause)
+        total = vjps[0]
+        for v in vjps[1:]:
+            total = total + v
+        gradient = total.theta.reindex(self.wrt).fillna(0.0).astype(float)
+        return Result(
+            AdjointSensitivities(
+                simulated=simulated,
+                gradient=gradient,
+                method=self.method,
+                adjoint=total.lam.to_frame().T.set_axis([0.0]),
+            )
+        )
 
     def leaf(self, scenario: str) -> Pullback:
         """The pullback of one scenario's values: cotangents only on that leaf.
 
         For consumers of a single `Pullback` (e.g. one fit condition).
         """
-        todo(294, self.simulated[scenario], self.wrt, self.method)
+        simulated = self.simulated[scenario]
+
+        def backward(
+            cotangents: pd.DataFrame | pd.Series,
+        ) -> Result[AdjointSensitivities]:
+            res = self({scenario: cotangents})
+            if isinstance(out := res.value, Exception):
+                return res
+            return Result(replace(out, simulated=simulated))
+
+        return Pullback(
+            simulated=simulated,
+            wrt=list(self.wrt),
+            method=self.method,
+            _backward=backward,
+        )
 
 
 def _native_fast_path(
@@ -293,6 +628,169 @@ def _protocol_tree_pullback(
     todo(294, ops, model, wrt, columns, y0, integrator, method)
 
 
+def _retimed_scenarios(
+    scenarios: Mapping[str, Scenario], output_times: Mapping[str, ArrayLike | None]
+) -> dict[str, Scenario]:
+    """Scenarios recording at their output times; prefixes keep their identity.
+
+    As fit conditions (`_conditions._retimed`): a retimed scenario is a new
+    object continuing from the same prefix, so a scenario requested both
+    retimed and as another's (unretimed) prefix runs as both.
+    """
+    from mxlpy.analysis._conditions import _retimed  # noqa: PLC0415
+
+    if unknown := sorted(set(output_times) - set(scenarios)):
+        msg = f"Output times of unknown scenarios {unknown}"
+        raise ValueError(msg)
+    out = {}
+    for name, s in scenarios.items():
+        times = output_times.get(name)
+        out[name] = s if times is None else _retimed(s, np.asarray(times, dtype=float))
+    return out
+
+
+def _relevant(model: DynamicModel, roots: list[TreeNode]) -> set[str]:
+    """Parameters whose in-force cotangents the tree's expressions need."""
+    from mxlpy.analysis import _expr  # noqa: PLC0415
+    from mxlpy.analysis._model import Ids  # noqa: PLC0415
+    from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
+
+    ids = Ids.of(model)
+    out: set[str] = set()
+
+    def visit(node: TreeNode) -> None:
+        for op in node.ops:
+            if not isinstance(op, SetValues):
+                continue
+            for k, v in [*op.parameters.items(), *op.variables.items()]:
+                if isinstance(v, (int, float)):
+                    continue
+                refs = {
+                    ids.name(n.removeprefix("param."))
+                    for n in _expr.names(v)
+                    if n.startswith("param.")
+                }
+                out.update(refs)
+                if k in op.parameters:
+                    out.add(ids.name(k))
+        for child in node.children:
+            visit(child)
+
+    for root in roots:
+        visit(root)
+    return out
+
+
+def _walk(
+    executor: Any, roots: list[TreeNode], reported: set[int], records: list[OpRecord]
+) -> list[_RecordedTree]:
+    def walk(node: TreeNode, cp: Any) -> _RecordedTree:
+        start = len(records)
+        end = executor.run(node, cp, None, record=True)
+        tree = _RecordedTree(
+            node, records[start:], reported=id(node.scenario) in reported
+        )
+        tree.children = [walk(child, end) for child in node.children]
+        return tree
+
+    return [walk(root, executor.initial()) for root in roots]
+
+
+def _tree_values(
+    model: DynamicModel,
+    roots: list[TreeNode],
+    reported: Mapping[int, str],
+    columns: list[str],
+    *,
+    integrator: IntegratorType,
+    tolerance: float,
+    rel_norm: bool,
+) -> dict[str, pd.DataFrame | pd.Series]:
+    """Values of the reported scenarios with `NoDerivatives` (`Simulator` runs)."""
+    from mxlpy.analysis._ops import Executor, NoDerivatives  # noqa: PLC0415
+
+    executor = Executor(
+        model,
+        lambda _: integrator,
+        carrier=NoDerivatives(tolerance=tolerance, rel_norm=rel_norm),
+    )
+    out: dict[str, pd.DataFrame | pd.Series] = {}
+
+    def walk(node: TreeNode, cp: Any) -> None:
+        frames: dict[str, list[pd.DataFrame]] = {}
+        end = executor.run(node, cp, frames)
+        if (name := reported.get(id(node.scenario))) is not None:
+            df = pd.concat(frames[name])
+            df = df[[c for c in columns if c in df.columns]]
+            s = node.scenario
+            steady = (
+                s.stages is None
+                and s.simulate is not None
+                and s.simulate.get("kind") == "steadyState"
+            )
+            out[name] = df.iloc[-1].rename(None) if steady else df
+        for child in node.children:
+            walk(child, end)
+
+    for root in roots:
+        walk(root, executor.initial())
+    return out
+
+
+def _tree_finite_difference(
+    model: DynamicModel,
+    roots: list[TreeNode],
+    reported: Mapping[int, str],
+    wrt: list[str],
+    columns: list[str],
+    *,
+    integrator: IntegratorType,
+    displacement: float,
+    tolerance: float,
+    rel_norm: bool,
+) -> ScenarioPullback:
+    """Whole-tree central differences (models with events, time-dependent ops)."""
+    from copy import deepcopy  # noqa: PLC0415
+
+    def values(m: DynamicModel) -> dict[str, pd.DataFrame | pd.Series]:
+        return _tree_values(
+            m,
+            roots,
+            reported,
+            columns,
+            integrator=integrator,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+        )
+
+    simulated = values(model)
+    derivatives: dict[str, dict[str, pd.DataFrame | pd.Series]] = {
+        name: {} for name in simulated
+    }
+    states = set(model.get_variable_names())
+    parameters = model.get_parameter_values()
+    initial = model.get_initial_conditions()
+    for k in wrt:
+        base = float(initial[k] if k in states else parameters[k])
+        h = displacement * abs(base) if base != 0 else displacement
+        shifted = []
+        for sign in (1.0, -1.0):
+            m = deepcopy(model)
+            if k in states:
+                m.update_variables({k: base + sign * h})
+            else:
+                m.update_parameters({k: base + sign * h})
+            shifted.append(values(m))
+        for name in simulated:
+            derivatives[name][k] = (shifted[0][name] - shifted[1][name]) / (2 * h)
+    return ScenarioPullback(
+        simulated=simulated,
+        wrt=list(wrt),
+        method="finite_difference",
+        _derivatives=derivatives,
+    )
+
+
 def scenario_pullback(
     model: DynamicModel,
     scenarios: Mapping[str, Scenario],
@@ -314,6 +812,13 @@ def scenario_pullback(
     Scenario values (levels, `SetValues`) and Python-built step durations
     may be expressions over `wrt` (#288 Phase 3); their chain rule and the
     switch-time jump terms are part of the gradient.
+
+    Every op is a fresh IVP from the state the previous one handed on, so
+    with `discrete_adjoint` the gradient is exact for `simulated` as split
+    into ops. Ops of a model whose right-hand side reads `time` that don't
+    start at their run's t = 0 (protocol steps) fall back to whole-tree
+    finite differences, with a warning (once). A failed scenario is an
+    error, `allowFailure` included.
 
     Parameters
     ----------
@@ -354,14 +859,89 @@ def scenario_pullback(
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)
-    candidates: Sequence[_Method] = _candidates(
-        method, model, len(wrt), integrator, protocol=False
+    events = bool(getattr(model, "_events", None))
+    candidates: Sequence[_Method] = (
+        ["finite_difference"]
+        if events and method == "auto"
+        else _candidates(method, model, len(wrt), integrator, protocol=False)
     )
-    if getattr(model, "_events", None):
+    if events and method == "auto":
         _warn_once("Using finite-difference sensitivities, as the model has events")
-    from mxlpy.analysis._ops import AdjointRecorder, Executor, lower  # noqa: PLC0415
+    from mxlpy.analysis._ops import (  # noqa: PLC0415
+        AdjointRecorder,
+        Executor,
+        ScenarioFailed,
+        TimeDependent,
+        lower,
+    )
 
-    roots = lower(scenarios)
-    recorder = AdjointRecorder(wrt=list(wrt), method=candidates[0])
+    requested = _retimed_scenarios(scenarios, output_times)
+    roots = lower(requested)
+    reported = {id(s): name for name, s in requested.items()}
+    first = candidates[0]
+
+    def finite_difference() -> Result[ScenarioPullback]:
+        try:
+            return Result(
+                _tree_finite_difference(
+                    model,
+                    roots,
+                    reported,
+                    wrt,
+                    columns,
+                    integrator=integrator,
+                    displacement=displacement,
+                    tolerance=tolerance,
+                    rel_norm=rel_norm,
+                )
+            )
+        except ScenarioFailed as e:
+            return Result(e.cause if isinstance(e.cause, Exception) else e)
+
+    if first == "finite_difference":
+        return finite_difference()
+    per_op = {
+        "discrete_adjoint": "discrete_adjoint"
+        if method == "discrete_adjoint"
+        else "adjoint",
+        "continuous_adjoint": "continuous_adjoint",
+    }.get(first, "forward")
+    recorder = AdjointRecorder(
+        wrt=list(wrt),
+        method=per_op,
+        columns=columns,
+        relevant=_relevant(model, roots),
+        displacement=displacement,
+        tolerance=tolerance,
+        rel_norm=rel_norm,
+    )
     executor = Executor(model, lambda _: integrator, carrier=recorder)
-    todo(294, executor, roots, output_times, displacement, tolerance, rel_norm)
+    try:
+        trees = _walk(executor, roots, set(reported), recorder.records)
+    except TimeDependent:
+        _warn_once(
+            "Using finite-difference sensitivities, as the model reads time in "
+            "ops that don't start at t = 0"
+        )
+        return finite_difference()
+    except ScenarioFailed as e:
+        return Result(e.cause if isinstance(e.cause, Exception) else e)
+
+    simulated: dict[str, pd.DataFrame | pd.Series] = {}
+
+    def collect(tree: _RecordedTree) -> None:
+        if tree.reported:
+            simulated[tree.node.scenario.name] = _node_values(tree, columns)
+        for child in tree.children:
+            collect(child)
+
+    for tree in trees:
+        collect(tree)
+    return Result(
+        ScenarioPullback(
+            simulated=simulated,
+            wrt=list(wrt),
+            method=first,
+            _trees=trees,
+        )
+    )

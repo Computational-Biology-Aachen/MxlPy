@@ -29,7 +29,6 @@ from mxlpy import (
 )
 from mxlpy._planned import planned, todo
 from mxlpy.adjoint_sensitivities._tree import OpVjp, _op_vjp
-from mxlpy.analysis import Scenario
 from mxlpy.analysis._switch_times import adjoint_jump, boundaries
 from mxlpy.design._candidate import _times
 from mxlpy.fit._gradient import GradientResidual, _ScenarioTree, _shared_roots
@@ -38,6 +37,7 @@ from mxlpy.runners import KineticRunner
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mxlpy.analysis import Scenario
     from mxlpy.analysis._ops import OpRecord
     from mxlpy.types import Array
 
@@ -87,23 +87,6 @@ def test_flow_continuous_runs_through_train_policy() -> None:
         [(best.best, pd.DataFrame({"x": [0.5]}, index=list(_times(best.best))))]
     )
     assert nxt.name == "c"
-
-
-def test_scenario_pullback_is_planned() -> None:
-    model = (
-        Model()
-        .add_parameters({"k": 1.0})
-        .add_variables({"x": 1.0})
-        .add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
-    )
-    pre = Scenario(name="pre", simulate={"kind": "timeCourse", "tEval": [0.0, 1.0]})
-    leaf = Scenario(
-        name="leaf", from_=pre, simulate={"kind": "timeCourse", "tEval": [0.0, 1.0]}
-    )
-    with pytest.raises(NotImplementedError, match=r"planned: MxlPy #294"):
-        adjoint_sensitivities.scenario_pullback(
-            model, {"leaf": leaf}, {"leaf": None}, ["k"]
-        )
 
 
 def test_condition_is_a_setting() -> None:

@@ -8,7 +8,7 @@ initial value `θ`, i.e. the vector-Jacobian product of a simulation.
 
 `time_course_pullback` (and `protocol_time_course_pullback`,
 `steady_state_pullback`, and `scenario_pullback` for scenarios sharing `from`
-prefixes, planned #294) simulate once and return a `Pullback`: its `simulated` values can be turned
+prefixes, returning a `ScenarioPullback`) simulate once and return a `Pullback`: its `simulated` values can be turned
 into a loss first, and calling it with the loss's derivative returns the
 gradient, without simulating again (as `jax.vjp`). `time_course(model,
 cotangents, wrt)` does both in one call.
