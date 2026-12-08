@@ -9,7 +9,8 @@ whole spec. Done = the decisions below are implemented, the parity tests pass on
 wasm runs compiled, and the TODO.md entry is deleted. The issue is closed only by phase C (below).
 
 Status (2026-12-08): phase A done (MxlPy e9845e05), phase B done (mxl-solvers 288a095, mxlpy-native
-b918246..2ca59fd, ABI 6, unreleased). Phase C waits for mxlpy-native 0.9.0 on PyPI. Phase A extras beyond the
+b918246..2ca59fd, ABI 6, unreleased). Phase C is folded into #280 (2026-12-08, see
+280_native_fit_priors.pyi): no release wait, ABI 7 instead of 6, a uv git source instead of the PyPI pin. Phase A extras beyond the
 grill (review findings): the fit and the continuous adjoint share one marshaller,
 `integrators/_native/calls.py` (`Arg`, `call_llvm`, `call_wasm`, `pointers`), so phase C adds the cancel
 callback next to it; a trap in the checks of the compiled code (check_tangents etc.) also falls back for that
