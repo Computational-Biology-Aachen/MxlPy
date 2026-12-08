@@ -8,6 +8,14 @@ No skeleton code exists for #278 (`graph.py query planned '#278'` is empty from 
 whole spec. Done = the decisions below are implemented, the parity tests pass on both backends, the docstrings say
 wasm runs compiled, and the TODO.md entry is deleted. The issue is closed only by phase C (below).
 
+Status (2026-12-08): phase A done (MxlPy e9845e05), phase B done (mxl-solvers 288a095, mxlpy-native
+b918246..2ca59fd, ABI 6, unreleased). Phase C waits for mxlpy-native 0.9.0 on PyPI. Phase A extras beyond the
+grill (review findings): the fit and the continuous adjoint share one marshaller,
+`integrators/_native/calls.py` (`Arg`, `call_llvm`, `call_wasm`, `pointers`), so phase C adds the cancel
+callback next to it; a trap in the checks of the compiled code (check_tangents etc.) also falls back for that
+fit; discrete-adjoint wasm tape handles are `generation << 32 | pointer`. The flaky
+`test_native_models_with_equal_content_share_the_code[wasm]` passed in both full runs after phase A.
+
 Grill decisions (2026-12-08):
 - Wasm export: already done. The shipped solvers.wasm (ABI 5) exports mxn_fit_set_fns/init/chunk/params/free/
   jacobian (scripts/build_native_wasm.sh:17), so phase A needs no C change or rebuild.
