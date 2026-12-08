@@ -1072,7 +1072,7 @@ def test_protocol_finite_difference_fallbacks_warn_once(
     w = _cotangents(["x"], _PROTOCOL_TIMES)
     wrt = ["k1", "k2", "x"]
     caplog.clear()
-    # auto would use adjoints for this many parameters, if not for the event
+    # auto would use forward sensitivities or adjoints, if not for the event
     events = _with_input().add_event(
         "reset",
         fns.minus,

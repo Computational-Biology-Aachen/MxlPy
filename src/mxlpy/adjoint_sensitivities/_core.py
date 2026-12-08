@@ -70,12 +70,13 @@ _LOGGER = logging.getLogger(__name__)
 # is at n m ~ 1000 for n = 3, 10 and 30 (e.g. n = 10: 115 parameters 0.17 s vs
 # 0.21 s, 430 parameters 0.49 s vs 4.6 s)
 ADJOINT_THRESHOLD = 1000
-# From this many parameters / initial values on, `auto` uses adjoints for
-# protocol time courses instead of finite differences (2 simulations per
-# parameter). Measured on chains with 3 and 10 states over a 6-step protocol:
-# the adjoint costs 65-110 ms for any number of parameters, finite differences
-# 23-48 ms for one parameter and 85-142 ms for four
-PROTOCOL_ADJOINT_THRESHOLD = 3
+# From this many parameters / initial values on, `auto` uses (continuous)
+# adjoints for protocol time courses instead of forward sensitivities over the
+# protocol's ops. Measured with Scipy on chains with 3-100 states over a 6-step
+# protocol: the crossover depends on the parameters, hardly on the states
+# (forward 20-320 ms vs adjoint 150-600 ms up to 100 parameters; 300 parameters
+# forward 1.0-1.9 s vs adjoint 0.8-1.2 s)
+PROTOCOL_ADJOINT_THRESHOLD = 200
 
 # Refinement rounds of the interpolation grids
 _MAX_REFINEMENTS = 8
@@ -1302,13 +1303,8 @@ def _time_course_pullback(
     candidates = _candidates(
         method, model, len(wrt), integrator, protocol=protocol is not None
     )
-    if (
-        method == "auto"
-        and protocol is not None
-        and getattr(model, "_events", None)
-        # Without events, auto would use adjoints
-        and (_discrete.supports(integrator) or len(wrt) >= PROTOCOL_ADJOINT_THRESHOLD)
-    ):
+    if method == "auto" and protocol is not None and getattr(model, "_events", None):
+        # Without events, auto would use forward sensitivities or adjoints
         _warn_once("Using finite-difference sensitivities, as the model has events")
     return _first_pullback(
         candidates,
