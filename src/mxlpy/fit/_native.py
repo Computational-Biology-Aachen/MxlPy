@@ -4,9 +4,11 @@
 
 The model, its forward sensitivities (`dS/dt = J S + df/dtheta`, by forward-mode
 differentiation of the lowered model) and the derived targets with their gradients
-are compiled by the Native integrator's LLVM backend. mxlpy-native's `mxn_fit_*`
-then runs cminpack's `lmder` over them, with one augmented solve per Jacobian.
-Problems the compiled loop can't express fall back to the scipy backend.
+are compiled by one of the Native integrator's backends (llvm or wasm). The solver
+library's `mxn_fit_*` (mxlpy-native for llvm, MxlPy's solvers.wasm for wasm) then
+runs cminpack's `lmder` over them, with one augmented solve per Jacobian. Both
+backends run the same C with the same call sequence. Problems the compiled loop
+can't express fall back to the scipy backend.
 
 The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
 """
@@ -14,7 +16,6 @@ The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
 from __future__ import annotations
 
 import ctypes as ct
-import functools
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -29,6 +30,7 @@ from mxlpy.fit.callbacks import untracked
 from mxlpy.fit.losses import GaussianNll, as_noise
 from mxlpy.fit.penalties import _Penalised
 from mxlpy.fit.residuals import _apply_updates
+from mxlpy.integrators._native.calls import Arg, call_llvm, call_wasm, pointers
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     initial_values,
@@ -78,9 +80,12 @@ def _warn_once(msg: str) -> None:
 class _Problem:
     """Everything mxn_fit_init needs, plus the compiled functions to keep alive.
 
-    `compiled` holds the loaded functions themselves, so evicting their cache
-    entries can't free code whose addresses the compiled loop runs.
+    `compiled` holds the loaded functions themselves (plain, augmented and the
+    derived ones, of `backend`), so evicting their cache entries can't free code
+    whose addresses the compiled loop runs.
     """
+
+    backend: str
 
     y0: Array
     pars: Array
@@ -97,7 +102,6 @@ class _Problem:
     data_y: Array
     n_derived: int
     compiled: list[Any] = field(default_factory=list)
-    pointers: list[int] = field(default_factory=list)
 
 
 def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
@@ -112,13 +116,9 @@ def _unwrap(residual_fn: Residual) -> tuple[GradientResidual, set[str]]:
 
 
 def _build(
-    residual: GradientResidual, values: dict[str, float], log: set[str]
+    residual: GradientResidual, values: dict[str, float], log: set[str], backend: str
 ) -> _Problem:
-    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
-
-    if (reason := problem("llvm")) is not None:
-        raise NativeUnsupported(reason)
-
+    """The fit problem, compiled with `backend` (a working one, see `_solver_settings`)."""
     s = residual.settings
     model = s.model
     if residual.kind == "scenario":
@@ -237,14 +237,29 @@ def _build(
     # Cached per structure and shared with parallel workers. The checks run at
     # the start values, so another start retries their failures.
     wrt = list(values)
-    plain = shared_plain(model, backend="llvm", par_names=low.par_names)
-    augmented = shared_augmented(model, wrt, 0, backend="llvm", plain=plain, low=low)
-    compiled = [plain.compiled, augmented]
-    if derived:
-        compiled += shared_derived(model, wrt, derived, backend="llvm", plain=plain)
-    pointers = [f.address for f in compiled] + [0] * (4 - len(compiled))
+    try:
+        plain = shared_plain(model, backend=backend, par_names=low.par_names)
+        augmented = shared_augmented(
+            model, wrt, 0, backend=backend, plain=plain, low=low
+        )
+        compiled = [plain.compiled, augmented]
+        if derived:
+            compiled += shared_derived(
+                model, wrt, derived, backend=backend, plain=plain
+            )
+    except Exception as e:
+        if backend != "wasm":
+            raise
+        import wasmtime as wt  # noqa: PLC0415
+
+        if not isinstance(e, wt.Trap):
+            raise
+        # A trap in the checks of the compiled code (which rebuilt the runtime)
+        # isn't cached as unsupported: this fit falls back, later ones retry
+        raise NativeUnsupported(_trapped(e)) from e
 
     return _Problem(
+        backend=backend,
         y0=y0,
         pars=pars,
         theta=theta,
@@ -261,8 +276,27 @@ def _build(
         data_y=values_y.T.ravel(),
         n_derived=len(derived),
         compiled=compiled,
-        pointers=pointers,
     )
+
+
+def _init_args(
+    p: _Problem, *, solver: int, rtol: float, atol: float, ss_tol: float
+) -> list[Arg]:
+    """mxn_fit_init's arguments, in its order. Built once for both backends."""
+    n_targets, n_points = len(p.target_kind), len(p.data_t)
+    return [
+        ("i", len(p.y0)), ("doubles", p.y0), ("i", len(p.pars)), ("doubles", p.pars),
+        ("i", len(p.theta)), ("ints", p.theta), ("ints", p.log),
+        ("i", n_targets), ("ints", p.target_kind), ("ints", p.target_index),
+        ("doubles", p.target_scale),
+        ("i", len(p.ovr_idx)), ("ints", p.ovr_idx), ("i", 1), ("ints", [p.exp_kind]),
+        ("ints", [len(p.seg_t_end)]), ("ints", [n_points]), ("i", len(p.seg_t_end)),
+        ("doubles", p.seg_t_end), ("doubles", p.seg_ovr),
+        ("i", n_points), ("doubles", p.data_t), ("doubles", p.data_y),
+        ("i", p.n_derived), ("i", solver),
+        # rtol, atol, steady-state tolerance and its maximum integration time
+        ("d", rtol), ("d", atol), ("d", ss_tol), ("d", 1e6),
+    ]  # fmt: skip
 
 
 def _library() -> ct.CDLL:
@@ -282,19 +316,100 @@ def _library() -> ct.CDLL:
     ]  # fmt: skip
     lib.mxn_fit_chunk.restype = ct.c_int
     lib.mxn_fit_chunk.argtypes = [ct.c_int]
+    lib.mxn_fit_residual_norm.restype = ct.c_double
+    lib.mxn_fit_residual_norm.argtypes = []
     lib.mxn_fit_params.restype = None
     lib.mxn_fit_params.argtypes = [_DP]
     lib.mxn_fit_free.restype = None
+    lib.mxn_fit_free.argtypes = []
     return lib
 
 
-def _ints(values: list[int]) -> Any:
-    return (ct.c_int * max(len(values), 1))(*values)
+class _LlvmFit:
+    """mxlpy-native's mxn_fit_* through ctypes."""
+
+    def __init__(self) -> None:
+        self.lib = _library()
+
+    def set_fns(self, pointers: list[int]) -> None:
+        self.lib.mxn_fit_set_fns(*pointers)
+
+    def init(self, args: list[Arg]) -> int:
+        return int(call_llvm(self.lib.mxn_fit_init, args))
+
+    def chunk(self, maxfev: int) -> int:
+        return int(self.lib.mxn_fit_chunk(maxfev))
+
+    def residual_norm(self) -> float:
+        return float(self.lib.mxn_fit_residual_norm())
+
+    def params(self, n: int) -> Array:
+        out = np.zeros(max(n, 1))
+        call_llvm(self.lib.mxn_fit_params, [("out", out)])
+        return out[:n]
+
+    def free(self) -> None:
+        self.lib.mxn_fit_free()
 
 
-def _doubles(values: Array | list[float]) -> Any:
-    values = np.ascontiguousarray(values, dtype=float)
-    return (ct.c_double * max(len(values), 1))(*values)
+class _WasmFit:
+    """solvers.wasm's mxn_fit_* through wasmtime.
+
+    mxn_fit_init copies every input (mxl-solvers' jacobian_init memcpys the
+    parameters, exp_problem_init ALLOC_COPYs the experiments), so `call_wasm`
+    frees the input buffers right after it. Only the parameters' out-buffer
+    outlives a call, read right away, as memory can move when it grows.
+
+    A trap rebuilds the runtime (see `wasm_backend._Runtime`) and raises
+    `NativeUnsupported`. The fit's buffers and its C state died with the old
+    instance, so nothing is freed into the new one.
+    """
+
+    def __init__(self) -> None:
+        from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+        self.rt = _runtime()
+        self.trapped = False
+
+    def _call(self, name: str, args: list[Arg]) -> Any:
+        import wasmtime as wt  # noqa: PLC0415
+
+        try:
+            return call_wasm(self.rt, name, args)
+        except wt.Trap as e:
+            self.trapped = True
+            raise NativeUnsupported(_trapped(e)) from e
+
+    def set_fns(self, pointers: list[int]) -> None:
+        self._call("mxn_fit_set_fns", [("i", p) for p in pointers])
+
+    def init(self, args: list[Arg]) -> int:
+        return int(self._call("mxn_fit_init", args))
+
+    def chunk(self, maxfev: int) -> int:
+        return int(self._call("mxn_fit_chunk", [("i", maxfev)]))
+
+    def residual_norm(self) -> float:
+        return float(self._call("mxn_fit_residual_norm", []))
+
+    def params(self, n: int) -> Array:
+        out = np.zeros(max(n, 1))
+        self._call("mxn_fit_params", [("out", out)])
+        return out[:n]
+
+    def free(self) -> None:
+        if not self.trapped:
+            self._call("mxn_fit_free", [])
+
+
+def _trapped(e: Exception) -> str:
+    """The fallback reason for a wasm trap: its first line, without the backtrace."""
+    text = str(e).strip()
+    return f"the wasm backend trapped ({text.splitlines()[0] if text else type(e).__name__})"
+
+
+def _adapter(backend: str) -> _LlvmFit | _WasmFit:
+    return _WasmFit() if backend == "wasm" else _LlvmFit()
 
 
 def _run(
@@ -302,35 +417,28 @@ def _run(
 ) -> tuple[int, Array]:
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
-    lib = _library()
-    n_targets, n_points = len(p.target_kind), len(p.data_t)
+    fit = _adapter(p.backend)
+    args = _init_args(p, solver=solver, rtol=rtol, atol=atol, ss_tol=ss_tol)
     with _LOCK:
-        lib.mxn_fit_set_fns(*p.pointers)
-        rc = lib.mxn_fit_init(
-            len(p.y0), _doubles(p.y0), len(p.pars), _doubles(p.pars),
-            len(p.theta), _ints(p.theta), _ints(p.log),
-            n_targets, _ints(p.target_kind), _ints(p.target_index), _doubles(p.target_scale),
-            len(p.ovr_idx), _ints(p.ovr_idx), 1, _ints([p.exp_kind]),
-            _ints([len(p.seg_t_end)]), _ints([n_points]), len(p.seg_t_end),
-            _doubles(p.seg_t_end), _doubles(p.seg_ovr),
-            n_points, _doubles(p.data_t), _doubles(p.data_y), p.n_derived, solver,
-            rtol, atol, ss_tol, 1e6,
-        )  # fmt: skip
+        fit.set_fns(pointers(p.compiled))
+        rc = fit.init(args)
         if rc != 0:
-            lib.mxn_fit_free()
+            fit.free()
             msg = f"the compiled fit couldn't start (code {rc})"
             raise NativeUnsupported(msg)
         try:
             info, used = _OUT_OF_EVALUATIONS, 0
             while info == _OUT_OF_EVALUATIONS and used < max_nfev:
                 _check_cancelled()
-                info = lib.mxn_fit_chunk(min(_MAXFEV_CHUNK, max_nfev - used))
-                used += _MAXFEV_CHUNK
-            out = (ct.c_double * len(p.pars))()
-            lib.mxn_fit_params(out)
+                # Each chunk restarts lmder (fresh work arrays), so the chunk
+                # size is part of the result: the same on both backends
+                n = min(_MAXFEV_CHUNK, max_nfev - used)
+                info = fit.chunk(n)
+                used += n
+            pars = fit.params(len(p.pars))
         finally:
-            lib.mxn_fit_free()
-    return int(info), np.array(out[:], dtype=float)
+            fit.free()
+    return info, pars
 
 
 ###############################################################################
@@ -338,20 +446,42 @@ def _run(
 ###############################################################################
 
 
-def _solver_settings(runner: object) -> tuple[int, float, float]:
-    """Solver and tolerances of the runner's Native integrator, else its defaults."""
-    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+def _solver_settings(runner: object) -> tuple[str, int, float, float]:
+    """Backend, solver and tolerances of the runner's Native integrator, else its defaults.
 
-    integrator = getattr(runner, "integrator", None)
-    kwargs: dict[str, Any] = {}
-    while isinstance(integrator, functools.partial):
-        kwargs = integrator.keywords | kwargs
-        integrator = integrator.func
+    The backend is the integrator's if it is Native with backend "llvm" or
+    "wasm". "auto" and other integrators take Native's order (`_pick_backend`:
+    llvm, else wasm); none working raises `NativeUnsupported` (scipy fallback).
+    A named backend that can't be used raises ImportError like Native does,
+    rather than silently fitting with another one.
+    """
+    from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+        _unwrap as unwrap_integrator,
+    )
+    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
+
+    integrator, keywords = unwrap_integrator(getattr(runner, "integrator", None))  # type: ignore[arg-type]
+    kwargs = cast(dict[str, Any], keywords)
+    backend = (
+        str(kwargs.get("backend", integrator.backend))
+        if isinstance(integrator, type) and issubclass(integrator, Native)
+        else "auto"
+    )
+    if backend == "auto":
+        try:
+            backend = _pick_backend()
+        except ImportError as e:
+            raise NativeUnsupported(str(e)) from e
+    elif (reason := problem(backend)) is not None:
+        msg = f"Native's {backend} backend can't be used: {reason}"
+        raise ImportError(msg)
     method = kwargs.get("method", Native.method)
     if method not in _SOLVERS:
         msg = f"the compiled loop supports the methods {list(_SOLVERS)}, not {method!r}"
         raise NativeUnsupported(msg)
     return (
+        backend,
         _SOLVERS[method],
         float(kwargs.get("rtol", Native.rtol)),
         float(kwargs.get("atol", Native.atol)),
@@ -370,10 +500,15 @@ def least_squares(
     The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
     Integrates with the method and tolerances of the runner's `Native`
     integrator (Radau or LSODA), or Native's defaults for other integrators.
+    Runs compiled on Native's llvm or wasm backend: the runner's if its `Native`
+    names one, else the first that works (llvm, then wasm). A named backend that
+    can't be used raises ImportError.
     Fits the compiled loop can't express fall back to the scipy backend with a
     one-time warning: models that don't lower or use arrays, events, a
     `postprocess_fn`, fitted initial values or initial values depending on
-    fitted parameters, the wasm backend.
+    fitted parameters, relative noise, scenarios, priors and penalties, joint
+    fits, no working Native backend, and a trap in the wasm backend (for that
+    fit only).
     """
     # Progress tracking can't see into the compiled loop, only the fallbacks
     tracked_fn, residual_fn = residual_fn, untracked(residual_fn)
@@ -402,8 +537,8 @@ def least_squares(
     values = cast(dict[str, float], to_inner(p0))
     runner = residual.settings.runner
     try:
-        solver, rtol, atol = _solver_settings(runner)
-        problem = _build(residual, values, log)
+        backend, solver, rtol, atol = _solver_settings(runner)
+        problem = _build(residual, values, log, backend)
         info, pars = _run(
             problem,
             solver=solver,

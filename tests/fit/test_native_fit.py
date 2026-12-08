@@ -1,9 +1,10 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import dataclasses
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -23,12 +24,22 @@ from mxlpy.fit import _native
 from mxlpy.fit.residuals import time_course_residual
 from mxlpy.integrators import Native
 from mxlpy.integrators._native.backends import problem
+from mxlpy.integrators._native.compiled import NativeUnsupported
 from mxlpy.integrators.int_native import _LOCK
 from mxlpy.runners import KineticRunner
 
 pytestmark = pytest.mark.skipif(
-    problem("llvm") is not None, reason="needs the llvm backend (mxlpy[native])"
+    problem("llvm") is not None and problem("wasm") is not None,
+    reason="needs a Native backend (mxlpy[native] or mxlpy[native-wasm])",
 )
+_NEEDS = {
+    "llvm": "needs the llvm backend (mxlpy[native])",
+    "wasm": "needs the wasm backend (wasmtime and solvers.wasm)",
+}
+BACKENDS = [
+    pytest.param(b, marks=pytest.mark.skipif(problem(b) is not None, reason=why))
+    for b, why in _NEEDS.items()
+]
 
 
 @pytest.fixture(autouse=True)
@@ -71,14 +82,46 @@ def _fit(caplog: pytest.LogCaptureFixture, **kwargs: object) -> fit.Fit:
         return fit.time_course(_model(), **(defaults | kwargs)).unwrap_or_err()  # type: ignore[arg-type]
 
 
-def _assert_native(caplog: pytest.LogCaptureFixture) -> None:
+@dataclasses.dataclass
+class _Backend:
+    name: str
+    # The backend of every compiled fit that started
+    runs: list[str] = dataclasses.field(default_factory=list)
+
+
+@pytest.fixture(params=BACKENDS)
+def backend(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> _Backend:
+    """Fit on this backend: Native's "auto" picks it, and `_run` records each run."""
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+
+    b = _Backend(request.param)
+    monkeypatch.setattr(int_native, "_pick_backend", lambda: b.name)
+    run = _native._run
+
+    def recording(p: _native._Problem, **kwargs: Any) -> tuple[int, Any]:
+        b.runs.append(p.backend)
+        return run(p, **kwargs)
+
+    monkeypatch.setattr(_native, "_run", recording)
+    return b
+
+
+def _assert_native(caplog: pytest.LogCaptureFixture, backend: _Backend) -> None:
+    """The compiled loop ran on the backend, no silent scipy fallback."""
     assert "instead of the compiled loop" not in caplog.text
+    assert backend.runs
+    assert set(backend.runs) == {backend.name}
 
 
 @pytest.mark.parametrize("transform", [None, "log"])
 @pytest.mark.parametrize("method", ["Radau", "LSODA"])
 def test_time_course_with_derived_target(
-    caplog: pytest.LogCaptureFixture, transform: str | None, method: str
+    caplog: pytest.LogCaptureFixture,
+    transform: str | None,
+    method: str,
+    backend: _Backend,
 ) -> None:
     res = _fit(
         caplog,
@@ -86,14 +129,16 @@ def test_time_course_with_derived_target(
         transform=transform,
         runner=KineticRunner(integrator=partial(Native, method=method)),  # type: ignore[arg-type]
     )
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     for k, v in TRUE.items():
         assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
     # The reported loss is the fit's own loss function
     assert res.loss == pytest.approx(0.0, abs=1e-5)
 
 
-def test_missing_constant_and_replicate_data(caplog: pytest.LogCaptureFixture) -> None:
+def test_missing_constant_and_replicate_data(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
     data = _data(["x", "y", "v2"])
     data.iloc[3, 1] = np.nan
     data["x"] = 1.0  # constant: skipped like the losses do
@@ -105,19 +150,19 @@ def test_missing_constant_and_replicate_data(caplog: pytest.LogCaptureFixture) -
             data=data,
             minimizer=NATIVE,
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     for k, v in TRUE.items():
         assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
 
 
 def test_matches_scipy_least_squares_on_noisy_data(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, backend: _Backend
 ) -> None:
     data = _data(["x", "y"])
     rng = np.random.default_rng(1)
     data += rng.normal(0, 0.01, data.shape)
     native = _fit(caplog, data=data, transform="log")
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     scipy = fit.time_course(
         _model(),
         p0=P0,
@@ -130,7 +175,7 @@ def test_matches_scipy_least_squares_on_noisy_data(
     assert native.loss == pytest.approx(scipy.loss, rel=1e-6)
 
 
-def test_steady_state(caplog: pytest.LogCaptureFixture) -> None:
+def test_steady_state(caplog: pytest.LogCaptureFixture, backend: _Backend) -> None:
     model = (
         KineticModelBuilder()
         .add_parameters({"kf": 1.0, "kr": 0.5})
@@ -151,12 +196,14 @@ def test_steady_state(caplog: pytest.LogCaptureFixture) -> None:
             standard_scale=False,
             transform="log",
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["kf"] == pytest.approx(2.0, rel=1e-5)
     assert res.best_pars["kr"] == pytest.approx(1.0, rel=1e-5)
 
 
-def test_protocol_time_course(caplog: pytest.LogCaptureFixture) -> None:
+def test_protocol_time_course(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
     protocol = make_protocol([(2.0, {"k1": 0.5}), (4.0, {"k1": 1.0})])
     data = (
         Simulator(_model())
@@ -174,11 +221,11 @@ def test_protocol_time_course(caplog: pytest.LogCaptureFixture) -> None:
             protocol=protocol,
             minimizer=NATIVE,
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["k2"] == pytest.approx(2.0, rel=1e-6)
 
 
-def test_ode_model_builder(caplog: pytest.LogCaptureFixture) -> None:
+def test_ode_model_builder(caplog: pytest.LogCaptureFixture, backend: _Backend) -> None:
     model = (
         OdeModelBuilder()
         .add_parameter("k", 1.5)
@@ -193,7 +240,7 @@ def test_ode_model_builder(caplog: pytest.LogCaptureFixture) -> None:
             data=data,
             minimizer=NATIVE,
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["k"] == pytest.approx(0.7, rel=1e-6)
 
 
@@ -235,7 +282,9 @@ def test_unsupported_integrator_method_falls_back(
         assert res.best_pars[k] == pytest.approx(v, rel=1e-4)
 
 
-def test_steady_state_with_standard_scaling(caplog: pytest.LogCaptureFixture) -> None:
+def test_steady_state_with_standard_scaling(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
     # The scale of a Series is a single number
     model = (
         KineticModelBuilder()
@@ -256,7 +305,7 @@ def test_steady_state_with_standard_scaling(caplog: pytest.LogCaptureFixture) ->
             minimizer=NATIVE,
             transform="log",
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["kf"] == pytest.approx(2.0, rel=1e-5)
     assert res.loss == pytest.approx(0.0, abs=1e-6)
 
@@ -271,7 +320,7 @@ def _max_rate(x: float, k: float) -> float:
 
 @pytest.mark.parametrize("rate", [_abs_rate, _max_rate])
 def test_abs_and_max_are_differentiated(
-    caplog: pytest.LogCaptureFixture, rate: object
+    caplog: pytest.LogCaptureFixture, rate: object, backend: _Backend
 ) -> None:
     def model() -> KineticModelBuilder:
         return (
@@ -289,7 +338,7 @@ def test_abs_and_max_are_differentiated(
             data=data.variables.loc[T],
             minimizer=NATIVE,
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["k"] == pytest.approx(0.4, rel=1e-6)
 
 
@@ -329,7 +378,7 @@ def test_fallback_leaves_model_at_best_parameters(
 
 
 def test_protocol_data_after_the_protocol_is_ignored(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, backend: _Backend
 ) -> None:
     protocol = make_protocol([(2.0, {"k1": 0.5}), (2.0, {"k1": 1.0})])
     data = (
@@ -349,7 +398,7 @@ def test_protocol_data_after_the_protocol_is_ignored(
             protocol=protocol,
             minimizer=NATIVE,
         ).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert res.best_pars["k2"] == pytest.approx(2.0, rel=1e-6)
 
 
@@ -359,11 +408,13 @@ def _noisy_data() -> pd.DataFrame:
     return data + rng.normal(0, [0.01, 0.05], data.shape)
 
 
-def test_gaussian_nll_per_observable_sigma(caplog: pytest.LogCaptureFixture) -> None:
+def test_gaussian_nll_per_observable_sigma(
+    caplog: pytest.LogCaptureFixture, backend: _Backend
+) -> None:
     data = _noisy_data()
     loss = fit.GaussianNll(pd.Series({"x": 0.01, "y": 0.05}))
     native = _fit(caplog, data=data, loss_fn=loss, transform="log")
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     scipy = fit.time_course(
         _model(),
         p0=P0,
@@ -417,33 +468,39 @@ def test_priors_fall_back_to_scipy(caplog: pytest.LogCaptureFixture) -> None:
 
 
 class _ChunkSpy:
-    def __init__(self, lib: object) -> None:
-        self._lib = lib
+    """Counts the chunks and frees of the backends' fit adapters."""
+
+    def __init__(self) -> None:
         self.chunks = 0
         self.freed = 0
 
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._lib, name)
+    def wrap(self, adapter: Any) -> Any:
+        spy = self
+        chunk, free = adapter.chunk, adapter.free
 
-    def mxn_fit_chunk(self, maxfev: int) -> int:
-        self.chunks += 1
-        return self._lib.mxn_fit_chunk(maxfev)  # type: ignore[attr-defined]
+        def counting_chunk(maxfev: int) -> int:
+            spy.chunks += 1
+            return chunk(maxfev)
 
-    def mxn_fit_free(self) -> None:
-        self.freed += 1
-        self._lib.mxn_fit_free()  # type: ignore[attr-defined]
+        def counting_free() -> None:
+            spy.freed += 1
+            free()
+
+        adapter.chunk, adapter.free = counting_chunk, counting_free
+        return adapter
 
 
 def test_cancelled_token_stops_the_compiled_fit(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, backend: _Backend
 ) -> None:
-    spy = _ChunkSpy(_native._library())
-    monkeypatch.setattr(_native, "_library", lambda: spy)
+    spy = _ChunkSpy()
+    adapter = _native._adapter
+    monkeypatch.setattr(_native, "_adapter", lambda b: spy.wrap(adapter(b)))
     token = parallel.CancelToken()
     token.cancel()
     with token, pytest.raises(parallel.Cancelled):
         _fit(caplog, data=_data())
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     # Stopped before the first chunk, and the compiled fit was freed
     assert (spy.chunks, spy.freed) == (0, 1)
 
@@ -452,7 +509,7 @@ def test_cancelled_token_stops_the_compiled_fit(
         assert pool.submit(_native_lock_is_free).result()
 
     res = _fit(caplog, data=_data())
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert spy.chunks > 0
     for k, v in TRUE.items():
         assert res.best_pars[k] == pytest.approx(v, rel=1e-6)
@@ -465,38 +522,39 @@ def _native_lock_is_free() -> bool:
     return True
 
 
-def _count_compiles(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
+def _count_compiles(monkeypatch: pytest.MonkeyPatch, backend: str) -> list[object]:
+    from mxlpy.integrators._native.compiled import backend_module  # noqa: PLC0415
 
+    module = backend_module(backend)
     calls: list[object] = []
-    original = llvm_backend.compile_model
+    original = module.compile_model
 
     def counting(*args: object, **kwargs: object) -> object:
         calls.append(args[0])
-        return original(*args, **kwargs)  # type: ignore[arg-type]
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(llvm_backend, "compile_model", counting)
+    monkeypatch.setattr(module, "compile_model", counting)
     return calls
 
 
 def test_second_fit_reuses_the_compiled_code(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, backend: _Backend
 ) -> None:
     model, data = _model(), _data()
     with caplog.at_level(logging.WARNING):
         fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
-        calls = _count_compiles(monkeypatch)
+        calls = _count_compiles(monkeypatch, backend.name)
         res = fit.time_course(model, p0=P0, data=data, minimizer=NATIVE)
         # A copy of the model: shared by content, as parallel workers do
         fit.time_course(_model(), p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     assert calls == []
     for k, v in TRUE.items():
         assert res.unwrap_or_err().best_pars[k] == pytest.approx(v, rel=1e-6)
 
 
 def test_fit_and_forward_sensitivities_share_the_sensitivity_system(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, backend: _Backend
 ) -> None:
     """The same fitted names in the same order are the same compiled code."""
     from mxlpy import forward_sensitivities  # noqa: PLC0415
@@ -505,8 +563,8 @@ def test_fit_and_forward_sensitivities_share_the_sensitivity_system(
     monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
     model = _model()
     _fit(caplog, data=_data(["x", "y"]))
-    _assert_native(caplog)
-    calls = _count_compiles(monkeypatch)
+    _assert_native(caplog, backend)
+    calls = _count_compiles(monkeypatch, backend.name)
     forward_sensitivities.time_course(
         model, T, list(P0), integrator=Native, method="forward"
     ).unwrap_or_err()
@@ -518,7 +576,7 @@ def test_fit_and_forward_sensitivities_share_the_sensitivity_system(
 
 
 def test_check_failures_are_retried_at_other_start_values(
-    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, backend: _Backend
 ) -> None:
     """The checks run at a fit's start values, which another fit may change."""
     from mxlpy.integrators import int_native  # noqa: PLC0415
@@ -548,6 +606,343 @@ def test_check_failures_are_retried_at_other_start_values(
     with caplog.at_level(logging.WARNING):
         res = fit.time_course(model, p0=p0, data=data, minimizer=NATIVE)
     assert len(calls) == 2
-    _assert_native(caplog)
+    _assert_native(caplog, backend)
     for k, v in TRUE.items():
         assert res.unwrap_or_err().best_pars[k] == pytest.approx(v, rel=1e-6)
+
+
+###############################################################################
+# Backend selection, both backends' entry points, parity, traps
+###############################################################################
+
+
+def _runner(**kwargs: object) -> KineticRunner:
+    return KineticRunner(integrator=partial(Native, **kwargs))  # type: ignore[arg-type]
+
+
+def test_backend_follows_the_runners_native_integrator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+    from mxlpy.integrators._native import backends  # noqa: PLC0415
+
+    monkeypatch.setattr(backends, "problem", lambda _: None)
+    monkeypatch.setattr(int_native, "_pick_backend", lambda: "picked")
+    for name in ("llvm", "wasm"):
+        assert _native._solver_settings(_runner(backend=name))[0] == name
+    assert _native._solver_settings(_runner())[0] == "picked"
+    # Other integrators take Native's order too, whatever their own keywords
+    assert _native._solver_settings(KineticRunner())[0] == "picked"
+
+
+def test_named_unusable_backend_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mxlpy.integrators._native import backends  # noqa: PLC0415
+
+    monkeypatch.setattr(backends, "problem", lambda b: f"{b} is broken")
+    with pytest.raises(ImportError, match="Native's wasm backend can't be used"):
+        _native._solver_settings(_runner(backend="wasm"))
+
+
+def test_no_working_backend_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+
+    def broken() -> str:
+        msg = "None of Native's installed backends can be used"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(int_native, "_pick_backend", broken)
+    with pytest.raises(NativeUnsupported, match="None of Native's"):
+        _native._solver_settings(_runner())
+
+
+_FIT_FUNCTIONS = [
+    "mxn_fit_set_fns",
+    "mxn_fit_init",
+    "mxn_fit_chunk",
+    "mxn_fit_residual_norm",
+    "mxn_fit_params",
+    "mxn_fit_free",
+]
+
+
+@pytest.mark.skipif(
+    problem("llvm") is not None or problem("wasm") is not None,
+    reason="needs both backends",
+)
+def test_both_backends_call_the_same_entry_points() -> None:
+    """Catches one backend drifting when a signature changes."""
+    import ctypes as ct  # noqa: PLC0415
+
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    lib, rt = _native._library(), _runtime()
+    for name in _FIT_FUNCTIONS:
+        params = rt.solver[name].type(rt.store).params
+        assert len(params) == len(getattr(lib, name).argtypes), name
+
+    # The one argument list matches the ctypes signature kind by kind
+    p = _native._Problem(
+        backend="llvm", y0=np.ones(2), pars=np.ones(2), theta=[0], log=[0],
+        target_kind=[0], target_index=[0], target_scale=[1.0], ovr_idx=[],
+        exp_kind=0, seg_t_end=[1.0], seg_ovr=np.zeros(0), data_t=np.ones(1),
+        data_y=np.ones(1), n_derived=0,
+    )  # fmt: skip
+    args = _native._init_args(p, solver=0, rtol=1e-8, atol=1e-8, ss_tol=1e-6)
+    kinds = {
+        ct.c_int: "i",
+        ct.c_double: "d",
+        ct.POINTER(ct.c_int): "ints",
+        ct.POINTER(ct.c_double): "doubles",
+    }
+    assert [k for k, _ in args] == [kinds[t] for t in lib.mxn_fit_init.argtypes]
+
+
+def _residual_norm(p: _native._Problem, pars: np.ndarray, **settings: Any) -> float:
+    """The compiled residual norm of `p` at `pars`, by p's backend."""
+    q = dataclasses.replace(p, pars=pars)
+    adapter = _native._adapter(q.backend)
+    with _LOCK:
+        adapter.set_fns([f.address for f in q.compiled] + [0] * (4 - len(q.compiled)))
+        assert adapter.init(_native._init_args(q, **settings)) == 0
+        try:
+            return adapter.residual_norm()
+        finally:
+            adapter.free()
+
+
+def _parity_case(case: str) -> tuple[KineticModelBuilder, dict[str, Any]]:
+    """A fit with a derived target, on noisy data so the optimum isn't zero."""
+    rng = np.random.default_rng(3)
+    if case == "steady_state":
+        model = (
+            KineticModelBuilder()
+            .add_parameters({"kf": 1.0, "kr": 0.5})
+            .add_variables({"A": 1.0, "B": 0.0})
+            .add_reaction(
+                "vf",
+                fns.mass_action_1s,
+                args=["A", "kf"],
+                stoichiometry={"A": -1, "B": 1},
+            )
+            .add_reaction(
+                "vr",
+                fns.mass_action_1s,
+                args=["B", "kr"],
+                stoichiometry={"A": 1, "B": -1},
+            )
+        )
+        # More observables than parameters, so the noise leaves a residual
+        data = pd.Series({"A": 1 / 3, "B": 2 / 3, "vf": 2 / 3, "vr": 2 / 3})
+        data += rng.normal(0, 0.01, len(data))
+        return model, {"p0": {"kf": 1.0, "kr": 2.0}, "data": data, "transform": "log"}
+    if case == "protocol":
+        protocol = make_protocol([(2.0, {"k1": 0.5}), (4.0, {"k1": 1.0})])
+        data = (
+            Simulator(_model())
+            .simulate_protocol_time_course(protocol, T)
+            .get_result()
+            .unwrap_or_err()
+            .get_combined()
+            .reindex(T, method="nearest", tolerance=1e-9)
+            .loc[:, ["x", "y", "v2"]]
+        )
+        data += rng.normal(0, 0.01, data.shape)
+        return _model(), {"p0": {"k2": 0.7}, "data": data, "protocol": protocol}
+    data = _data() + rng.normal(0, 0.01, (len(T), 3))
+    return _model(), {"p0": P0, "data": data}
+
+
+@pytest.mark.skipif(
+    problem("llvm") is not None or problem("wasm") is not None,
+    reason="needs both backends",
+)
+@pytest.mark.parametrize("case", ["time_course", "steady_state", "protocol"])
+@pytest.mark.parametrize("method", ["Radau", "LSODA"])
+def test_llvm_and_wasm_fits_agree(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    method: str,
+) -> None:
+    runs: dict[str, tuple[_native._Problem, dict[str, Any]]] = {}
+    run = _native._run
+
+    def recording(p: _native._Problem, **kwargs: Any) -> tuple[int, Any]:
+        runs[p.backend] = (p, kwargs)
+        return run(p, **kwargs)
+
+    monkeypatch.setattr(_native, "_run", recording)
+    fits = {}
+    for name in ("llvm", "wasm"):
+        model, kwargs = _parity_case(case)
+        entry = {
+            "time_course": fit.time_course,
+            "steady_state": fit.steady_state,
+            "protocol": fit.protocol_time_course,
+        }[case]
+        with caplog.at_level(logging.WARNING):
+            fits[name] = entry(
+                model,  # type: ignore[arg-type]
+                **kwargs,
+                minimizer=NATIVE,
+                runner=_runner(backend=name, method=method),
+            ).unwrap_or_err()
+        assert "instead of the compiled loop" not in caplog.text
+    assert set(runs) == {"llvm", "wasm"}
+    # Derived targets are what covers the compiled derived functions
+    assert all(p.n_derived for p, _ in runs.values())
+
+    llvm, wasm = fits["llvm"], fits["wasm"]
+    assert wasm.loss == pytest.approx(llvm.loss, rel=1e-6)
+    for k, v in llvm.best_pars.items():
+        assert wasm.best_pars[k] == pytest.approx(v, rel=1e-5)
+    # Both backends' residuals at the llvm optimum: integrator noise, not the path
+    norms = []
+    for p, kwargs in runs.values():
+        pars = p.pars.copy()
+        pars[p.theta] = [llvm.best_pars[k] for k in _parity_case(case)[1]["p0"]]
+        settings = {k: v for k, v in kwargs.items() if k != "max_nfev"}
+        norms.append(_residual_norm(p, pars, **settings))
+    assert norms[0] > 0
+    assert norms[1] == pytest.approx(norms[0], rel=1e-6)
+
+
+def _wasm_values() -> np.ndarray:
+    integrator = partial(Native, backend="wasm")
+    res = Simulator(_model(), integrator=integrator).simulate_time_course(T)  # type: ignore[arg-type]
+    return res.get_result().unwrap_or_err().variables.to_numpy()
+
+
+@pytest.mark.skipif(problem("wasm") is not None, reason=_NEEDS["wasm"])
+def test_wasm_trap_rebuilds_the_runtime(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    def wasm_fit() -> fit.Fit:
+        with caplog.at_level(logging.WARNING):
+            return fit.time_course(
+                _model(),
+                p0=P0,
+                data=_data(),
+                minimizer=NATIVE,
+                runner=_runner(backend="wasm"),
+            ).unwrap_or_err()
+
+    values, before = _wasm_values(), wasm_fit()
+    assert "instead of the compiled loop" not in caplog.text
+    rt = _runtime()
+    generation = rt.generation
+
+    set_fns = _native._WasmFit.set_fns
+
+    def out_of_range(self: _native._WasmFit, pointers: list[int]) -> None:
+        # Table indices past its end: the first call_indirect traps
+        bad = rt.table.size(rt.store) + 10
+        set_fns(self, [bad if p else 0 for p in pointers])
+
+    with monkeypatch.context() as m:
+        m.setattr(_native._WasmFit, "set_fns", out_of_range)
+        trapped = wasm_fit()
+    # That fit fell back to scipy, on a fresh instance
+    assert (
+        "Fitting with scipy instead of the compiled loop, as the wasm backend trapped"
+        in caplog.text
+    )
+    assert rt.generation == generation + 1
+    for k, v in TRUE.items():
+        assert trapped.best_pars[k] == pytest.approx(v, rel=1e-4)
+
+    # The cached compiled code runs again in the new instance, unchanged
+    caplog.clear()
+    np.testing.assert_array_equal(_wasm_values(), values)
+    after = wasm_fit()
+    assert "instead of the compiled loop" not in caplog.text
+    assert after.best_pars == before.best_pars
+    assert rt.generation == generation + 1
+
+
+@pytest.mark.skipif(problem("wasm") is not None, reason=_NEEDS["wasm"])
+def test_wasm_trap_in_a_chunk_frees_nothing_into_the_new_instance(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    rt = _runtime()
+    generation = rt.generation
+    calls: list[str] = []
+    call_wasm = _native.call_wasm
+
+    def recording(runtime: Any, name: str, args: list[Any]) -> Any:
+        calls.append(name)
+        return call_wasm(runtime, name, args)
+
+    chunk = _native._WasmFit.chunk
+
+    def trapping_chunk(self: _native._WasmFit, maxfev: int) -> int:
+        # Out-of-range table indices after init: lmder's first call_indirect traps
+        bad = rt.table.size(rt.store) + 10
+        self.set_fns([bad, bad, 0, 0])
+        return chunk(self, maxfev)
+
+    monkeypatch.setattr(_native, "call_wasm", recording)
+    monkeypatch.setattr(_native._WasmFit, "chunk", trapping_chunk)
+    with caplog.at_level(logging.WARNING):
+        res = fit.time_course(
+            _model(),
+            p0=P0,
+            data=_data(),
+            minimizer=NATIVE,
+            runner=_runner(backend="wasm"),
+        ).unwrap_or_err()
+    assert "as the wasm backend trapped" in caplog.text
+    assert rt.generation == generation + 1
+    # The trap came from the chunk, and the dead fit wasn't freed into the new instance
+    assert calls[-1] == "mxn_fit_chunk"
+    assert "mxn_fit_free" not in calls
+    for k, v in TRUE.items():
+        assert res.best_pars[k] == pytest.approx(v, rel=1e-4)
+
+
+@pytest.mark.skipif(problem("wasm") is not None, reason=_NEEDS["wasm"])
+def test_wasm_trap_in_the_compile_checks_falls_back(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wasmtime as wt  # noqa: PLC0415
+
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+    from mxlpy.integrators._native import compiled  # noqa: PLC0415
+
+    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    check = compiled.check_tangents
+    calls: list[int] = []
+
+    def trapping(*args: object, **kwargs: object) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            msg = "wasm trap: unreachable"
+            raise wt.Trap(msg)
+        check(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(compiled, "check_tangents", trapping)
+
+    def wasm_fit() -> fit.Fit:
+        with caplog.at_level(logging.WARNING):
+            return fit.time_course(
+                _model(),
+                p0=P0,
+                data=_data(),
+                minimizer=NATIVE,
+                runner=_runner(backend="wasm"),
+            ).unwrap_or_err()
+
+    res = wasm_fit()
+    assert "as the wasm backend trapped (wasm trap: unreachable)" in caplog.text
+    for k, v in TRUE.items():
+        assert res.best_pars[k] == pytest.approx(v, rel=1e-4)
+    # Not cached as unsupported: the next fit checks again and runs compiled
+    caplog.clear()
+    res = wasm_fit()
+    assert "instead of the compiled loop" not in caplog.text
+    for k, v in TRUE.items():
+        assert res.best_pars[k] == pytest.approx(v, rel=1e-6)

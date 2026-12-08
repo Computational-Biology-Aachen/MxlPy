@@ -56,6 +56,10 @@ _NO_MEMORY, _NOT_FINITE, _TAPE_TOO_LARGE, _BAD_INPUT, _SINGULAR = (
     -1004,
     -1005,
 )
+# The wasm backend's own codes: a trap, and a tape lost to the rebuild after one
+_TRAPPED, _TAPE_LOST = -9, -10
+_WASM32 = 2**32
+_LOST = "the tape was lost when the wasm runtime was rebuilt after a trap"
 
 # Factor on the solvers' Newton / corrector convergence tolerance while
 # recording: the gradient is exact for converged iterations, so a tighter one
@@ -291,10 +295,22 @@ class _Llvm:
 
 
 class _Wasm:
+    """The wasm backend. Tape handles carry the runtime generation they live in.
+
+    A trap rebuilds the runtime (`wasm_backend._Runtime.rebuild`), which loses
+    every tape: a handle is `generation << 32 | pointer` (wasm32 pointers), and
+    one of an older generation is never passed to the new instance.
+    """
+
     def __init__(self) -> None:
         from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
 
         self.rt = _runtime()
+
+    def _pointer(self, tape: int) -> int | None:
+        """The tape's pointer, None if it was lost to a rebuild."""
+        generation, ptr = divmod(tape, _WASM32)
+        return ptr if generation == self.rt.generation else None
 
     def forward(
         self, pointers: tuple[int, int, int], ints: list[Any], out: Array
@@ -321,14 +337,15 @@ class _Wasm:
             rc = int(
                 rt.solver["mxn_da_forward"](rt.store, *pointers, *args, p_out, p_tape)
             )
-            out[:] = rt.view(p_out, len(out))
-            base = ct.addressof(rt.memory.data_ptr(rt.store).contents)
-            tape = int(ct.c_uint32.from_address(base + p_tape).value)
         except wt.Trap:
-            rc, tape = -9, 0
-        finally:
-            rt.free(*buffers)
-        return rc, tape
+            # The buffers died with the instance
+            rt.rebuild()
+            return _TRAPPED, 0
+        out[:] = rt.view(p_out, len(out))
+        base = ct.addressof(rt.memory.data_ptr(rt.store).contents)
+        tape = int(ct.c_uint32.from_address(base + p_tape).value)
+        rt.free(*buffers)
+        return rc, rt.generation * _WASM32 + tape if tape else 0
 
     def backward(
         self,
@@ -343,39 +360,50 @@ class _Wasm:
         import wasmtime as wt  # noqa: PLC0415
 
         rt = self.rt
+        if (ptr := self._pointer(tape)) is None:
+            return _TAPE_LOST
         p_cot, p_grad, p_lam = rt.write(cot), rt.malloc(len(grad)), rt.malloc(len(lam0))
         try:
             rc = int(
                 rt.solver["mxn_da_backward"](
-                    rt.store, tape, *pointers, n_theta, p_cot, p_grad, p_lam
+                    rt.store, ptr, *pointers, n_theta, p_cot, p_grad, p_lam
                 )
             )
-            grad[:] = rt.view(p_grad, len(grad))
-            lam0[:] = rt.view(p_lam, len(lam0))
         except wt.Trap:
-            rc = -9
-        finally:
-            rt.free(p_cot, p_grad, p_lam)
+            rt.rebuild()
+            return _TRAPPED
+        grad[:] = rt.view(p_grad, len(grad))
+        lam0[:] = rt.view(p_lam, len(lam0))
+        rt.free(p_cot, p_grad, p_lam)
         return rc
 
     def replay(self, tape: int, seg_pars: Array, x0: Array, out: Array) -> int:
+        import wasmtime as wt  # noqa: PLC0415
+
         rt = self.rt
+        if (ptr := self._pointer(tape)) is None:
+            return _TAPE_LOST
         p_pars, p_x0, p_out = rt.write(seg_pars), rt.write(x0), rt.malloc(len(out))
         try:
-            rc = int(rt.solver["mxn_da_replay"](rt.store, tape, p_pars, p_x0, p_out))
-            out[:] = rt.view(p_out, len(out))
-        finally:
-            rt.free(p_pars, p_x0, p_out)
+            rc = int(rt.solver["mxn_da_replay"](rt.store, ptr, p_pars, p_x0, p_out))
+        except wt.Trap:
+            rt.rebuild()
+            return _TRAPPED
+        out[:] = rt.view(p_out, len(out))
+        rt.free(p_pars, p_x0, p_out)
         return rc
 
     def steps(self, tape: int) -> tuple[int, float]:
         rt = self.rt
-        return int(rt.solver["mxn_da_tape_steps"](rt.store, tape)), float(
-            rt.solver["mxn_da_tape_bytes"](rt.store, tape)
+        if (ptr := self._pointer(tape)) is None:
+            raise RuntimeError(_LOST)
+        return int(rt.solver["mxn_da_tape_steps"](rt.store, ptr)), float(
+            rt.solver["mxn_da_tape_bytes"](rt.store, ptr)
         )
 
     def free(self, tape: int) -> None:
-        self.rt.solver["mxn_da_free"](self.rt.store, tape)
+        if (ptr := self._pointer(tape)) is not None:
+            self.rt.solver["mxn_da_free"](self.rt.store, ptr)
 
 
 _BACKENDS: dict[str, Any] = {}
@@ -433,12 +461,20 @@ class Tape:
     @property
     def steps(self) -> int:
         """Accepted solver steps on the tape."""
-        return self._backend.steps(self._handle)[0]
+        return self._steps()[0]
 
     @property
     def nbytes(self) -> float:
         """Memory the tape holds."""
-        return self._backend.steps(self._handle)[1]
+        return self._steps()[1]
+
+    def _steps(self) -> tuple[int, float]:
+        from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+        # Under the lock, so a rebuild can't come between the wasm generation
+        # check and the read
+        with _LOCK:
+            return self._backend.steps(self._handle)
 
     def replay(self, segment_parameters: Array, x0: Array) -> Array | Exception:
         """Re-solve the recorded steps with other parameters and initial state.
@@ -458,6 +494,8 @@ class Tape:
                 np.ascontiguousarray(x0, dtype=float),
                 out,
             )
+        if rc == _TAPE_LOST:
+            return RuntimeError(_LOST)
         if rc != 0:
             return ArithmeticError(f"the replay failed ({rc})")
         return out[: self.shape[0] * self.shape[1]].reshape(self.shape)
@@ -487,6 +525,8 @@ class Tape:
                 grad=grad,
                 lam0=lam0,
             )
+        if rc == _TAPE_LOST:
+            return RuntimeError(_LOST)
         if rc != 0:
             return ArithmeticError(f"the discrete adjoint failed ({rc})")
         return grad[: self.n_theta], lam0[: self.n_y]

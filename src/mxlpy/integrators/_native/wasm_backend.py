@@ -206,20 +206,39 @@ def _stub(store: wt.Store, item: Any) -> wt.Func:
 
 
 class _Runtime:
-    """One solver instance per process, shared by all compiled models."""
+    """One solver instance per process, shared by all compiled models.
+
+    A trap leaves the instance unusable: wasmtime can't resume it, and its heap,
+    shadow stack and globals may be half updated. `rebuild` replaces the instance
+    (store, solver, memory, table) and bumps `generation`. The engine stays, so
+    `_Compiled` re-instantiates its serialized module on next use instead of
+    recompiling it. Pointers into the old instance are gone: never free them
+    into the new one.
+    """
 
     def __init__(self) -> None:
         self.engine = wt.Engine()
-        self.store = wt.Store(self.engine)
         if not _ASSET.exists():
             raise FileNotFoundError(_ASSET)
-        module = wt.Module.from_file(self.engine, str(_ASSET))
-        imports: list[Any] = [_stub(self.store, i) for i in module.imports]
+        self._module = wt.Module.from_file(self.engine, str(_ASSET))
+        self.generation = 0
+        self._instantiate()
+
+    def _instantiate(self) -> None:
+        self.store = wt.Store(self.engine)
+        imports: list[Any] = [_stub(self.store, i) for i in self._module.imports]
         # wasmtime types exports as a union of everything a module can export
-        self.solver: Any = wt.Instance(self.store, module, imports).exports(self.store)
+        self.solver: Any = wt.Instance(self.store, self._module, imports).exports(
+            self.store
+        )
         self.solver["_initialize"](self.store)
         self.memory: Any = self.solver["memory"]
         self.table: Any = self.solver["__indirect_function_table"]
+
+    def rebuild(self) -> None:
+        """Replace the solver instance after a trap, see the class docstring."""
+        self._instantiate()
+        self.generation += 1
 
     def malloc(self, n_doubles: int) -> int:
         return self.solver["malloc"](self.store, max(n_doubles, 1) * _DOUBLE)
@@ -269,19 +288,33 @@ def abi_version() -> int:
 
 class _Compiled:
     def __init__(self, module: wt.Module) -> None:
-        rt = _runtime()
-        self._rt = rt
+        self._rt = _runtime()
         self.blob = bytes(module.serialize())
+        self._instantiate(module)
+
+    def _instantiate(self, module: wt.Module | None = None) -> None:
+        rt = self._rt
+        if module is None:
+            # After a rebuild: the engine is the same, so this doesn't recompile
+            module = wt.Module.deserialize(rt.engine, self.blob)
         imports: list[Any] = [
             rt.memory if i.module == "env" else rt.solver[f"mxn_{i.name}"]
             for i in module.imports
         ]
         self._fcn: Any = wt.Instance(rt.store, module, imports).exports(rt.store)["fcn"]
         self._index = rt.table.grow(rt.store, 1, self._fcn)
+        self._generation = rt.generation
+
+    def _current(self) -> _Runtime:
+        """The runtime, after re-instantiating into it if it was rebuilt."""
+        if self._generation != self._rt.generation:
+            self._instantiate()
+        return self._rt
 
     @property
     def address(self) -> int:
         """Index of the compiled function in the solver's function table."""
+        self._current()
         return self._index
 
     def _write(self, values: np.ndarray) -> int:
@@ -291,25 +324,30 @@ class _Compiled:
         self, t: float, y: np.ndarray, lam: np.ndarray, pars: np.ndarray, n_theta: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate an adjoint function (compiled with `adjoint=n`)."""
-        rt, n = self._rt, len(y)
+        rt, n = self._current(), len(y)
         py, pl, pp = self._write(y), self._write(lam), self._write(pars)
         pdl, pdt = rt.malloc(n), rt.malloc(n_theta)
         try:
             self._fcn(rt.store, n, float(t), py, pl, pp, pdl, pdt)
-            return rt.view(pdl, n).copy(), rt.view(pdt, max(n_theta, 1))[
-                :n_theta
-            ].copy()
-        finally:
-            rt.free(py, pl, pp, pdl, pdt)
+        except wt.Trap:
+            rt.rebuild()
+            raise
+        out = rt.view(pdl, n).copy(), rt.view(pdt, max(n_theta, 1))[:n_theta].copy()
+        rt.free(py, pl, pp, pdl, pdt)
+        return out
 
     def rhs(self, t: float, y: np.ndarray, pars: np.ndarray) -> np.ndarray:
-        rt, n = self._rt, len(y)
+        rt, n = self._current(), len(y)
         py, pp, pd = (
             self._write(np.asarray(y, dtype=float)),
             self._write(pars),
             rt.malloc(n),
         )
-        self._fcn(rt.store, n, float(t), py, pd, pp)
+        try:
+            self._fcn(rt.store, n, float(t), py, pd, pp)
+        except wt.Trap:
+            rt.rebuild()
+            raise
         out = rt.view(pd, n).copy()
         rt.free(py, pp, pd)
         return out
@@ -317,16 +355,20 @@ class _Compiled:
     def eval_rows(
         self, t: np.ndarray, y: np.ndarray, pars: np.ndarray, n_out: int
     ) -> np.ndarray:
-        rt = self._rt
+        rt = self._current()
         rows, n = np.shape(y)
         pt, py = (
             self._write(np.asarray(t, dtype=float)),
             self._write(np.asarray(y, dtype=float).ravel()),
         )
         pp, po = self._write(pars), rt.malloc(rows * n_out)
-        rt.solver["mxn_eval_rows"](
-            rt.store, self._index, n, n_out, rows, pt, py, po, pp
-        )
+        try:
+            rt.solver["mxn_eval_rows"](
+                rt.store, self._index, n, n_out, rows, pt, py, po, pp
+            )
+        except wt.Trap:
+            rt.rebuild()
+            raise
         out = rt.view(po, rows * n_out).reshape(rows, n_out).copy()
         rt.free(pt, py, pp, po)
         return out
@@ -344,18 +386,21 @@ class _Compiled:
         reuse_jacobian: bool,
         jacobian: int = 0,
     ) -> tuple[int, np.ndarray]:
-        """Solve; `jacobian` is a compiled Jacobian's table index, 0 for finite differences."""
-        rt, n, n_out = self._rt, len(y0), len(t_out)
+        """Solve; `jacobian` is a compiled Jacobian's table index, 0 for finite differences.
+
+        A trap rebuilds the runtime and returns -5 with NaN values.
+        """
+        rt, n, n_out = self._current(), len(y0), len(t_out)
         py, pp, pt = (
             self._write(np.asarray(y0, dtype=float)),
             self._write(pars),
             self._write(t_out),
         )
         po = rt.malloc(n * n_out)
-        rt.solver["mxn_set_model"](rt.store, self._index)
         head = (rt.store, n, py, pp, jacobian, rtol, atol, nmax)
         tail = (n_out, pt, po)
         try:
+            rt.solver["mxn_set_model"](rt.store, self._index)
             if method == "LSODA":
                 idid = rt.solver["mxn_lsoda"](*head, *tail)
             elif method.startswith("CVODE"):
@@ -364,7 +409,9 @@ class _Compiled:
             else:
                 idid = rt.solver["mxn_radau"](*head, int(reuse_jacobian), *tail)
         except wt.Trap:
-            idid = -5
+            # The buffers died with the instance
+            rt.rebuild()
+            return -5, np.full((n_out, n), np.nan)
         out = rt.view(po, n * n_out).reshape(n_out, n).copy()
         rt.free(py, pp, pt, po)
         return int(idid), out

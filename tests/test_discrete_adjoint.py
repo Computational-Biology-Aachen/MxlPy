@@ -407,3 +407,37 @@ def test_self_check_uses_the_model_parameters() -> None:
         model, w, ["c", "k"], method="finite_difference", integrator=integrator
     ).unwrap_or_err()
     assert _relative_error(adj.gradient, fd.gradient) < 1e-5
+
+
+def test_wasm_tape_lost_to_a_rebuild_fails_loudly() -> None:
+    """A trap rebuilds the wasm runtime, which loses every tape."""
+    integrator = _native(backend="wasm")
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    model, columns, wrt = _chain(), ["x", "y"], ["k1", "k2"]
+    x0 = np.array([2.0, 0.0])
+    _, tape = cast(
+        "tuple[Any, _discrete.Tape]",
+        _discrete.forward(
+            model, np.array(T), columns, wrt, x0=x0, integrator=integrator
+        ),
+    )
+    w = _cotangents(columns, T).to_numpy()
+    expected = cast("tuple[Any, Any]", tape.backward(w))
+    _runtime().rebuild()
+    assert isinstance(tape.backward(w), RuntimeError)
+    pars = np.array([[all_parameter_values(model)[k] for k in tape.parameter_names]])
+    assert isinstance(tape.replay(pars, x0), RuntimeError)
+    with pytest.raises(RuntimeError, match="tape was lost"):
+        _ = tape.steps
+    # A new tape works in the new instance, and freeing the lost one is harmless
+    _, fresh = cast(
+        "tuple[Any, _discrete.Tape]",
+        _discrete.forward(
+            model, np.array(T), columns, wrt, x0=x0, integrator=integrator
+        ),
+    )
+    del tape
+    got = cast("tuple[Any, Any]", fresh.backward(w))
+    for g, e in zip(got, expected, strict=True):
+        np.testing.assert_array_equal(g, e)

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy.integrators._native import calls
 from mxlpy.integrators._native.compiled import (
     CHECK_RTOL,
     NativeUnsupported,
@@ -42,7 +43,6 @@ if TYPE_CHECKING:
     from mxlpy.types import Array, DynamicModel
 __all__ = ["NativeUnsupported", "supports", "vjp"]
 
-_DP = ct.POINTER(ct.c_double)
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
 _TIME_COURSE = 0
 # mxn_adjoint_vjp's codes for problems it can't run; it returns failed solves as
@@ -67,7 +67,11 @@ class _Compiled:
     target_index: list[int]
     n_derived: int
     functions: list[Any] = field(default_factory=list)
-    pointers: list[int] = field(default_factory=list)
+
+    @property
+    def pointers(self) -> list[int]:
+        """The functions' addresses for mxn_adjoint_set_fns, read at every use (see `calls.pointers`)."""
+        return calls.pointers(self.functions)
 
 
 @dataclass(frozen=True)
@@ -205,65 +209,32 @@ def _compile(
         ],
         n_derived=len(derived),
         functions=functions,
-        pointers=[f.address for f in functions] + [0] * (4 - len(functions)),
     )
 
 
-# mxn_adjoint_vjp's arguments: ("i", int), ("d", float), ("ints", list[int]),
-# ("doubles", array) or ("out", array) for outputs written by the solver
-type _Arg = tuple[str, Any]
-
-
-def _run_llvm(pointers: list[int], args: list[_Arg]) -> int:
+def _run_llvm(pointers: list[int], args: list[calls.Arg]) -> int:
     import mxlpy_native  # noqa: PLC0415
 
     lib = mxlpy_native.load()
     lib.mxn_adjoint_set_fns.argtypes = [ct.c_void_p] * 4
     lib.mxn_adjoint_set_fns.restype = None
     lib.mxn_adjoint_vjp.restype = ct.c_int
-    values: list[Any] = []
-    for kind, value in args:
-        if kind == "i":
-            values.append(ct.c_int(value))
-        elif kind == "d":
-            values.append(ct.c_double(value))
-        elif kind == "ints":
-            values.append((ct.c_int * max(len(value), 1))(*value))
-        else:
-            values.append(value.ctypes.data_as(_DP))
     lib.mxn_adjoint_set_fns(*pointers)
-    return int(lib.mxn_adjoint_vjp(*values))
+    return int(calls.call_llvm(lib.mxn_adjoint_vjp, args))
 
 
-def _run_wasm(pointers: list[int], args: list[_Arg]) -> int:
+def _run_wasm(pointers: list[int], args: list[calls.Arg]) -> int:
     import wasmtime as wt  # noqa: PLC0415
 
     from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
 
     rt = _runtime()
-    values: list[Any] = []
-    buffers: list[int] = []
-    outputs: list[tuple[int, Any]] = []
-    for kind, value in args:
-        if kind in ("i", "d"):
-            values.append(value)
-            continue
-        ptr = rt.write_ints(value) if kind == "ints" else rt.write(value)
-        buffers.append(ptr)
-        values.append(ptr)
-        if kind == "out":
-            outputs.append((ptr, value))
     try:
-        rt.solver["mxn_adjoint_set_fns"](rt.store, *pointers)
-        rc = int(rt.solver["mxn_adjoint_vjp"](rt.store, *values))
-        for ptr, out in outputs:
-            out[:] = rt.view(ptr, len(out))
+        calls.call_wasm(rt, "mxn_adjoint_set_fns", [("i", p) for p in pointers])
+        return int(calls.call_wasm(rt, "mxn_adjoint_vjp", args))
     except wt.Trap:
-        # e.g. a trap in a compiled function
-        rc = -9
-    finally:
-        rt.free(*buffers)
-    return rc
+        # e.g. a trap in a compiled function; call_wasm rebuilt the runtime
+        return -9
 
 
 def vjp(
@@ -316,7 +287,7 @@ def vjp(
         )
         ovr_idx = [c.par_names.index(k) for k in protocol.columns]
         seg_ovr = protocol.to_numpy(dtype=float).ravel()
-    args: list[_Arg] = [
+    args: list[calls.Arg] = [
         ("i", n_y), ("doubles", np.ascontiguousarray(x0, dtype=float)),
         ("i", len(pars)), ("doubles", pars), ("i", len(c.theta)), ("ints", c.theta),
         ("i", n_targets), ("ints", c.target_kind), ("ints", c.target_index),

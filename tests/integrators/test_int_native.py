@@ -1046,3 +1046,45 @@ def test_native_parameters_set_by_initial_assignments(backend: str) -> None:
             .variables
         )
         np.testing.assert_allclose(res["x"].iloc[-1], np.exp(-2 * k), rtol=1e-7)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("wasmtime") is None, reason="wasm backend not installed"
+)
+def test_wasm_solve_trap_rebuilds_the_runtime() -> None:
+    """A trap leaves the instance unusable: the next solve runs in a fresh one."""
+    from mxlpy.integrators._native import wasm_backend  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+        initial_values,
+        parameters,
+    )
+
+    model = (
+        OdeModelBuilder()
+        .add_parameter("k", 0.7)
+        .add_derived("rate", mass_action_1s, args=["x", "k"])
+        .add_diff_eq("x", fn=lambda r: -r, args=["rate"], initial_value=2.0)
+    )
+    low = lower(model)
+    compiled = wasm_backend.compile_model(low)
+    y0, pars = initial_values(model), parameters(model, low.par_names)
+    t_out = np.linspace(0.0, 3.0, 7)
+
+    def solve(jacobian: int = 0) -> tuple[int, np.ndarray]:
+        return compiled.solve(
+            y0, pars, t_out, rtol=1e-8, atol=1e-10, nmax=10_000, method="Radau",
+            reuse_jacobian=False, jacobian=jacobian,
+        )  # fmt: skip
+
+    idid, before = solve()
+    assert idid > 0
+    rt = wasm_backend._runtime()
+    generation = rt.generation
+    # A Jacobian table index past the table's end: Radau's call_indirect traps
+    idid, values = solve(jacobian=rt.table.size(rt.store) + 10)
+    assert idid == -5
+    assert np.isnan(values).all()
+    assert rt.generation == generation + 1
+    idid, after = solve()
+    assert idid > 0
+    np.testing.assert_array_equal(after, before)

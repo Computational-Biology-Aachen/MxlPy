@@ -365,10 +365,11 @@ class LeastSquaresMinimizer(AbstractMinimizer):
         Maximal number of residual evaluations, None uses the scipy default
     backend
         `scipy` or `native`, which runs `lm` with the model and its forward
-        sensitivities entirely in compiled code (needs `mxlpy[native]`'s
-        llvm backend, falls back to scipy otherwise). It integrates with the
-        method and tolerances of the runner's `Native` integrator, or
-        Native's defaults
+        sensitivities entirely in compiled code, on Native's llvm
+        (`mxlpy[native]`) or wasm (`mxlpy[native-wasm]`) backend, falling
+        back to scipy without either. It integrates with the method,
+        tolerances and backend of the runner's `Native` integrator, or
+        Native's defaults (llvm if it works, else wasm)
 
     Examples
     --------
