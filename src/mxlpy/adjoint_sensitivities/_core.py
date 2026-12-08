@@ -16,7 +16,6 @@ import pandas as pd
 
 from mxlpy import forward_sensitivities
 from mxlpy._computed_names import _assigned_parameters, _computed_from
-from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import _discrete, _native
 from mxlpy.forward_sensitivities._core import (
     _chain_factors,
@@ -1063,8 +1062,7 @@ def uses_adjoint(
     Always with `Native`, which runs discrete adjoints in compiled code (and
     can't integrate forward sensitivities, so these would fall back to finite
     differences). Otherwise from `ADJOINT_THRESHOLD` variables x parameters /
-    initial values on, and for protocols (whose alternative is finite
-    differences, 2 simulations per parameter) from
+    initial values on, and for protocols (whose adjoints run per step) from
     `PROTOCOL_ADJOINT_THRESHOLD` parameters / initial values on. Never for
     models with events.
     """
@@ -1086,8 +1084,10 @@ def _candidates(
     protocol: bool,
 ) -> list[_Method]:
     """Methods to try in order; only the last one's errors propagate."""
-    fallback: _Method = "finite_difference" if protocol else "forward"
     events = bool(getattr(model, "_events", None))
+    # protocols: forward sensitivities over their ops (#288 Phase 2c), but
+    # not through events
+    fallback: _Method = "finite_difference" if protocol and events else "forward"
     discrete = _discrete.supports(integrator)
     if method in ("adjoint", "discrete_adjoint", "continuous_adjoint") and events:
         msg = "Adjoint sensitivities aren't supported for models with events"
@@ -1106,8 +1106,8 @@ def _candidates(
     if method == "adjoint":
         return adjoints
     if method == "forward":
-        if protocol:
-            msg = "Forward sensitivities don't support protocols, use adjoint or finite_difference"
+        if protocol and events:
+            msg = "Forward sensitivities of protocols don't support events, use finite_difference"
             raise ValueError(msg)
         return ["forward"]
     if method == "finite_difference":
@@ -1237,9 +1237,13 @@ def protocol_time_course_pullback(
     integrator
         Integrator, as for `time_course_pullback`
     method
-        As for `time_course_pullback`, except that forward sensitivities don't
-        support protocols: `auto` uses adjoints where they are cheaper (see
-        `uses_adjoint`) and finite differences otherwise
+        As for `time_course_pullback`: `auto` uses adjoints where they are
+        cheaper (see `uses_adjoint`) and forward sensitivities otherwise, or
+        finite differences for models with events. Native parameter-step
+        protocols use the segmented compiled adjoints; otherwise adjoints and
+        forward sensitivities run over the protocol's ops, a fresh IVP per
+        step (#288 Phase 2c), whose gradient is that of this split
+        computation
     displacement
         Relative step of the finite differences. Models with switches
         narrower than the step need a smaller one, see
@@ -1322,8 +1326,27 @@ def _time_course_pullback(
             # Only a requested forward method raises instead of falling back
             # to finite differences
             forward_method="forward" if method == "forward" else "auto",
+            lowered=protocol is not None
+            and not _native_fast_path(model, protocol, integrator),
         ),
     )
+
+
+@dataclass(frozen=True)
+class _Integrating:
+    """The integrator of a runner, for `_conditions.protocol_sensitivities`."""
+
+    integrator: IntegratorType
+
+
+def _native_fast_path(
+    model: DynamicModel, protocol: pd.DataFrame, integrator: IntegratorType
+) -> bool:
+    from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
+        _native_fast_path as fast,
+    )
+
+    return fast(model, protocol, integrator)
 
 
 def _first_pullback(
@@ -1392,25 +1415,22 @@ def _build(
 ) -> Result[Pullback]:
     if lowered and protocol is not None and method in _ADJOINTS:
         # #288 Phase 2c: protocols lower onto the op tree for the generic
-        # adjoint; `_time_course_pullback` passes `lowered=not
-        # _native_fast_path(...)`, so Native parameter-step protocols keep the
-        # segmented discrete adjoint below until the Phase-1 C executor
+        # adjoint; Native parameter-step protocols keep the segmented
+        # adjoints below until the Phase-1 C executor
         from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
             _protocol_tree_pullback,
         )
 
-        todo(
-            294,
-            _protocol_tree_pullback(
-                model,
-                protocol,
-                times,
-                wrt,
-                columns=columns,
-                y0=y0,
-                integrator=integrator,
-                method=method,
-            ),
+        return _protocol_tree_pullback(
+            model,
+            protocol,
+            times,
+            wrt,
+            columns=columns,
+            y0=y0,
+            integrator=integrator,
+            method=method,
+            displacement=displacement,
         )
     if method == "discrete_adjoint":
         return _discrete_pullback(
@@ -1434,7 +1454,16 @@ def _build(
             integrator=integrator,
             displacement=displacement,
         )
-    if protocol is not None:
+    if protocol is not None and method == "forward":
+        # forward sensitivities over the protocol's ops (#288 Phase 2c)
+        from mxlpy.analysis._conditions import (  # noqa: PLC0415
+            protocol_sensitivities,
+        )
+
+        res = protocol_sensitivities(
+            model, protocol, times, wrt, _Integrating(integrator), y0=y0
+        )
+    elif protocol is not None:
         res = _protocol_finite_difference(
             model,
             protocol,

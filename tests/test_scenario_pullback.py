@@ -294,3 +294,30 @@ def test_time_dependent_model_falls_back_to_finite_differences(
         m, {"tc": tc}, {"tc": None}, ["k_in", "w"], integrator=SCIPY, method="adjoint"
     ).unwrap_or_err()
     assert pb.method == "continuous_adjoint"
+
+
+def test_protocol_ops_split_points_by_step() -> None:
+    from mxlpy.analysis._ops import IntegrateTo, SetValues, protocol_ops  # noqa: PLC0415
+
+    # step ends, with a zero-length step at 1.0
+    protocol = pd.DataFrame(
+        {"s_in": [2.0, 9.0, 0.5, 1.0]},
+        index=pd.to_timedelta([1.0, 1.0, 3.0, 4.0], unit="s"),
+    )
+    ops = protocol_ops(protocol, np.array([0.0, 1.0, 2.0]))
+    # zero-length and later steps are left out; a point on a step's end is that step's
+    assert ops == [
+        SetValues(parameters={"s_in": 2.0}),
+        IntegrateTo(1.0, t_eval=(0.0, 1.0)),
+        SetValues(parameters={"s_in": 0.5}),
+        IntegrateTo(3.0, t_eval=(2.0, 3.0)),
+    ]
+
+
+def test_native_fast_path_only_for_parameter_steps() -> None:
+    from mxlpy import make_protocol  # noqa: PLC0415
+    from mxlpy.adjoint_sensitivities._tree import _native_fast_path  # noqa: PLC0415
+
+    protocol = make_protocol([(1.0, {"s_in": 2.0})])
+    assert _native_fast_path(_model(), protocol, NATIVE)
+    assert not _native_fast_path(_model(), protocol, SCIPY)

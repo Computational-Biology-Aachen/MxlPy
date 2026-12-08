@@ -34,7 +34,7 @@ from mxlpy.symbolic.jacobian import (
     compile_vjp,
     constant_values,
 )
-from mxlpy.types import Derived, InitialAssignment
+from mxlpy.types import DerivativeMethod, Derived, InitialAssignment
 
 T = [0.5, 1.0, 2.0, 4.0]
 RTOL = 1e-5
@@ -866,27 +866,61 @@ def test_protocol_matches_finite_differences(compiled: bool) -> None:  # noqa: F
 def test_protocol_invalid_inputs() -> None:
     model = _with_input()
     w = _cotangents(["x"], _PROTOCOL_TIMES)
-    with pytest.raises(ValueError, match="Forward"):
-        adjoint_sensitivities.protocol_time_course(
-            model, _PROTOCOL, w, ["k1"], method="forward"
-        )
     with pytest.raises(ValueError, match="protocol sets"):
         adjoint_sensitivities.protocol_time_course(model, _PROTOCOL, w, ["u"])
 
 
+def _protocol_fd(model: KineticModelBuilder, w: pd.DataFrame, wrt: list[str]) -> Any:
+    tight = functools.partial(Scipy, rtol=1e-12, atol=1e-14, method="LSODA")
+    return adjoint_sensitivities.protocol_time_course(
+        model, _PROTOCOL, w, wrt, method="finite_difference", integrator=tight
+    ).unwrap_or_err()
+
+
+@pytest.mark.parametrize("method", ["forward", "adjoint"])
+def test_protocol_over_its_ops_matches_finite_differences(method: str) -> None:
+    """Forward sensitivities and the generic adjoint run over the protocol's ops (#294)."""
+    model = _with_input()
+    w = _cotangents(["x", "y", "v1"], _PROTOCOL_TIMES)
+    wrt = ["k1", "k2", "x"]
+    tight = functools.partial(Scipy, rtol=1e-11, atol=1e-13)
+    res = adjoint_sensitivities.protocol_time_course(
+        model,
+        _PROTOCOL,
+        w,
+        wrt,
+        method=cast("DerivativeMethod", method),
+        integrator=tight,
+    ).unwrap_or_err()
+    assert res.method == ("forward" if method == "forward" else "continuous_adjoint")
+    assert list(res.simulated.index) == _PROTOCOL_TIMES[:-1]
+    fd = _protocol_fd(model, w, wrt)
+    np.testing.assert_allclose(res.gradient, fd.gradient, rtol=1e-5)
+
+
 def test_protocol_assignments_depending_on_it() -> None:
+    """Per-op pullbacks take each step's initial assignments (#294)."""
     model = _with_input().add_parameter(
         "k3", InitialAssignment(fn=fns.mul, args=["u", "k1"])
     )
-    w = _cotangents(["x"], _PROTOCOL_TIMES)
-    with pytest.raises(ValueError, match="depend on the protocol"):
-        adjoint_sensitivities.protocol_time_course(
-            model, _PROTOCOL, w, ["k1"], method="adjoint"
-        )
-    res = adjoint_sensitivities.protocol_time_course(
-        model, _PROTOCOL, w, ["k1", "k2", "x"]
-    ).unwrap_or_err()
-    assert res.method == "finite_difference"
+    model.add_reaction(
+        "v3", fns.mass_action_1s, args=["k3", "y"], stoichiometry={"y": -1}
+    )
+    w = _cotangents(["x", "y"], _PROTOCOL_TIMES)
+    wrt = ["k1", "k2", "x"]
+    tight = functools.partial(Scipy, rtol=1e-11, atol=1e-13)
+    fd = _protocol_fd(model, w, wrt)
+    methods: tuple[DerivativeMethod, ...] = ("adjoint", "forward")
+    for method in methods:
+        res = adjoint_sensitivities.protocol_time_course(
+            model,
+            _PROTOCOL,
+            w,
+            wrt,
+            method=method,
+            integrator=tight,
+        ).unwrap_or_err()
+        np.testing.assert_allclose(res.gradient, fd.gradient, rtol=1e-5, err_msg=method)
 
 
 def test_protocol_auto_threshold() -> None:
@@ -1037,19 +1071,6 @@ def test_protocol_finite_difference_fallbacks_warn_once(
     monkeypatch.setattr(forward_core, "_WARNED", set())
     w = _cotangents(["x"], _PROTOCOL_TIMES)
     wrt = ["k1", "k2", "x"]
-    # adjoints fail on assignments depending on the protocol
-    model = _with_input().add_parameter(
-        "k3", InitialAssignment(fn=fns.mul, args=["u", "k1"])
-    )
-    with caplog.at_level(logging.WARNING):
-        for _ in range(2):
-            res = adjoint_sensitivities.protocol_time_course(
-                model, _PROTOCOL, w, wrt
-            ).unwrap_or_err()
-            assert res.method == "finite_difference"
-    assert [r.getMessage() for r in caplog.records] == [
-        "Using finite-difference sensitivities, as the continuous_adjoint method failed"
-    ]
     caplog.clear()
     # auto would use adjoints for this many parameters, if not for the event
     events = _with_input().add_event(
@@ -1068,16 +1089,14 @@ def test_protocol_finite_difference_fallbacks_warn_once(
         "Using finite-difference sensitivities, as the model has events"
     ]
     caplog.clear()
-    # a runner asked for forward sensitivities can't use them for protocols
+    # a runner asked for forward sensitivities runs them over the protocol's ops
     runner = KineticRunner(derivatives="forward")
     with caplog.at_level(logging.WARNING):
         res = runner.protocol_time_course_pullback(
             _with_input(), _PROTOCOL, _PROTOCOL_TIMES, ["k1"], columns=["x"]
         ).unwrap_or_err()
-    assert res.method == "finite_difference"
-    assert [r.getMessage() for r in caplog.records] == [
-        "Using finite-difference sensitivities, as forward sensitivities don't support protocols"
-    ]
+    assert res.method == "forward"
+    assert not caplog.records
 
 
 def test_compiled_continuous_pullback_keeps_its_parameter_values() -> None:
@@ -1096,8 +1115,8 @@ def test_compiled_continuous_pullback_keeps_its_parameter_values() -> None:
     after = pullback(cotangents).unwrap_or_err().gradient
     # d/dk sum 2 e^{-kt} = -sum 2 t e^{-kt}
     exact = -sum(2 * t * np.exp(-0.7 * t) for t in times)
-    assert abs(after["k"] - before["k"]) <= 1e-12 * abs(exact)
-    assert abs(before["k"] - exact) <= 1e-5 * abs(exact)
+    assert abs(cast(float, after["k"]) - cast(float, before["k"])) <= 1e-12 * abs(exact)
+    assert abs(cast(float, before["k"]) - exact) <= 1e-5 * abs(exact)
     assert m.get_parameter_values()["k"] == 3.0
 
 
@@ -1116,4 +1135,4 @@ def test_continuous_adjoint_with_a_node_next_to_a_time_point() -> None:
     ).unwrap_or_err()
     out = pullback(pd.DataFrame({"x": [1.0, 1.0]}, index=times)).unwrap_or_err()
     exact = -sum(2 * t * np.exp(-0.7 * t) for t in times)
-    assert abs(out.gradient["k"] - exact) <= 1e-5 * abs(exact)
+    assert abs(cast(float, out.gradient["k"]) - exact) <= 1e-5 * abs(exact)

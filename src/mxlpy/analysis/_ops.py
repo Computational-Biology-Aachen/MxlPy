@@ -220,7 +220,9 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
     (CVODES / AMICI / D2D reinitialise at known switch times as well), so
     derivatives are those of that split computation. A time point on a
     step's end belongs to that step (left limit), as in `Simulator` and
-    `adjoint_sensitivities._core._segments`; zero-length steps are left out.
+    `adjoint_sensitivities._core._segments`; zero-length steps and steps
+    after the last time point are left out, and the first step outputs
+    t = 0 if it is a time point.
     `Simulator.simulate_protocol_time_course` itself is unchanged. The Native
     segmented discrete adjoint (`_discrete.forward(segments=...)`) stays a
     recognised fast path for pure parameter-step protocols
@@ -231,8 +233,25 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
 
     protocol = _normalise_protocol_index(protocol)
     ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
-    grid = np.union1d(ends, np.asarray(time_points, dtype=float))
-    todo(294, grid, protocol)
+    times = np.asarray(time_points, dtype=float)
+    grid = np.union1d(ends, times)
+    last = float(times.max()) if len(times) else float(ends[-1])
+    ops: list[Op] = []
+    t_start = 0.0
+    for t_end, (_, row) in zip(ends, protocol.iterrows(), strict=True):
+        if t_end <= t_start:
+            continue
+        if t_start >= last:
+            # later steps don't change any output
+            break
+        after = grid >= t_start if t_start == 0 else grid > t_start
+        points = grid[after & (grid <= t_end)]
+        ops += [
+            SetValues(parameters={str(k): float(v) for k, v in row.items()}),
+            IntegrateTo(float(t_end), t_eval=tuple(float(t) for t in points)),
+        ]
+        t_start = float(t_end)
+    return ops
 
 
 def _protocol_ops(sim: Node) -> tuple[list[Op], tuple[float, ...] | None]:
@@ -610,6 +629,12 @@ class ForwardCarrier:
             )
             self.setup = replace(self.setup, chain=chain)
             s = s0
+        elif op.parameters and self._moves_assignments(model, op):
+            # initial assignments of parameters read the values set
+            _, chain, _ = _chain_factors(
+                model, self.wrt, y0_from_model=False, displacement=1e-3
+            )
+            self.setup = replace(self.setup, chain=chain)
         if s is not None and op.variables:
             ids = Ids.of(model)
             names = self.setup.var_names
@@ -622,6 +647,15 @@ class ForwardCarrier:
             for i, row in rows.items():
                 s[i] = row
         self.s = s
+
+    @staticmethod
+    def _moves_assignments(model: DynamicModel, op: SetValues) -> bool:
+        """Whether the op sets a parameter an initial assignment is computed from."""
+        from mxlpy._computed_names import _computed_from  # noqa: PLC0415
+
+        ids = Ids.of(model)
+        names = {ids.name(k) for k in op.parameters}
+        return any(names & set(v) for v in _computed_from(model).values())
 
     def _row(self, value: Value, before: Checkpoint, s: Array, ids: Ids) -> Array:
         """D (a scenario value) / d (wrt), through the state's sensitivities `s`."""

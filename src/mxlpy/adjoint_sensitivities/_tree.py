@@ -28,12 +28,11 @@ executor (#278 / #280); the per-op VJPs map 1:1 onto its ops. No JAX executor.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
 
-from mxlpy._planned import todo
 from mxlpy.adjoint_sensitivities import _discrete
 from mxlpy.adjoint_sensitivities._core import (
     AdjointSensitivities,
@@ -561,6 +560,8 @@ class ScenarioPullback:
         for v in vjps[1:]:
             total = total + v
         gradient = total.theta.reindex(self.wrt).fillna(0.0).astype(float)
+        # initial values of roots without an `initialise` (given y0)
+        gradient = gradient.add(total.lam.reindex(self.wrt).fillna(0.0), fill_value=0.0)
         return Result(
             AdjointSensitivities(
                 simulated=simulated,
@@ -602,7 +603,8 @@ def _native_fast_path(
     with a Native integrator: `_discrete.forward(segments=...)`, one C call,
     one tape. Deleted once the Phase-1 C executor runs the op tree.
     """
-    todo(294, _discrete.supports(integrator), protocol.columns, model)
+    parameters = set(model.get_parameter_names())
+    return _discrete.supports(integrator) and set(protocol.columns) <= parameters
 
 
 def _protocol_tree_pullback(
@@ -615,17 +617,68 @@ def _protocol_tree_pullback(
     y0: dict[str, float] | None,
     integrator: IntegratorType,
     method: DerivativeMethod,
+    displacement: float = 1e-3,
 ) -> Result[Pullback]:
     """Generic adjoint of a protocol time course over its lowered ops (#288 Phase 2c).
 
-    `_ops.protocol_ops` + `AdjointRecorder` + `_tree_pullback`; the
-    protocol-path finite differences (`_core._protocol_finite_difference`)
-    stay only for models with events.
+    `_ops.protocol_ops` + `AdjointRecorder` + `_tree_pullback`, on `model`
+    itself (its parameter values are restored); the protocol-path finite
+    differences (`_core._protocol_finite_difference`) stay only for models
+    with events. Every step is a fresh IVP from the previous step's end, so
+    the gradient is that of this split computation. Raises `TimeDependent`
+    for models reading time (their steps don't start at t = 0), which
+    `_first_pullback` hands to the next method.
     """
-    from mxlpy.analysis._ops import protocol_ops  # noqa: PLC0415
+    from mxlpy.analysis._ops import (  # noqa: PLC0415
+        AdjointRecorder,
+        Emit,
+        Executor,
+        Restart,
+        ScenarioFailed,
+        SetValues,
+        TreeNode,
+        protocol_ops,
+    )
+    from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
 
-    ops = protocol_ops(protocol, np.asarray(time_points, dtype=float))
-    todo(294, ops, model, wrt, columns, y0, integrator, method)
+    times = np.asarray(time_points, dtype=float)
+    columns = list(model.get_variable_names()) if columns is None else list(columns)
+    head = [SetValues(initialise=True)] if y0 is None else []
+    node = TreeNode(
+        Scenario(name="protocol"),
+        [
+            *head,
+            Restart(),
+            *protocol_ops(protocol, times),
+            Emit("protocol", tuple(float(t) for t in times)),
+        ],
+    )
+    recorder = AdjointRecorder(
+        wrt=list(wrt),
+        method="continuous_adjoint" if method == "continuous_adjoint" else method,
+        columns=columns,
+        displacement=displacement,
+    )
+    executor = Executor(model, lambda _: integrator, carrier=recorder, in_place=True)
+    restore = dict(model.get_parameter_values())
+    start = executor.initial()
+    if y0 is not None:
+        start = replace(start, variables={**start.variables, **y0})
+    try:
+        executor.run(node, start, None, record=True)
+    except ScenarioFailed as e:
+        return Result(e.cause if isinstance(e.cause, Exception) else e)
+    finally:
+        current = model.get_parameter_values()
+        model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
+    tree = _RecordedTree(node, list(recorder.records))
+    pullback = ScenarioPullback(
+        simulated={"protocol": _node_values(tree, columns)},
+        wrt=list(wrt),
+        method=cast("_Method", method),
+        _trees=[tree],
+    )
+    return Result(pullback.leaf("protocol"))
 
 
 def _retimed_scenarios(

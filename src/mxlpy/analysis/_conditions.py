@@ -461,24 +461,51 @@ def protocol_sensitivities(
     times: Array,
     wrt: list[str],
     runner: Any,
+    *,
+    y0: dict[str, float] | None = None,
 ) -> Result[ForwardSensitivities]:
     """Forward sensitivities of a protocol time course over the op tree (#288 Phase 2c).
 
     The protocol lowers to `SetValues` + `IntegrateTo` per step
     (`_ops.protocol_ops`, a fresh IVP per step) and runs with a
-    `ForwardCarrier`. Lifts "protocol fits don't support forward
+    `ForwardCarrier` on `model` itself (its parameter values are restored),
+    from `y0` or the model's initial values (then differentiating their
+    initial assignments). Values and sensitivities are at `times` (those
+    within the protocol). Lifts "protocol fits don't support forward
     sensitivities yet" (`fit._gradient.GradientResidual._forward_problem`).
     Raises for models with events (fits then use finite differences).
     """
+    if getattr(model, "_events", None):
+        msg = "the model has events"
+        raise ValueError(msg)
+    times = np.asarray(times, dtype=float)
     ops = protocol_ops(protocol, times)
     setup = _setup(
-        model, list(wrt), _output_names(model), y0_from_model=True, displacement=1e-3
+        model,
+        list(wrt),
+        _output_names(model),
+        y0_from_model=y0 is None,
+        displacement=1e-3,
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt))
     integrator = getattr(runner, "integrator", None) or DefaultIntegrator
-    node = TreeNode(Scenario(name="protocol"), [Restart(), *ops, Emit("protocol")])
-    executor = Executor(model, lambda _: integrator, carrier=carrier)
-    todo(294, executor.execute([node]), carrier.recorded)
+    node = TreeNode(
+        Scenario(name="protocol"),
+        [Restart(), *ops, Emit("protocol", tuple(float(t) for t in times))],
+    )
+    executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
+    start = executor.initial()
+    if y0 is not None:
+        start = replace(start, variables={**start.variables, **y0})
+    restore = dict(model.get_parameter_values())
+    try:
+        executor.run(node, start, None, record=True)
+    except ScenarioFailed as e:
+        return Result(_failure(e))
+    finally:
+        current = model.get_parameter_values()
+        model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
+    return Result(carrier.recorded[-1])
 
 
 def _runner_steady_state(runner: Any) -> dict[str, Any]:
