@@ -1078,3 +1078,24 @@ def test_protocol_finite_difference_fallbacks_warn_once(
     assert [r.getMessage() for r in caplog.records] == [
         "Using finite-difference sensitivities, as forward sensitivities don't support protocols"
     ]
+
+
+def test_compiled_continuous_pullback_keeps_its_parameter_values() -> None:
+    """Calling a pullback after the model changed still differentiates its own solve."""
+    m = KineticModelBuilder()
+    m.add_parameters({"k": 0.7})
+    m.add_variables({"x": 2.0})
+    m.add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
+    times = [1.0, 2.0]
+    pullback = adjoint_sensitivities.time_course_pullback(
+        m, times, ["k"], integrator=_native(), method="continuous_adjoint"
+    ).unwrap_or_err()
+    cotangents = pd.DataFrame({"x": [1.0, 1.0]}, index=times)
+    before = pullback(cotangents).unwrap_or_err().gradient
+    m.update_parameter("k", 3.0)
+    after = pullback(cotangents).unwrap_or_err().gradient
+    # d/dk sum 2 e^{-kt} = -sum 2 t e^{-kt}
+    exact = -sum(2 * t * np.exp(-0.7 * t) for t in times)
+    assert abs(after["k"] - before["k"]) <= 1e-12 * abs(exact)
+    assert abs(before["k"] - exact) <= 1e-5 * abs(exact)
+    assert m.get_parameter_values()["k"] == 3.0

@@ -754,16 +754,22 @@ def _compiled_continuous(
     solves once for the simulated values and again per call.
     """
     var_names = model.get_variable_names()
+    # Every call solves forwards again: with the values of now, not of the
+    # model when it is called (e.g. after a fit changed them)
+    frozen = dict(model.get_addressable_values())
 
     def run(cotangents: pd.DataFrame) -> tuple[Array, Array, Array] | Exception:
-        return _native.vjp(
-            model,
-            cotangents,
-            compiled_wrt,
-            x0=x0,
-            integrator=integrator,
-            protocol=protocol,
-        )
+        current = model.get_addressable_values()
+        changed = {k: v for k, v in frozen.items() if current.get(k) != v}
+        with _overridden(model, changed):
+            return _native.vjp(
+                model,
+                cotangents,
+                compiled_wrt,
+                x0=x0,
+                integrator=integrator,
+                protocol=protocol,
+            )
 
     first = run(pd.DataFrame(0.0, index=times, columns=columns))
     if isinstance(first, Exception):
