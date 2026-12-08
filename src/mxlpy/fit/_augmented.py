@@ -448,10 +448,13 @@ def _check_scenario_part(
 ) -> None:
     """Raise if a data set's scenario sets or edits what the fits fit.
 
-    Its chain may not set, edit or compute parameter values from the fitted
-    names (`p0`, weights, condition-specific names), and, with `fit_h0`, not
-    set or edit the hidden states whose h(0) is fitted. Root edits that
-    can't be applied (e.g. clamping a block input) raise too.
+    The rule of the other scenario fits (`check_condition` with
+    `differentiable`, #294): parameter values may be expressions over the
+    fitted names (`p0`, weights, condition-specific names), whose derivatives
+    follow by the chain rule; setting a fitted name to a value that doesn't
+    depend on fitted names, or editing one, raises. With `fit_h0` it may not
+    set or edit the hidden states whose h(0) is fitted. Root edits that can't
+    be applied (e.g. clamping a block input) raise too.
     """
     scenario = cast("Scenario", condition.scenario)
     root = scenario.chain()[0]
@@ -464,7 +467,7 @@ def _check_scenario_part(
     local = dict(condition.local or {})
     own = {k for k in fitted if k in names and k not in local}
     own |= {k for k, v in local.items() if v in fitted}
-    _conditions.check_condition(name, scenario, edited, own)
+    _conditions.check_condition(name, scenario, edited, own, differentiable=True)
     if fit_h0:
         _conditions.check_hidden_states(name, scenario, edited, hidden)
 

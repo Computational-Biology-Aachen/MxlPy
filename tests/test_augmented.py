@@ -500,12 +500,82 @@ def test_scenario_setting_a_fitted_parameter_raises(
         raise AssertionError  # the check runs first
 
     monkeypatch.setattr("mxlpy.fit._augmented._scale_blocks", no_scaling)
-    with pytest.raises(ValueError, match="fitted names \\['k'\\]"):
+    # a constant keeps the fitted k dead: still rejected under the relaxed rule
+    with pytest.raises(
+        ValueError, match=r"fitted names \['k'\] to values that don.t depend"
+    ):
         fit.augmented_time_course(
             _augmented_model(),
             data={"d": fit.Condition(_scenario_data(s, T[::2]), scenario=s)},
             p0={"k": 1.0},
         )
+
+
+_SCALED_K = {
+    "type": "Mul",
+    "children": [{"type": "Num", "value": 2}, {"type": "Name", "value": "param.k"}],
+}
+
+
+def test_scenario_expression_over_a_fitted_name_is_differentiated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scenario setting k = 2 param.k, with a condition-specific k and fitted h(0).
+
+    The Jacobian of the residual object the augmented fit builds (its joint
+    stage: `_settings_for` with the scenario, Python executor) against central
+    differences of its residuals, at weights and values away from the start.
+    """
+    import mxlpy.fit._augmented as aug  # noqa: PLC0415
+
+    [a] = analysis.from_file(
+        _analysis(
+            scaled={
+                "parameters": {"k": _SCALED_K},
+                "simulate": {"kind": "timeCourse", "tEval": list(T[::2])},
+            }
+        )
+    )
+    s = a.scenarios["scaled"]
+    captured: list[Any] = []
+    minimize = aug._minimize_joint  # pyright: ignore[reportPrivateImportUsage]
+
+    def capturing(residual: Any, **kwargs: Any) -> Any:
+        captured.append((residual, kwargs["p0"]))
+        return minimize(residual, **kwargs)
+
+    monkeypatch.setattr(aug, "_minimize_joint", capturing)
+    data = _scenario_data(s, T[::2])
+    fit.augmented_time_course(
+        _augmented_model(),
+        data={
+            "plain": fit.Condition(_data().iloc[::2], noise=SIGMA),
+            "d": fit.Condition(data, scenario=s, local={"k": "k_d"}, noise=SIGMA),
+        },
+        p0={"k": 1.0, "k_d": 0.8},
+        fit_h0=True,
+        minimizer=fit.FixedNMinimizer(n_steps=1),
+    ).unwrap_or_err()
+    joint, start = captured[-1]  # the joint stage: p0, weights, h(0) and k_d
+    rng = np.random.default_rng(3)
+    point = {
+        k: (0.6 if k == "k" else 1.3 if k == "k_d" else rng.normal(0.0, 0.3))
+        for k in start
+    }
+    assert {"k", "k_d"} <= set(point)
+    assert any(k.startswith("aug_h0") for k in point), list(point)
+    jac = np.asarray(joint.jacobian(point), dtype=float)
+    fd = np.zeros_like(jac)
+    for j, k in enumerate(point):
+        h = 1e-6 * max(1.0, abs(point[k]))
+        up = np.asarray(joint.residuals(point | {k: point[k] + h}), dtype=float)
+        down = np.asarray(joint.residuals(point | {k: point[k] - h}), dtype=float)
+        fd[:, j] = (up - down) / (2 * h)
+    # max |J - fd| / max |fd|, per column (k_d only enters through 2 k_d)
+    for j, k in enumerate(point):
+        scale = np.abs(fd[:, j]).max()
+        assert scale > 0, k
+        assert np.abs(jac[:, j] - fd[:, j]).max() / scale < 1e-5, k
 
 
 def test_h0_group_names_must_be_unique() -> None:
