@@ -270,11 +270,22 @@ def check_condition(
     _check_overlap(who, s, model, fitted, what="the fitted names {}", reads=True)
 
 
-def _constant_sets(s: Scenario) -> set[str]:
-    """Ids the chain sets to a constant: a number or an expression reading no names."""
-    return {
-        k for k, v, _ in _sets(s) if isinstance(v, (int, float)) or not _expr.names(v)
-    }
+def _constant_sets(s: Scenario, fitted: set[str]) -> set[str]:
+    """Ids the chain sets independently of the fitted ids `fitted`.
+
+    A number, or an expression reading neither a fitted parameter
+    (`param.<id>`) nor a variable (whose derivatives are carried).
+    """
+
+    def live(v: Value) -> bool:
+        if isinstance(v, (int, float)):
+            return False
+        return any(
+            not n.startswith("param.") or n.removeprefix("param.") in fitted
+            for n in _expr.names(v)
+        )
+
+    return {k for k, v, _ in _sets(s) if not live(v)}
 
 
 def _relaxed_overlap(
@@ -285,15 +296,19 @@ def _relaxed_overlap(
     Scenario / protocol-step parameter values and `SetValues` values may be
     expressions over fitted parameters (as PEtab v2 targetValue
     expressions); their derivatives follow by the chain rule through ∂g/∂θ
-    (`_model.value_gradient`). A CONSTANT set over a fitted name stays an
-    error (θ would be silently dead), as do edits of fitted names; a fitted
-    name set by an expression reading fitted names (e.g. a scaling
-    `k = 2·param.k`) stays live and is allowed.
+    (`_model.value_gradient`). A set of a fitted name that doesn't depend on
+    fitted names (a constant, or an expression reading neither fitted
+    parameters nor variables) stays an error (θ would be silently dead), as
+    do edits of fitted names; a fitted name set by an expression reading
+    fitted names (e.g. a scaling `k = 2·param.k`) stays live and is allowed.
     """
     ids = Ids.of(model)
     given = {ids.id(k) for k in fitted}
-    if both := sorted(given & {ids.id(k) for k in _constant_sets(s)}):
-        msg = f"{who}: its scenario sets the fitted names {both} to constants"
+    if both := sorted(given & {ids.id(k) for k in _constant_sets(s, given)}):
+        msg = (
+            f"{who}: its scenario sets the fitted names {both} to values that"
+            " don't depend on fitted names"
+        )
         raise ValueError(msg)
     if both := sorted(given & {ids.id(k) for k in _edit_names(s)}):
         msg = f"{who}: its scenario's edits change the fitted names {both}"
@@ -385,32 +400,31 @@ def _key(
     )
 
 
-def _snapshot(
-    carrier: DerivativeCarrier,
-) -> tuple[Array, dict[str, Array]] | None:
+def _snapshot(carrier: DerivativeCarrier) -> Any:
     """What a carrier hands on from a prefix besides the checkpoint.
 
     The chain rows by parameter, as conditions continuing from the prefix
-    compile their derivatives for their own set parameters too.
+    compile their derivatives for their own set parameters too, and the
+    output-time offset of moving step ends.
     """
     if isinstance(carrier, ForwardCarrier):
         assert carrier.s is not None  # noqa: S101
         setup = carrier.setup
-        return carrier.s, dict(zip(setup.compiled_wrt, setup.chain, strict=True))
+        rows = dict(zip(setup.compiled_wrt, setup.chain, strict=True))
+        return carrier.s, rows, carrier.branch_state()
     return None
 
 
-def _resume_from(
-    carrier: DerivativeCarrier, snapshot: tuple[Array, dict[str, Array]] | None
-) -> None:
+def _resume_from(carrier: DerivativeCarrier, snapshot: Any) -> None:
     if isinstance(carrier, ForwardCarrier) and snapshot is not None:
-        s, rows = snapshot
+        s, rows, state = snapshot
         setup = carrier.setup
         chain = np.array(
             [rows.get(k, np.zeros(len(carrier.wrt))) for k in setup.compiled_wrt]
         ).reshape(setup.chain.shape)
         carrier.s = s
         carrier.setup = replace(setup, chain=chain)
+        carrier.resume(state)
 
 
 def _execute_on_executor(
@@ -434,13 +448,15 @@ def _execute_on_executor(
     executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
     restore = dict(model.get_parameter_values())
     wrt = carrier.wrt if isinstance(carrier, ForwardCarrier) else None
-    # expression durations at the current values (#288 Phase 3b)
+    # expression durations at the current values (#288 Phase 3b); the cache
+    # keys the given prefix, as the key's model values determine the binding
+    given = scenario.chain()
     scenario = bind_durations({"": scenario}, model)[""]
     try:
         chain = scenario.chain()
         cp = executor.initial()
         if len(chain) > 1:
-            prefix = chain[-2]
+            prefix = given[-2]
             key = _key(
                 model,
                 prefix,
@@ -496,7 +512,7 @@ def protocol_sensitivities(
     protocol: pd.DataFrame,
     times: Array,
     wrt: list[str],
-    runner: Any,
+    integrator: IntegratorType | None,
     *,
     y0: dict[str, float] | None = None,
 ) -> Result[ForwardSensitivities]:
@@ -525,7 +541,7 @@ def protocol_sensitivities(
         also=[k for k in protocol.columns if k in model.get_parameter_names()],
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt))
-    integrator = getattr(runner, "integrator", None) or DefaultIntegrator
+    integrator = integrator or DefaultIntegrator
     node = TreeNode(
         Scenario(name="protocol"),
         [Restart(), *ops, Emit("protocol", tuple(float(t) for t in times))],

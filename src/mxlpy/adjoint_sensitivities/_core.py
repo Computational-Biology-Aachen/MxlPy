@@ -1328,13 +1328,6 @@ def _time_course_pullback(
     )
 
 
-@dataclass(frozen=True)
-class _Integrating:
-    """The integrator of a runner, for `_conditions.protocol_sensitivities`."""
-
-    integrator: IntegratorType
-
-
 def _native_fast_path(
     model: DynamicModel, protocol: pd.DataFrame, integrator: IntegratorType
 ) -> bool:
@@ -1456,9 +1449,7 @@ def _build(
             protocol_sensitivities,
         )
 
-        res = protocol_sensitivities(
-            model, protocol, times, wrt, _Integrating(integrator), y0=y0
-        )
+        res = protocol_sensitivities(model, protocol, times, wrt, integrator, y0=y0)
     elif protocol is not None:
         res = _protocol_finite_difference(
             model,

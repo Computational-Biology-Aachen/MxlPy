@@ -506,7 +506,10 @@ def test_constant_set_of_a_fitted_name_is_rejected() -> None:
     )["pinned"]
     cond = fit.Condition(_values(sc, TIMES), scenario=sc)
     problem = _problem({"c": cond}, dict(TRUE))
-    with pytest.raises(ValueError, match=r"sets the fitted names .* to constants"):
+    with pytest.raises(
+        ValueError,
+        match=r"sets the fitted names .* to values that don.t depend on fitted names",
+    ):
         problem.fit(problem.model, {}, dict(TRUE))
     # a fitted name set by an expression over itself stays live
     scaled = _with(
@@ -521,6 +524,25 @@ def test_constant_set_of_a_fitted_name_is_rejected() -> None:
     check_condition("c", scaled, _model(), set(TRUE), differentiable=True)
     with pytest.raises(ValueError, match="sets the fitted names"):
         check_condition("c", scaled, _model(), set(TRUE))
+    # ... but not by one reading only names that aren't fitted
+    over_k_in = _with(
+        over_k_in={
+            "from": "dark",
+            "parameters": {
+                "k_out": {
+                    "type": "Mul",
+                    "children": [
+                        {"type": "Num", "value": 0.5},
+                        {"type": "Name", "value": "param.k_in"},
+                    ],
+                }
+            },
+            "simulate": {"kind": "timeCourse", "tEval": list(TIMES)},
+        }
+    )["over_k_in"]
+    check_condition("c", over_k_in, _model(), set(TRUE), differentiable=True)
+    with pytest.raises(ValueError, match="sets the fitted names"):
+        check_condition("c", over_k_in, _model(), {"k_out"}, differentiable=True)
 
 
 @pytest.mark.parametrize(

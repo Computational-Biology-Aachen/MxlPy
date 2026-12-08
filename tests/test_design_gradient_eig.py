@@ -617,3 +617,22 @@ def test_train_policy_checks_inputs() -> None:
             n_contrastive=1,
             seed=0,
         )
+
+
+def test_stand_in_models_follow_the_base_models_values() -> None:
+    """A cached stand-in model of the same structure takes the base's values."""
+    from copy import deepcopy  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    base = _inflow()
+    protocol = pd.DataFrame(
+        {"kin": [1.0, 2.0]}, index=pd.to_timedelta([1.0, 3.0], unit="s")
+    )
+    candidate: Any = SimpleNamespace(protocol=protocol)
+    first = ge._with_stand_ins(base, candidate, ["kin[0]"])
+    other = deepcopy(base)
+    other.update_variables({"x": 7.0})
+    second = ge._with_stand_ins(other, candidate, ["kin[0]"])
+    assert second.get_initial_conditions()["x"] == 7.0
+    assert second.get_parameter_values()["_protocol_cell_kin_0"] == 1.0
+    assert first.get_initial_conditions()["x"] != 7.0

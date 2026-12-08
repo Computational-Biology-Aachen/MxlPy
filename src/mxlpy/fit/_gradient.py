@@ -649,7 +649,7 @@ class GradientResidual:
                     cast("pd.DataFrame", s.protocol),
                     _simulation_times(s.data.index),
                     wrt,
-                    runner,
+                    getattr(runner, "integrator", None),
                 )
             else:
                 res = runner.time_course_sensitivities(

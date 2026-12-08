@@ -668,6 +668,23 @@ class ForwardCarrier:
     _origin: Array | None = field(default=None, repr=False)
     _clock: Array | None = field(default=None, repr=False)
     _depth: int = field(default=0, repr=False)
+    # chain and chain rows remembered by `Push`, restored by `Pop`
+    _pushed: list[tuple[Array, dict[str, Array]]] = field(
+        default_factory=list, repr=False
+    )
+
+    def branch_state(self) -> tuple[dict[str, Array], Array | None]:
+        """What a `from` continuation inherits besides S and the chain.
+
+        The chain rows of the parameters set so far and the output-time
+        offset of moving step ends.
+        """
+        return dict(self._set_rows), self._origin
+
+    def resume(self, state: tuple[dict[str, Array], Array | None]) -> None:
+        """Continue from a `branch_state`."""
+        set_rows, self._origin = state
+        self._set_rows = dict(set_rows)
 
     def _moves(self, expr: Value | None, cp: Checkpoint, ids: Ids) -> Array | None:
         """D (a boundary on the run's clock) / d wrt, None if it doesn't move."""
@@ -855,8 +872,12 @@ class ForwardCarrier:
             self._segments = []
         elif isinstance(op, Push):
             self._depth += 1
+            self._pushed.append((self.setup.chain, dict(self._set_rows)))
         elif isinstance(op, Pop):
+            # the parameter values set in the `pre` run no longer apply
             self._depth -= 1
+            chain, self._set_rows = self._pushed.pop()
+            self.setup = replace(self.setup, chain=chain)
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """The run's `ForwardSensitivities` at `op.keep`, on the output clock."""
@@ -981,6 +1002,15 @@ class AdjointRecorder:
     _origin: dict[str, float] = field(default_factory=dict, repr=False)
     _clock: dict[str, float] = field(default_factory=dict, repr=False)
     _depth: int = field(default=0, repr=False)
+
+    def branch_state(self) -> tuple[dict[str, float], dict[str, float], int]:
+        """What a `from` continuation inherits (the output-time offset)."""
+        return dict(self._origin), dict(self._clock), self._depth
+
+    def resume(self, state: tuple[dict[str, float], dict[str, float], int]) -> None:
+        """Continue from a `branch_state` (a sibling's moves don't apply)."""
+        origin, clock, self._depth = state
+        self._origin, self._clock = dict(origin), dict(clock)
 
     def _parameters(self, model: DynamicModel) -> list[str]:
         free = model.get_parameter_values()

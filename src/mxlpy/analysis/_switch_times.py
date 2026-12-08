@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from mxlpy.analysis import _expr
 from mxlpy.analysis._model import Ids, evaluate_value
 
 if TYPE_CHECKING:
@@ -116,6 +117,18 @@ def _expression(step: Mapping[str, Any]) -> Value:
     return step.get("durationExpr", step["duration"])
 
 
+def _duration_reads(s: Scenario) -> set[str]:
+    """Parameter ids the expression durations of `s`'s own runs read."""
+    return {
+        n.removeprefix("param.")
+        for run in _runs(s)
+        if run.get("kind") == "protocol"
+        for step in run["steps"]
+        if isinstance(d := _expression(step), dict)
+        for n in _expr.names(d)
+    }
+
+
 def _bind_run(
     sim: Node | None, parameters: Callable[[], Mapping[str, float]], ids: Ids
 ) -> Any:
@@ -143,9 +156,13 @@ def bind_durations(
     Scenarios (and `from` prefixes) without expression durations are kept
     as they are, so their identity (the prefix cache's key) doesn't change.
     Bound steps keep the expression under `"durationExpr"`, so binding again
-    re-evaluates it. Durations read parameters only (`param.<id>`); the
+    re-evaluates it. Durations read parameters only (`param.<id>`), at the
+    model's values: a duration reading a parameter its scenario chain sets
+    raises (it would read the set value, but be bound before the run); the
     model's parameter values are only computed when some duration needs them.
     """
+    from mxlpy.analysis._conditions import _set_names  # noqa: PLC0415
+
     ids = Ids.of(model)
     parameters = functools.cache(lambda: dict(model.get_parameter_values()))
     memo: dict[int, Scenario] = {}
@@ -154,6 +171,12 @@ def bind_durations(
         if (done := memo.get(id(s))) is not None:
             return done
         parent = None if s.from_ is None else bind(s.from_)
+        if clash := sorted(_duration_reads(s) & {ids.id(k) for k in _set_names(s)}):
+            msg = (
+                f"Scenario {s.name!r}: its step durations read {clash}, which its"
+                " scenario sets; durations read the model's parameter values"
+            )
+            raise ValueError(msg)
         pre = tuple(_bind_run(p, parameters, ids) for p in s.pre)
         simulate = _bind_run(s.simulate, parameters, ids)
         stages = (

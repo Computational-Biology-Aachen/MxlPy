@@ -758,16 +758,31 @@ def _walk(
     reported: Mapping[int, str],
     records: list[OpRecord],
 ) -> list[_RecordedTree]:
+    from mxlpy.analysis._ops import AdjointRecorder  # noqa: PLC0415
+
+    carrier = executor.carrier
+    assert isinstance(carrier, AdjointRecorder)  # noqa: S101
+    fresh = carrier.branch_state()
+
     def walk(node: TreeNode, cp: Any) -> _RecordedTree:
         start = len(records)
         end = executor.run(node, cp, None, record=True)
         tree = _RecordedTree(
             node, records[start:], reported=reported.get(id(node.scenario))
         )
-        tree.children = [walk(child, end) for child in node.children]
+        state = carrier.branch_state()
+        children = []
+        for child in node.children:
+            carrier.resume(state)
+            children.append(walk(child, end))
+        tree.children = children
         return tree
 
-    return [walk(root, executor.initial()) for root in roots]
+    out = []
+    for root in roots:
+        carrier.resume(fresh)
+        out.append(walk(root, executor.initial()))
+    return out
 
 
 def _tree_values(
@@ -927,10 +942,12 @@ def scenario_pullback(
         Integrator, defaults to the default integrator. With `Native`, adjoints
         are discrete and run in compiled code
     method
-        `auto` = `uses_adjoint(model, len(wrt), integrator)` (Native →
-        discrete adjoint, else thresholds; LM / Jacobian fits keep forward
-        sensitivities); models with events use whole-tree finite differences
-        with a warning (once)
+        `auto` = `uses_adjoint(model, len(wrt), integrator, protocol=True)`
+        (Native → discrete adjoint, else from `PROTOCOL_ADJOINT_THRESHOLD`
+        parameters on, as the adjoint runs per op like a protocol's; fits
+        decide the same way, LM / Jacobian fits keep forward sensitivities);
+        models with events use whole-tree finite differences with a warning
+        (once)
     displacement
         Relative step of the finite differences of initial assignments
     tolerance
@@ -952,7 +969,7 @@ def scenario_pullback(
     candidates: Sequence[_Method] = (
         ["finite_difference"]
         if events and method == "auto"
-        else _candidates(method, model, len(wrt), integrator, protocol=False)
+        else _candidates(method, model, len(wrt), integrator, protocol=True)
     )
     if events and method == "auto":
         _warn_once("Using finite-difference sensitivities, as the model has events")

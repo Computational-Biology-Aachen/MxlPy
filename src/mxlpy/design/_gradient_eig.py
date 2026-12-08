@@ -445,7 +445,10 @@ def _stand_in_values(protocol: pd.DataFrame, names: list[str]) -> dict[str, floa
 
 # (structure, stand-ins) -> the model with the stand-in parameters, so the
 # per-sample copies of one candidate share their compiled derivatives
-_STAND_IN_MODELS: dict[tuple[str, tuple[str, ...]], DynamicModel] = {}
+# stand-in models by (structure, stand-in names, initial values), most
+# recently used last
+_STAND_IN_MODELS: dict[tuple[Any, ...], DynamicModel] = {}
+_STAND_IN_CACHE_SIZE = 8
 
 
 def _with_stand_ins(
@@ -458,11 +461,18 @@ def _with_stand_ins(
     `_tree_pullback`.
     """
     values = _stand_in_values(cast("pd.DataFrame", candidate.protocol), names)
-    key = (cast(Any, base)._structure.key, tuple(values))  # noqa: SLF001
-    if (model := _STAND_IN_MODELS.get(key)) is None:
+    # the same structure may come with other initial values
+    key = (
+        cast(Any, base)._structure.key,  # noqa: SLF001
+        tuple(values),
+        tuple(sorted(base.get_initial_conditions().items())),
+    )
+    if (model := _STAND_IN_MODELS.pop(key, None)) is None:
         model = deepcopy(base)
         model.add_parameters(values)
-        _STAND_IN_MODELS[key] = model
+        if len(_STAND_IN_MODELS) >= _STAND_IN_CACHE_SIZE:
+            del _STAND_IN_MODELS[next(iter(_STAND_IN_MODELS))]
+    _STAND_IN_MODELS[key] = model
     model.update_parameters({**base.get_parameter_values(), **values})
     return model
 

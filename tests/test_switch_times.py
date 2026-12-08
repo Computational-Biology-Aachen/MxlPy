@@ -272,3 +272,117 @@ def test_fitting_a_switch_time(derivatives: str) -> None:
     ref = np.array(fd)
     # max |g - fd| / max |fd|
     assert float(np.abs(grad - ref).max() / np.abs(ref).max()) < 1e-5, (grad, ref)
+
+
+@pytest.mark.parametrize("order", [["lead", "other"], ["other", "lead"]])
+def test_a_siblings_moving_end_doesnt_shift_a_branch(order: list[str]) -> None:
+    """The output offset of `lead`'s moving end applies to its children only."""
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "base": {
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}
+                        },
+                        "lead": {
+                            "from": "base",
+                            "simulate": {
+                                "kind": "protocol",
+                                "steps": [{"duration": 1, "set": {"s_in": 2.0}}],
+                            },
+                        },
+                        "other": {
+                            "from": "base",
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    sc = dict(a.scenarios)
+    _set_durations(sc["lead"], [T1])
+    chosen = {k: sc[k] for k in order}
+    times = {"other": [1.5, 2.0]}
+    grads = {}
+    for method in ("continuous_adjoint", "finite_difference"):
+        pb = adjoint_sensitivities.scenario_pullback(
+            _model(),
+            chosen,
+            times,
+            WRT,
+            columns=["x", "y"],
+            integrator=SCIPY,
+            method=method,
+        ).unwrap_or_err()
+        w = pb.simulated["other"] * 0 + 1.0
+        grads[method] = pb({"other": w}).unwrap_or_err().gradient
+    # max |g - fd| / max |fd|; t1 doesn't reach `other`
+    assert _rel(grads["continuous_adjoint"], grads["finite_difference"]) < 1e-5
+    assert abs(grads["continuous_adjoint"]["t1"]) < 1e-8
+
+
+def test_forward_sensitivities_after_a_pre_set_expression() -> None:
+    """A `pre` run's parameter sets (and their chain rows) end with it."""
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "c": {
+                            "pre": [
+                                {
+                                    "kind": "timeCourse",
+                                    "tEval": [0.0, 1.0],
+                                    "set": {
+                                        "s_in": {
+                                            "type": "Mul",
+                                            "children": [
+                                                {"type": "Num", "value": 2},
+                                                {"type": "Name", "value": "param.k_in"},
+                                            ],
+                                        }
+                                    },
+                                }
+                            ],
+                            "simulate": {"kind": "timeCourse", "tEval": [0.5, 1.5]},
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    sc = a.scenarios["c"]
+    t = np.array([0.5, 1.5])
+    runner = KineticRunner(integrator=SCIPY)
+    wrt = ["k_in", "k_out"]
+    sens = _conditions.sensitivities(_model(), sc, t, wrt, runner).unwrap_or_err()
+
+    def values(k: str, v: float) -> np.ndarray:
+        m = _model()
+        m.update_parameter(k, v)
+        sim = _conditions.simulate(m, sc, t, runner).unwrap_or_err()
+        return _at(sim.get_variables()[["x", "y"]], t)
+
+    base = _model().get_parameter_values()
+    for k in wrt:
+        h = 1e-5 * base[k]
+        fd = (values(k, base[k] + h) - values(k, base[k] - h)) / (2 * h)
+        s = _at(sens.derivatives[k][["x", "y"]], t)
+        # max |S - fd| / max |fd|
+        assert np.max(np.abs(s - fd)) / np.max(np.abs(fd)) < 1e-5
+
+
+def test_durations_reading_a_set_parameter_are_rejected() -> None:
+    """Durations read the model's values, not those its scenario sets."""
+    sc = _scenarios()
+    s = sc["steps"]
+    _set_durations(s, [T1, 2.0])
+    object.__setattr__(s, "parameters", {"t1": TWICE_T1})
+    with pytest.raises(ValueError, match=r"step durations read \['t1'\]"):
+        bind_durations({"steps": s}, _model())
