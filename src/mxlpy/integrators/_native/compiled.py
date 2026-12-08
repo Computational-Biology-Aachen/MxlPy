@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CHECK_RTOL",
     "CheckFailed",
+    "NativeBackendUnusable",
     "NativeUnsupported",
     "backend_module",
     "cached",
@@ -67,12 +68,25 @@ class CheckFailed(NativeUnsupported):
     at: Hashable = None
 
 
+class NativeBackendUnusable(ImportError):
+    """An explicitly named Native backend can't be used (see `native_options`).
+
+    Code falling back on errors (finite differences, scipy, another method)
+    re-raises it: the user named the backend, so silently running something
+    else would hide the problem.
+    """
+
+
 def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any]]:
     """Backend of a Native integrator and a getter of its other options.
 
+    The one resolver of Native's backend for compiled derivatives and fits.
     The getter returns the integrator's keyword argument, else Native's
-    default. Raises `NativeUnsupported` for other integrators and backends
-    that aren't installed.
+    default. "auto" takes Native's order (llvm, else wasm) and raises
+    `NativeUnsupported` (callers fall back) if none works, as for other
+    integrators. An explicitly named backend that can't be used raises
+    ImportError with the message of Native's constructor, like a simulation
+    with that integrator does, rather than silently running something else.
     """
     from mxlpy.forward_sensitivities._core import _unwrap  # noqa: PLC0415
     from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
@@ -87,12 +101,14 @@ def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any
         return kwargs.get(name, getattr(base, name))
 
     backend = str(get("backend"))
-    try:
-        backend = _pick_backend() if backend == "auto" else backend
-    except ImportError as e:
-        raise NativeUnsupported(str(e)) from e
+    if backend == "auto":
+        try:
+            return _pick_backend(), get
+        except ImportError as e:
+            raise NativeUnsupported(str(e)) from e
     if (reason := problem(backend)) is not None:
-        raise NativeUnsupported(reason)
+        msg = f"Native's {backend} backend can't be used: {reason}"
+        raise NativeBackendUnusable(msg)
     return backend, get
 
 

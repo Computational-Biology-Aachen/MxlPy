@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from mxlpy.plot import FigAx, FigAxs
     from mxlpy.types import Array, ArrayLike
 
+from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.types import AnyModel
 
 _LOGGER = logging.getLogger(__name__)
@@ -202,6 +203,8 @@ def _forward_response_coefficients(
                 model, time_points, to_scan
             )
         )
+    except NativeBackendUnusable:
+        raise  # the user named the backend: no silent fallback
     except Exception as e:  # noqa: BLE001
         _LOGGER.debug("Response coefficients by finite differences, as %s", e)
         return None

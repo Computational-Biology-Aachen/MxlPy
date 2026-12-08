@@ -99,3 +99,74 @@ def test_shipped_wasm_matches_abi() -> None:
     from mxlpy.integrators._native import wasm_backend  # noqa: PLC0415
 
     assert wasm_backend.abi_version() == backends.NATIVE_ABI
+
+
+def _kinetic_model() -> object:
+    from mxlpy import KineticModelBuilder, fns  # noqa: PLC0415
+
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k": 0.5})
+        .add_variables({"x": 2.0, "y": 0.0})
+        .add_reaction(
+            "v", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1, "y": 1}
+        )
+    )
+
+
+@pytest.fixture
+def broken_wasm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The derivative code sees wasm as unusable (simulations keep working)."""
+    real = backends.problem
+    monkeypatch.setattr(
+        backends, "problem", lambda b: "wasm is broken" if b == "wasm" else real(b)
+    )
+
+
+_UNUSABLE = "Native's wasm backend can't be used: wasm is broken"
+
+
+@pytest.mark.skipif(not HAS_LLVM, reason="llvm backend not installed")
+@pytest.mark.usefixtures("broken_wasm")
+def test_named_unusable_backend_raises_for_compiled_derivatives() -> None:
+    """One resolver (`native_options`): no silent fallback for a named backend."""
+    import functools  # noqa: PLC0415
+
+    from mxlpy import mca  # noqa: PLC0415
+    from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+        NativeBackendUnusable,
+    )
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    named = functools.partial(Native, backend="wasm")
+    with pytest.raises(ImportError, match=_UNUSABLE):
+        _native.supports(named)
+    with pytest.raises(NativeBackendUnusable, match=_UNUSABLE):
+        # its broad fallback to finite differences re-raises it
+        mca.response_coefficients(
+            _kinetic_model(),  # type: ignore[arg-type]
+            to_scan=["k"],
+            time_points=[0.5, 1.0],
+            parallel=False,
+            runner=KineticRunner(integrator=named),
+        )
+    # "auto" picks llvm and runs compiled
+    assert _native.supports(functools.partial(Native))
+
+
+@pytest.mark.usefixtures("broken_wasm")
+def test_auto_without_a_working_backend_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import functools  # noqa: PLC0415
+
+    from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
+    from mxlpy.integrators import int_native  # noqa: PLC0415
+
+    def none_works() -> str:
+        msg = "None of Native's installed backends can be used"
+        raise ImportError(msg)
+
+    monkeypatch.setattr(int_native, "_pick_backend", none_works)
+    assert not _native.supports(functools.partial(Native))

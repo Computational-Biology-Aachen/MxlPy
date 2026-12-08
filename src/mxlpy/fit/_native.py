@@ -595,37 +595,27 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     A named backend that can't be used raises ImportError like Native does,
     rather than silently fitting with another one.
     """
-    from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
-        _unwrap as unwrap_integrator,
-    )
-    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import native_options  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
 
-    integrator, keywords = unwrap_integrator(getattr(runner, "integrator", None))  # type: ignore[arg-type]
-    kwargs = cast(dict[str, Any], keywords)
-    backend = (
-        str(kwargs.get("backend", integrator.backend))
-        if isinstance(integrator, type) and issubclass(integrator, Native)
-        else "auto"
-    )
-    if backend == "auto":
+    integrator = getattr(runner, "integrator", None)
+    try:
+        backend, get = native_options(integrator)  # type: ignore[arg-type]
+    except NativeUnsupported:
+        # Not Native (or "auto" with no backend working): Native's defaults
         try:
             backend = _pick_backend()
         except ImportError as e:
             raise NativeUnsupported(str(e)) from e
-    elif (reason := problem(backend)) is not None:
-        msg = f"Native's {backend} backend can't be used: {reason}"
-        raise ImportError(msg)
-    method = kwargs.get("method", Native.method)
+
+        def get(name: str) -> Any:
+            return getattr(Native, name)
+
+    method = get("method")
     if method not in _SOLVERS:
         msg = f"the compiled loop supports the methods {list(_SOLVERS)}, not {method!r}"
         raise NativeUnsupported(msg)
-    return (
-        backend,
-        _SOLVERS[method],
-        float(kwargs.get("rtol", Native.rtol)),
-        float(kwargs.get("atol", Native.atol)),
-    )
+    return backend, _SOLVERS[method], float(get("rtol")), float(get("atol"))
 
 
 def _off_box_edges(

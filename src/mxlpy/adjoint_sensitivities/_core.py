@@ -30,6 +30,7 @@ from mxlpy.forward_sensitivities._core import (
     _warn_once,
 )
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.simulator import Simulator, _normalise_protocol_index
 from mxlpy.symbolic.jacobian import (
     all_parameter_values,
@@ -1353,6 +1354,8 @@ def _first_pullback(
         last = i == len(candidates) - 1
         try:
             res = build(candidate)
+        except NativeBackendUnusable:
+            raise  # the user named the backend: no silent fallback
         except Exception as e:
             if last:
                 raise
@@ -1738,6 +1741,8 @@ def steady_state_pullback(
                 tolerance=tolerance,
                 rel_norm=rel_norm,
             )
+        except NativeBackendUnusable:
+            raise  # the user named the backend: no silent fallback
         except Exception as e:
             if method != "auto":
                 raise

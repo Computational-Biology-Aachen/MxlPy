@@ -20,6 +20,7 @@ from mxlpy._computed_names import (
 )
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.parallel import parallelise
 from mxlpy.simulator import Simulator
 from mxlpy.symbolic.jacobian import (
@@ -875,6 +876,8 @@ def _resolve(
         return _setup(
             model, wrt, outputs, y0_from_model=y0_from_model, displacement=displacement
         ), outputs
+    except NativeBackendUnusable:
+        raise  # the user named the backend: no silent fallback
     except Exception as e:
         if method == "forward":
             raise

@@ -30,6 +30,7 @@ from mxlpy.fit.residuals import (
     steady_state_residual,
     time_course_residual,
 )
+from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.simulation import _align_time, _simulation_times
 from mxlpy.types import Result
 
@@ -597,6 +598,8 @@ class GradientResidual:
                     res = runner.protocol_time_course_pullback(
                         s.model, s.protocol, times, wrt, columns=self.names
                     )
+        except NativeBackendUnusable:
+            raise  # the user named the backend: no silent fallback
         except Exception as e:  # noqa: BLE001
             # Models the adjoint codegen can't handle with derivatives="adjoint"
             self._adjoint_failed = True
@@ -655,6 +658,8 @@ class GradientResidual:
                 res = runner.time_course_sensitivities(
                     s.model, _simulation_times(s.data.index), wrt
                 )
+        except NativeBackendUnusable:
+            raise  # the user named the backend: no silent fallback
         except Exception as e:  # noqa: BLE001
             # Models the sensitivity codegen can't handle with
             # derivatives="forward" (events, Diffrax, unparsable functions, ...)
@@ -827,6 +832,8 @@ class _ScenarioTree:
                 list(merged),
                 columns=columns,
             )
+        except NativeBackendUnusable:
+            raise  # the user named the backend: no silent fallback
         except Exception as e:  # noqa: BLE001
             _LOGGER.debug("Shared scenario pullback failed: %s", e)
             return None
