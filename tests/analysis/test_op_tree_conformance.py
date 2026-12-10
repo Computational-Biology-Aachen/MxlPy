@@ -8,8 +8,8 @@ executor with their expected rows. Here they run through MxlPy's own layer:
 the test models built with `Model` and compiled by Native, every SET
 function compiled by `_native_tree.compile_values` from the vector's
 expressions, and the call marshalling of `_native_tree.call_tree`, on each
-available backend (llvm, wasm). Values, statuses and checkpoints are
-compared (sensitivities are mxlpy-native's and mxl-solvers' part). The
+available backend (llvm, wasm). Values, sensitivities (S, dp/dθ), statuses
+and checkpoints are compared. The
 Python executor's agreement with the C one runs in
 `test_c_executor_equals_python`.
 """
@@ -35,7 +35,11 @@ from mxlpy.analysis._model import Ids
 from mxlpy.analysis._ops import Checkpoint
 from mxlpy.analysis._switch_times import bind_durations
 from mxlpy.integrators._native.backends import problem
-from mxlpy.integrators._native.compiled import lower_checked, shared_plain
+from mxlpy.integrators._native.compiled import (
+    lower_checked,
+    shared_augmented,
+    shared_plain,
+)
 from mxlpy.integrators.int_native import Native
 
 VENDOR = Path(__file__).parent / "vendor"
@@ -93,10 +97,11 @@ def test_vectors_are_vendored_unmodified() -> None:
     assert len(VECTORS) >= 11
 
 
-def _compiled(vec: dict[str, Any], backend: str) -> nt._Model:
+def _compiled(vec: dict[str, Any], backend: str) -> tuple[nt._Model, nt.Sens | None]:
     m = MODELS[str(vec["model"])]()
     low, _ = lower_checked(m, [])
     entry = shared_plain(m, backend=backend, par_names=low.par_names)
+    wrt, directions = vec.get("wrt", []), vec.get("directions", [])
     model = nt._Model(
         m=m,
         structure=(),
@@ -110,8 +115,30 @@ def _compiled(vec: dict[str, Any], backend: str) -> nt._Model:
     symbols |= {p: sympy.Symbol(f"p{i}") for i, p in enumerate(low.par_names)}
     for outputs in vec["definition"]["fns"].values():
         exprs = [sympy.parse_expr(str(e), local_dict=symbols) for e in outputs.values()]
-        model.fns.append(nt.compile_values(low, exprs, backend))
-    return model
+        model.fns.append(nt.compile_values(low, exprs, backend, gradient=bool(wrt)))
+    if not wrt:
+        return model, None
+    n_y, n_p = len(model.var_names), len(low.par_names)
+    root_p = np.zeros((len(vec["roots"]), len(wrt), n_p))
+    for q, name in enumerate(wrt):
+        # dp/dθ = I on the fitted parameters, S = 0 (test_op_tree.c)
+        root_p[:, q, low.par_names.index(name)] = 1.0
+    sens = nt.Sens(
+        n_wrt=len(wrt),
+        dir_par=[low.par_names.index(k) for k in directions],
+        aug_direct=shared_augmented(m, directions, 0, backend=backend, plain=entry)
+        if len(directions) == len(wrt)
+        else None,
+        aug_general=shared_augmented(
+            m, directions, len(wrt), backend=backend, plain=entry
+        ),
+        link=np.asarray(vec["definition"].get("link", []), dtype=float).reshape(
+            -1, n_y
+        ),
+        root_s=np.zeros((len(vec["roots"]), len(wrt), n_y)),
+        root_p=root_p,
+    )
+    return model, sens
 
 
 def _wire(vec: dict[str, Any], model: nt._Model) -> nt.Wire:
@@ -174,7 +201,7 @@ CASES = [
 @pytest.mark.parametrize(("path", "solver", "backend"), CASES)
 def test_conformance(path: Path, solver: int, backend: str) -> None:
     vec = json.loads(path.read_text())
-    model = _compiled(vec, backend)
+    model, sens = _compiled(vec, backend)
     wire = _wire(vec, model)
     roots = [
         Checkpoint(offset=r.get("offset", 0.0), variables=r["x"], parameters=r["p"])
@@ -189,8 +216,10 @@ def test_conformance(path: Path, solver: int, backend: str) -> None:
         rtol=vec["solver_rtol"],
         atol=vec["solver_atol"],
         nmax=0,
+        sens=sens,
     )
     exp = vec["expected"]
+    wrt = {n: q for q, n in enumerate(vec.get("wrt", []))}
     rtol, atol = vec["rtol"], vec["atol"]
     for k, s in enumerate(exp["status"]):
         got = int(rows.status[k])
@@ -203,12 +232,25 @@ def test_conformance(path: Path, solver: int, backend: str) -> None:
         assert int(rows.node[r]) == row["node"]
         for name, v in row["x"].items():
             assert _close(float(rows.x[r, var[name]]), v, rtol, atol), f"row {r} {name}"
+        for w, by_var in row.get("S", {}).items():
+            assert rows.s is not None
+            for name, v in by_var.items():
+                got = float(rows.s[r, wrt[w], var[name]])
+                assert _close(got, v, rtol, atol), f"row {r} d{name}/d{w}"
     for cp in exp["checkpoints"]:
         x, p, offset = rows.checkpoints[cp["node"]]
         for name, v in cp["x"].items():
             assert _close(float(x[var[name]]), v, rtol, atol)
         for name, v in (cp.get("p") or {}).items():
             assert _close(float(p[par[name]]), v, rtol, atol)
+        if "S" in cp or "P" in cp:
+            s_cp, p_cp, _ = rows.sens_checkpoints[cp["node"]]
+            for w, by_var in cp.get("S", {}).items():
+                for name, v in by_var.items():
+                    assert _close(float(s_cp[wrt[w], var[name]]), v, rtol, atol)
+            for w, by_par in cp.get("P", {}).items():
+                for name, v in by_par.items():
+                    assert _close(float(p_cp[wrt[w], par[name]]), v, rtol, atol)
         assert _close(offset, cp["offset"], 1e-12, 1e-12)
 
 
@@ -220,7 +262,7 @@ def _constant(integrator: Any, _: Any) -> Any:
 def test_c_executor_equals_python(
     integrator: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`analysis.execute`'s scenarios in C (one call) equal the Python executor's.
+    """`analysis.execute`'s scenarios in C (one call per structure) equal Python's.
 
     Same solver (Native's RADAU5) and the same output grids: equal to the last bit.
     "default" is `analysis.execute`'s own `NativeOrScipy`.
@@ -253,7 +295,8 @@ def test_c_executor_equals_python(
                 out[native] = ex.execute(
                     _ops.lower(bind_durations(a.scenarios, m)), set(a.scenarios)
                 )
-            assert len(calls) == int(native)
+            # one call per structure: the base, then `staged`'s edited one
+            assert len(calls) == (2 if native else 0)
         assert set(out[True]) == set(out[False])
         for name, want in out[False].items():
             got = out[True][name]

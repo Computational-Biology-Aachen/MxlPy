@@ -1250,9 +1250,10 @@ class Executor:
         parameter values (a fit's working copy, which the caller restores),
         instead of on an IEEE copy; variables it doesn't have are ignored
     native
-        Let `execute` run eligible value-only trees of a `Native` integrator in
-        mxl-solvers' C op-tree executor (`_native_tree`); False runs everything
-        in Python (the reference)
+        Let `execute` run eligible value-only trees, and `run` nodes carrying
+        forward sensitivities, of a `Native` integrator in mxl-solvers' C
+        op-tree executor (`_native_tree`); False runs everything in Python
+        (the reference)
 
     """
 
@@ -1333,6 +1334,17 @@ class Executor:
         self._data = s.data
         c = self.carrier
         c.recording = out is not None if record is None else record
+        if isinstance(c, ForwardCarrier) and self.native:
+            # mxl-solvers' op-tree executor for what it can run (#296)
+            from mxlpy.analysis import _native_tree  # noqa: PLC0415
+            from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+                NativeUnsupported,
+            )
+
+            try:
+                return _native_tree.run_forward(self, node, checkpoint)
+            except NativeUnsupported as e:
+                _LOGGER.debug("Scenario %s runs in Python: %s", s.name, e)
         cp = checkpoint
         t = 0.0
         simulated = False

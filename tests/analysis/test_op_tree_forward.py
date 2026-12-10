@@ -1,0 +1,422 @@
+# Copyright 2026 Marvin van Aalst, Anna Matuszyńska
+
+"""Forward sensitivities and tree splitting in the C op-tree executor (#296).
+
+Fit conditions (`_conditions.sensitivities`) carry S and dp/dθ through
+`_native_tree.run_forward` when their integrator is `Native`. The gate: on
+every golden condition the C rows equal the Python executor's AND both equal
+central finite differences of the values (a bug both share fails the
+second). Every reason `eligible` / `forward_eligible` / `run_forward` gives
+for running in Python has a test that it does.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pytest
+
+from mxlpy import Model, analysis
+from mxlpy.analysis import _conditions, _native_tree, _ops
+from mxlpy.analysis._ops import (
+    Edit,
+    Emit,
+    ForwardCarrier,
+    IntegrateTo,
+    NoDerivatives,
+    Pop,
+    Push,
+    Restart,
+    SetValues,
+    ToSteadyState,
+    TreeNode,
+)
+from mxlpy.analysis._spec import Scenario
+from mxlpy.integrators import Native, Scipy
+from mxlpy.integrators._native.backends import problem
+from mxlpy.integrators._native.compiled import NativeUnsupported
+from mxlpy.runners import KineticRunner
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).parent))
+import test_golden_executor as golden
+
+pytestmark = pytest.mark.skipif(
+    problem("llvm") is not None and problem("wasm") is not None,
+    reason="no Native backend",
+)
+
+RUNNER_TOL = {"rtol": 1e-10, "atol": 1e-12}
+
+
+def _runner(method: str = "Radau", **kwargs: Any) -> KineticRunner:
+    return KineticRunner(
+        integrator=partial(Native, method=method, **RUNNER_TOL, **kwargs)
+    )
+
+
+def _rel(a: pd.DataFrame, b: pd.DataFrame) -> float:
+    """max |a - b| / max |b| over the frame (columns of b)."""
+    x = a[b.columns].to_numpy(dtype=float)
+    y = b.to_numpy(dtype=float)
+    return float(np.abs(x - y).max()) / max(float(np.abs(y).max()), 1e-12)
+
+
+def _central(
+    name: str, times: Any, k: str, runner: Any, *, assigned: bool
+) -> pd.DataFrame:
+    scenarios = golden._scenarios()
+    values = []
+    v = golden._model(assigned=assigned).get_parameter_values()[k]
+    h = 1e-5 * max(abs(v), 1.0)
+    for sign in (1, -1):
+        m = golden._model(assigned=assigned)
+        m.update_parameter(k, v + sign * h)
+        res = _conditions.simulate(m, scenarios[name], times, runner)
+        values.append(res.unwrap_or_err().get_combined())
+    return (values[0] - values[1]) / (2 * h)
+
+
+@pytest.mark.parametrize("method", ["Radau", "LSODA", "CVODE_BDF"])
+@pytest.mark.parametrize("assigned", [False, True])
+@pytest.mark.parametrize("name", list(golden.CONDITIONS))
+def test_forward_in_c_equals_python_and_central_differences(
+    method: str,
+    assigned: bool,  # noqa: FBT001
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = golden.CONDITIONS[name]
+    t = None if times is None else np.asarray(times)
+    scenario = golden._scenarios()[name]
+    runner = _runner(method)
+    ran: list[str] = []
+    original = _native_tree.run_forward
+
+    def spy(executor: Any, node: TreeNode, cp: Any) -> Any:
+        end = original(executor, node, cp)
+        ran.append(node.scenario.name)
+        return end
+
+    monkeypatch.setattr(_native_tree, "run_forward", spy)
+    c = _conditions.sensitivities(
+        golden._model(assigned=assigned),
+        scenario,
+        t,
+        golden.WRT,
+        runner,
+    ).unwrap_or_err()
+    # every node of the chain ran in C
+    assert ran
+    assert ran[-1] == name
+
+    def python(*_: Any) -> Any:
+        msg = "the Python reference"
+        raise NativeUnsupported(msg)
+
+    monkeypatch.setattr(_native_tree, "run_forward", python)
+    py = _conditions.sensitivities(
+        golden._model(assigned=assigned),
+        scenario,
+        t,
+        golden.WRT,
+        runner,
+    ).unwrap_or_err()
+    assert _rel(c.simulated, py.simulated) <= 1e-8
+    for k in golden.WRT:
+        np.testing.assert_array_equal(c.derivatives[k].index, py.derivatives[k].index)
+        assert _rel(c.derivatives[k], py.derivatives[k]) <= 1e-7, k
+        fd = _central(name, t, k, runner, assigned=assigned)
+        common = c.derivatives[k].index.intersection(fd.index)
+        assert len(common) > 0
+        fd = fd.loc[common, [col for col in fd.columns if col in c.derivatives[k]]]
+        assert _rel(c.derivatives[k].loc[common], fd) <= 1e-5, k
+        assert _rel(py.derivatives[k].loc[common], fd) <= 1e-5, k
+
+
+# Eligibility #################################################################
+
+
+def _decay() -> Model:
+    m = Model()
+    m.add_parameters({"k": 0.5, "s": 1.0})
+    m.add_variables({"x": 1.0})
+    m.add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
+    m.add_reaction("w", lambda s: s, args=["s"], stoichiometry={"x": 1})
+    return m
+
+
+def _run(*ops: Any, name: str = "a") -> TreeNode:
+    return TreeNode(
+        Scenario(name=name),
+        [Edit(()), SetValues(initialise=True), *ops],
+    )
+
+
+RUN = (Restart(), IntegrateTo(1.0, steps=2), Emit("a"))
+
+
+def _forward_executor(integrator: Any = None) -> _ops.Executor:
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    m = _decay()
+    setup = _setup(m, ["k"], [], y0_from_model=True, displacement=1e-3)
+    return _ops.Executor(
+        m,
+        lambda _: integrator or partial(Native, **RUNNER_TOL),
+        carrier=ForwardCarrier(setup=setup, wrt=["k"]),
+        in_place=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("node", "reason"),
+    [
+        (_run(Restart(), Edit(("x",)), IntegrateTo(1.0), Emit("a")), "structure"),
+        (_run(Restart(), SetValues(initialise=True), *RUN[1:]), "initialise"),
+        (
+            _run(
+                Restart(), IntegrateTo(1.0, end={"type": "Num", "value": 1}), Emit("a")
+            ),
+            "moving step boundary",
+        ),
+        (_run(IntegrateTo(1.0), Emit("a")), "continuing the parent's clock"),
+        (_run(Pop(), *RUN), "Pop of a parent's Push"),
+        (_run(Push(), *RUN), "Push without Pop"),
+    ],
+)
+def test_forward_eligible_reasons(node: TreeNode, reason: str) -> None:
+    assert reason in str(_native_tree.forward_eligible(_forward_executor(), node))
+
+
+def test_forward_eligible_needs_native() -> None:
+    ex = _forward_executor(partial(Scipy))
+    assert _native_tree.forward_eligible(ex, _run(*RUN)) is not None
+    analytic = partial(Native, jacobian_method="analytic")
+    ex = _forward_executor(analytic)
+    assert "finite-difference" in str(_native_tree.forward_eligible(ex, _run(*RUN)))
+    ex = _forward_executor()
+    assert _native_tree.forward_eligible(ex, _run(*RUN)) is None
+
+
+def test_forward_eligible_moving_end_before_the_node() -> None:
+    ex = _forward_executor()
+    assert isinstance(ex.carrier, ForwardCarrier)
+    ex.carrier._clock = np.zeros(1)
+    assert "moving step end" in str(_native_tree.forward_eligible(ex, _run(*RUN)))
+
+
+def test_forward_eligible_needs_a_forward_carrier() -> None:
+    ex = _ops.Executor(_decay(), lambda _: Native)
+    assert "values or forward" in str(_native_tree.forward_eligible(ex, _run(*RUN)))
+
+
+@pytest.mark.parametrize(
+    ("ops", "reason"),
+    [
+        # a parameter an initial assignment reads, set after the node's first op
+        (
+            (Push(), SetValues({"k": 0.7}), Restart(), IntegrateTo(1.0), Pop(), *RUN),
+            "initial assignment reads",
+        ),
+        ((Restart(), Emit("a")), "without a simulation"),
+        ((Restart(), IntegrateTo(2.0, t_eval=(0.0, 1.0)), Emit("a")), "end before"),
+        ((Restart(), IntegrateTo(1.0, t_eval=(0.5, 0.2, 1.0)), Emit("a")), "order"),
+        ((Restart(), SetValues({"nope": 1.0}), *RUN[1:]), "nope"),
+    ],
+)
+def test_run_forward_raises_for_python(ops: tuple[Any, ...], reason: str) -> None:
+    from mxlpy import InitialAssignment, fns  # noqa: PLC0415
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    m = _decay()
+    m.add_parameter("k2", InitialAssignment(fn=fns.twice, args=["k"]))
+    setup = _setup(m, ["k"], [], y0_from_model=True, displacement=1e-3, also=["k"])
+    carrier = ForwardCarrier(setup=setup, wrt=["k"])
+    ex = _ops.Executor(
+        m, lambda _: partial(Native, **RUNNER_TOL), carrier=carrier, in_place=True
+    )
+    before = dict(vars(carrier))
+    with pytest.raises(NativeUnsupported, match=reason):
+        _native_tree.run_forward(ex, _run(*ops), ex.initial())
+    # the carrier is untouched, so the node can run in Python
+    assert carrier.s is before["s"]
+    assert carrier.recorded == before["recorded"]
+
+
+def test_forward_events_run_in_python() -> None:
+    ex = _forward_executor()
+    ex.model._events = {"e": object()}  # type: ignore[attr-defined]
+    with pytest.raises(NativeUnsupported, match="events"):
+        _native_tree.run_forward(ex, _run(*RUN), ex.initial())
+
+
+def test_singular_steady_state_runs_in_python(caplog: pytest.LogCaptureFixture) -> None:
+    """An ODE model's conserved total: no link matrix, C fails singular, Python solves it."""
+    from mxlpy import fns  # noqa: PLC0415
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    m = Model()
+    m.add_parameters({"kf": 1.0, "kr": 0.5})
+    m.add_variables({"A": 1.0, "B": 0.0})
+    m.add_reaction(
+        "v",
+        fns.mass_action_1s_1p,
+        args=["A", "B", "kf", "kr"],
+        stoichiometry={"A": -1, "B": 1},
+    )
+    setup = _setup(m, ["kf"], [], y0_from_model=True, displacement=1e-3)
+    carrier = ForwardCarrier(setup=setup, wrt=["kf"])
+    ex = _ops.Executor(
+        m, lambda _: partial(Native, **RUNNER_TOL), carrier=carrier, in_place=True
+    )
+    node = _run(Restart(), ToSteadyState(), Emit("a"))
+    # the kinetic model has the link matrix: C solves it
+    assert len(_native_tree._link_matrix(m, ["A", "B"])) == 1
+    _native_tree.run_forward(ex, node, ex.initial())
+    s_c = carrier.recorded[-1].derivatives["kf"]
+    monkey = _native_tree._link_matrix
+    try:
+        _native_tree._link_matrix = lambda *_: np.zeros((0, 2))  # type: ignore[assignment]
+        carrier2 = ForwardCarrier(setup=setup, wrt=["kf"])
+        ex2 = _ops.Executor(
+            m, lambda _: partial(Native, **RUNNER_TOL), carrier=carrier2, in_place=True
+        )
+        with caplog.at_level(logging.DEBUG, logger="mxlpy.analysis._ops"):
+            ex2.run(node, ex2.initial(), None, record=True)
+    finally:
+        _native_tree._link_matrix = monkey  # type: ignore[assignment]
+    assert "singular" in caplog.text
+    s_py = carrier2.recorded[-1].derivatives["kf"]
+    assert _rel(s_c, s_py) <= 1e-8
+
+
+# Value-only trees (`eligible`) ###############################################
+
+
+def _executor(integrator: Any = None) -> _ops.Executor:
+    return _ops.Executor(_decay(), lambda _: integrator or Native)
+
+
+@pytest.mark.parametrize(
+    ("node", "reason"),
+    [
+        (
+            _run(Restart(), Push(), Edit(("e",)), Restart(), *RUN[1:], Pop()),
+            "Push is open across an Edit",
+        ),
+        (
+            _run(
+                Restart(), IntegrateTo(1.0), Edit(("e",)), IntegrateTo(2.0), Emit("a")
+            ),
+            "continues across an Edit",
+        ),
+    ],
+)
+def test_eligible_split_reasons(node: TreeNode, reason: str) -> None:
+    assert reason in str(_native_tree.eligible(_executor(), node))
+
+
+def test_eligible_reasons() -> None:
+    node = _run(*RUN)
+    assert _native_tree.eligible(_executor(), node) is None
+    assert _native_tree.eligible(_executor(partial(Scipy)), node) is not None
+    # a method mxl-solvers has but Native doesn't offer
+    dop853 = partial(Native, method="DOP853")  # type: ignore[arg-type]
+    assert "LSODA" in str(_native_tree.eligible(_executor(dop853), node))
+    analytic = partial(Native, jacobian_method="analytic")
+    assert "finite-difference" in str(_native_tree.eligible(_executor(analytic), node))
+    reuse = partial(Native, reuse_jacobian=True)
+    assert "finite-difference" in str(_native_tree.eligible(_executor(reuse), node))
+    rhs = TreeNode(Scenario(name="a", return_rhs=True), node.ops)
+    assert "right-hand side" in str(_native_tree.eligible(_executor(), rhs))
+    integrators = {"a": Native, "b": partial(Native, method="LSODA")}
+    ex = _ops.Executor(_decay(), lambda s: integrators[s.name])
+    parent = _run(*RUN)
+    parent.children.append(TreeNode(Scenario(name="b"), list(RUN)))
+    assert "different integrators" in str(_native_tree.eligible(ex, parent))
+    ex = _executor()
+    # the executor's working copy
+    ex.model_for(())._events = {"e": object()}  # type: ignore[attr-defined]
+    assert "events" in str(_native_tree.eligible(ex, node))
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    setup = _setup(_decay(), ["k"], [], y0_from_model=True, displacement=1e-3)
+    ex = _ops.Executor(
+        _decay(), lambda _: Native, carrier=ForwardCarrier(setup=setup, wrt=["k"])
+    )
+    assert "values only" in str(_native_tree.eligible(ex, node))
+    assert isinstance(_executor().carrier, NoDerivatives)
+
+
+def test_eligible_needs_a_lowerable_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_: Any) -> Any:
+        msg = "an array variable"
+        raise NativeUnsupported(msg)
+
+    monkeypatch.setattr(_native_tree, "lowered", fail)
+    assert "array" in str(_native_tree.eligible(_executor(), _run(*RUN)))
+
+
+def test_split_tree_with_a_failing_stage_skips_its_continuations() -> None:
+    """A failed piece before an edit fails its scenario and every continuation."""
+    m = _decay()
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "staged": {
+                            "allowFailure": True,
+                            "parameters": {"k": -1e3},
+                            "stages": [
+                                {"simulate": {"kind": "timeCourse", "tEval": [0, 50]}},
+                                {
+                                    "edits": [{"removeReaction": "w"}],
+                                    "simulate": {"kind": "timeCourse", "tEval": [0, 1]},
+                                },
+                            ],
+                        },
+                        "after": {
+                            "from": "staged",
+                            "allowFailure": True,
+                            "simulate": {"kind": "timeCourse", "tEval": [0, 1]},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    ex = _ops.Executor(m, lambda _: partial(Native, nmax=50))
+    with np.errstate(all="ignore"):
+        out = ex.execute(_ops.lower(a.scenarios), set(a.scenarios))
+    assert out == {"staged": None, "after": None}
+
+
+def test_split_tree_runs_each_structure_in_c(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    original = _native_tree.call_tree
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(len(args[2].parent))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_native_tree, "call_tree", counted)
+    m = golden._model()
+    scenarios = golden._scenarios()
+    picked = {k: scenarios[k] for k in ("dark", "staged", "unstaged")}
+    ex = _ops.Executor(m, lambda _: Native)
+    out = ex.execute(_ops.lower(picked), set(picked))
+    # dark + staged's first stage, then staged's second stage + unstaged
+    assert calls == [2, 2]
+    assert out["unstaged"] is not None
+    assert out["unstaged"].index[0] == 3.0

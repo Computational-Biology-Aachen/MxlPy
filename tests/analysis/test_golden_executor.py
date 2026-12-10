@@ -119,6 +119,23 @@ SCENARIOS: dict[str, Any] = {
             ],
         },
     },
+    # a stage chain with an edit, and a continuation of it: the C executor
+    # splits the tree at the edit (#296)
+    "staged": {
+        "from": "dark",
+        "stages": [
+            {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]}},
+            {
+                "edits": [{"removeReaction": "v_y"}],
+                "simulate": {"kind": "timeCourse", "tEval": [0.0, 0.5, 1.0]},
+            },
+        ],
+    },
+    "unstaged": {
+        "from": "staged",
+        "parameters": {"s_in": 2.0},
+        "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+    },
 }
 
 # condition -> (data times, None for steady-state data)
@@ -182,6 +199,9 @@ def _compare(name: str, got: dict[str, Any], want: dict[str, Any], rtol: float) 
     np.testing.assert_allclose(got["index"], want["index"], rtol=0, atol=1e-12)
     a = np.asarray(got["data"], dtype=float)
     b = np.asarray(want["data"], dtype=float)
+    # NaN where a stage's edit removed the column
+    np.testing.assert_array_equal(np.isnan(a), np.isnan(b), err_msg=name)
+    a, b = np.nan_to_num(a), np.nan_to_num(b)
     scale = max(float(np.abs(b).max(initial=0.0)), 1e-12)
     # max |a - b| / max |b| per frame
     assert float(np.abs(a - b).max(initial=0.0)) / scale <= rtol, name
