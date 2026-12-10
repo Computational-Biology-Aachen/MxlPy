@@ -416,6 +416,7 @@
    "protocol",
    "readouts",
    "residuals",
+   "s0",
    "t0_args",
    "time_points",
    "total_steps",
