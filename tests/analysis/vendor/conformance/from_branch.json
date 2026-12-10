@@ -1,0 +1,261 @@
+{
+ "name": "from_branch",
+ "description": "Two `from` continuations of one prefix: the output offset moves by the prefix's end, a constant level and an expression over the incoming state (`x = 2 * x`).",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k"
+ ],
+ "directions": [
+  "k"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": true,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "k": 2.0
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": "double_x",
+     "pre_params": [],
+     "pre_variables": [
+      "x"
+     ],
+     "params": {},
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok",
+   "ok",
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 2.0,
+    "x": {
+     "x": 0.1641699972477976
+    },
+    "S": {
+     "k": {
+      "x": -0.1641699972477976
+     }
+    }
+   },
+   {
+    "node": 2,
+    "t": 1.5,
+    "x": {
+     "x": 1.8894662109640588
+    },
+    "S": {
+     "k": {
+      "x": -2.834199316446088
+     }
+    }
+   },
+   {
+    "node": 2,
+    "t": 2.0,
+    "x": {
+     "x": 1.4715177646857693
+    },
+    "S": {
+     "k": {
+      "x": -2.9430355293715387
+     }
+    }
+   }
+  ],
+  "checkpoints": [
+   {
+    "node": 0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     }
+    },
+    "p": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "offset": 1.0
+   }
+  ]
+ }
+}

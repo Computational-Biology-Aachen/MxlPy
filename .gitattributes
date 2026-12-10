@@ -5,3 +5,5 @@ pixi.lock linguist-language=YAML linguist-generated=true
 *.{cmd,[cC][mM][dD]} text eol=crlf
 *.{bat,[bB][aA][tT]} text eol=crlf
 
+# Hashed by tests/analysis/test_op_tree_conformance.py, so checkouts must keep the bytes exactly.
+tests/analysis/vendor/** -text

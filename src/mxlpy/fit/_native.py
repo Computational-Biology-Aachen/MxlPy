@@ -27,6 +27,7 @@ import pandas as pd
 
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
+from mxlpy.analysis._native_tree import SOLVERS
 from mxlpy.fit._gradient import GradientResidual, _TransformedGradient
 from mxlpy.fit.callbacks import untracked
 from mxlpy.fit.losses import GaussianNll, as_noise
@@ -63,7 +64,6 @@ _WARNED: set[str] = set()
 
 _DP = ct.POINTER(ct.c_double)
 _IP = ct.POINTER(ct.c_int)
-_SOLVERS = {"Radau": 0, "LSODA": 3, "CVODE_BDF": 4, "CVODE_Adams": 5}
 # Sundials' methods as the compiled loop's CVODE (CVODES for the sensitivities)
 _SUNDIALS_METHODS = {"BDF": "CVODE_BDF", "Adams": "CVODE_Adams"}
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
@@ -74,6 +74,14 @@ _MAXFEV_CHUNK = 100
 _CONVERGED = range(1, 5)
 _OUT_OF_EVALUATIONS = 5
 _CANCELLED = -3
+# mxl-solvers' rejected steps (#296): too many failed evaluations in a row; a start
+# whose evaluation fails (a failed solve or a non-finite model value)
+_EVALUATIONS_FAILED = -4
+_START_FAILED = -9
+
+
+class _StartFailed(Exception):
+    """The model fails at the fit's start values: a failed fit, not a fallback."""
 
 
 def _warn_once(msg: str) -> None:
@@ -448,6 +456,8 @@ def _library() -> ct.CDLL:
     lib.mxn_fit_chunk.argtypes = [ct.c_int]
     lib.mxn_fit_residual_norm.restype = ct.c_double
     lib.mxn_fit_residual_norm.argtypes = []
+    lib.mxn_fit_failed_experiment.restype = ct.c_int
+    lib.mxn_fit_failed_experiment.argtypes = []
     lib.mxn_fit_params.restype = None
     lib.mxn_fit_params.argtypes = [_DP]
     lib.mxn_fit_free.restype = None
@@ -480,6 +490,9 @@ class _LlvmFit:
 
     def residual_norm(self) -> float:
         return float(self.lib.mxn_fit_residual_norm())
+
+    def failed_experiment(self) -> int:
+        return int(self.lib.mxn_fit_failed_experiment())
 
     def params(self, n: int) -> Array:
         out = np.zeros(max(n, 1))
@@ -539,6 +552,9 @@ class _WasmFit:
     def residual_norm(self) -> float:
         return float(self._call("mxn_fit_residual_norm", []))
 
+    def failed_experiment(self) -> int:
+        return int(self._call("mxn_fit_failed_experiment", []))
+
     def params(self, n: int) -> Array:
         out = np.zeros(max(n, 1))
         self._call("mxn_fit_params", [("out", out)])
@@ -561,7 +577,7 @@ def _adapter(backend: str) -> _LlvmFit | _WasmFit:
 
 def _run(
     p: _Problem, *, solver: int, rtol: float, atol: float, ss_tol: float, max_nfev: int
-) -> tuple[int, Array]:
+) -> tuple[int, Array, int]:
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     fit = _adapter(p.backend)
@@ -577,6 +593,12 @@ def _run(
                 msg = f"the compiled fit couldn't store its priors (code {rc})"
                 raise NativeUnsupported(msg)
             rc = fit.init(args)
+            if rc == _START_FAILED:
+                msg = (
+                    "the model can't be simulated at the start values (experiment "
+                    f"{fit.failed_experiment()})"
+                )
+                raise _StartFailed(msg)
             if rc != 0:
                 msg = f"the compiled fit couldn't start (code {rc})"
                 raise NativeUnsupported(msg)
@@ -589,6 +611,7 @@ def _run(
                 info = fit.chunk(n)
                 used += n
             pars = fit.params(len(p.pars))
+            failed = fit.failed_experiment()
         finally:
             fit.set_cancel(on=False)
             fit.free()
@@ -596,7 +619,7 @@ def _run(
         _check_cancelled()
         # The token was reset between the poll and here: still a cancelled fit
         raise Cancelled
-    return info, pars
+    return info, pars, failed
 
 
 ###############################################################################
@@ -614,6 +637,7 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
     rather than silently fitting with another one. `Sundials` fits with the
     compiled CVODE of its method (BDF or Adams), with its tolerances.
     """
+    from mxlpy.analysis._native_tree import solver_settings  # noqa: PLC0415
     from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
         _is_sundials,
     )
@@ -625,7 +649,7 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
 
     integrator = getattr(runner, "integrator", None)
     try:
-        backend, get = native_options(integrator)  # type: ignore[arg-type]
+        native_options(integrator)  # type: ignore[arg-type]
     except NativeUnsupported:
         # Not Native (or "auto" with no backend working): the integrator's
         # method and tolerances where it names them, else Native's defaults
@@ -644,11 +668,15 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
         def get(name: str) -> Any:
             return kwargs.get(name, getattr(defaults, name))
 
+    else:
+        # Native: the one resolver of its settings, shared with the op-tree executor
+        s = solver_settings(integrator)  # type: ignore[arg-type]
+        return s.backend, s.solver, s.rtol, s.atol
     method = get("method")
-    if method not in _SOLVERS:
-        msg = f"the compiled loop supports the methods {list(_SOLVERS)}, not {method!r}"
+    if method not in SOLVERS:
+        msg = f"the compiled loop supports the methods {list(SOLVERS)}, not {method!r}"
         raise NativeUnsupported(msg)
-    return backend, _SOLVERS[method], float(get("rtol")), float(get("atol"))
+    return backend, SOLVERS[method], float(get("rtol")), float(get("atol"))
 
 
 def _into_boxes(
@@ -760,7 +788,7 @@ def least_squares(
             return Result(FitFailure(extra_info=[msg]))
         problem = _build(residual, values, log, backend)
         problem.priors = priors
-        info, pars = _run(
+        info, pars, failed = _run(
             problem,
             solver=solver,
             rtol=rtol,
@@ -768,6 +796,8 @@ def least_squares(
             ss_tol=float(getattr(runner, "tolerance", 1e-6)),
             max_nfev=max_nfev,
         )
+    except _StartFailed as e:
+        return Result(FitFailure(extra_info=[str(e)]))
     except NativeUnsupported as e:
         _apply_updates(values, residual.settings)
         _warn_once(f"Fitting with scipy instead of the compiled loop, as {e}")
@@ -786,7 +816,12 @@ def least_squares(
     # Through the tracker, so the callback sees the optimum
     loss = tracked_fn(parameters)
     if info not in _CONVERGED or not np.isfinite(loss):
-        msg = f"Compiled least squares stopped with MINPACK info {info}"
+        msg = (
+            "Compiled least squares stopped: the model failed at every one of 8 "
+            f"steps in a row (last in experiment {failed})"
+            if info == _EVALUATIONS_FAILED
+            else f"Compiled least squares stopped with MINPACK info {info}"
+        )
         _LOGGER.warning(msg)
         return Result(FitFailure(extra_info=[msg]))
     return Result(OptimisationState(parameters=parameters, residual=float(loss)))

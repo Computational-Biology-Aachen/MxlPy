@@ -1,0 +1,176 @@
+{
+ "name": "decay_sensitivities",
+ "description": "Forward sensitivities in the direct layout (dp/d\u03b8 = I): S0 of `initialise` from x0's value function, then the augmented system.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k",
+  "x0"
+ ],
+ "directions": [
+  "k",
+  "x0"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.0,
+      0.5,
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 2.0
+    },
+    "S": {
+     "k": {
+      "x": -0.0
+     },
+     "x0": {
+      "x": 1.0
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 1.5576015661428098
+    },
+    "S": {
+     "k": {
+      "x": -0.7788007830714049
+     },
+     "x0": {
+      "x": 0.7788007830714049
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "x": 0.6065306597126334
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.7357588823428847
+    },
+    "S": {
+     "k": {
+      "x": -1.4715177646857693
+     },
+     "x0": {
+      "x": 0.36787944117144233
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

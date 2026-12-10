@@ -135,6 +135,28 @@ Devil's advocate (9 points):
   - mixed-structure fits to Python (overturned: model table in the C fit);
   - adjoint in Phase 1 (critique kept: moved to Phase 2, wire slots reserved);
   - 1e3 penalty (critique kept: rejected step).
+Progress (2026-12-10, first impl session):
+- Landed: mxl-solvers c760c3c + 0173147 (executor `c/op_tree.{h,c}`, handles + flat `ot_run_tree`
+  `c/op_tree_host.c`, `jacobian_init_tree` over `c/fit_tree.c`, ExpProblem lowered onto ot_run, rejected
+  steps, 11 closed-form vectors, design note `docs/design/op-tree.md`; vendor.sh also strips `tests/`);
+  mxlpy-native f9124df + ab56e87 (`mxn_model_*`, `mxn_run_tree`, `mxn_tree_*`, `mxn_fit_init_tree`,
+  `mxn_fit_failed_experiment`, ABI 9, 0.11.0 on PyPI; vectors through the binding); MxlPy: `analysis/_native_tree.py`
+  (value-only `execute` trees of Native / NativeOrScipy in one C call per structure, SetValues expressions
+  compiled as pre functions, NativeOrScipy trees with a failed node re-run in Python), vectors through MxlPy's
+  codegen + marshalling on llvm and wasm, C == Python executor bit for bit, solvers.wasm rebuilt, fit -9 / -4.
+- Review fixes: zero-length IntegrateTo and Native's analytic / reused Jacobians run in Python; Native's
+  `nmax` reaches C; one Native settings resolver (`_native_tree.solver_settings`, also the fit's); the fit entry
+  point has the reserved op slots too; rejection cap 8 (MINPACK's xtol test ended runs after ~10 rejections).
+- Measured (don't redo): golden executor scenarios, C 13.1 ms vs Python 17.2 ms (median of 30, interleaved).
+- Deviations: a compiled fit whose start fails is a `FitFailure` (not a raise), like a start outside a prior's
+  support, so multi-start keeps its other starts. In execute, structure changes below a root (stage chains
+  with edits) run the whole root tree in Python instead of a host split (follow-up). The D-entry for
+  `docs/DESIGN.md` waits: that file is part of the uncommitted DE-suite design in mxl-solvers.
+- Open: ForwardCarrier dispatch to `run_tree` (S rows, SET
+  gradients, chain factors, switch-time shifts stay in Python or become Phase 3); scenario fit conditions in
+  the C LM loop (`fit/_native.py` → `mxn_fit_init_tree`, multi-structure handles); mxlweb-core slice;
+  green-sloth / mxl-web consumption; mxl-e2e comparison; fold-ins.
+
 Start here:
 - misc/mxl-solvers/c/fit_experiments.{h,c} (`ExpProblem`, `exp_walk`) — become a lowering onto the new
   `c/op_tree.{h,c}` executor. Design note in `docs/design/` and a D-entry in `docs/DESIGN.md`. Also fix the

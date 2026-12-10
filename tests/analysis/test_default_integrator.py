@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from mxlpy import Model, analysis
-from mxlpy.analysis import _integrator
+from mxlpy.analysis import _integrator, _native_tree
 from mxlpy.analysis._integrator import (
     Fallbacks,
     NativeOrScipy,
@@ -225,9 +225,20 @@ def test_native_default_agrees_with_scipy() -> None:
 # Fallback ####################################################################
 
 
+def _python_executor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every tree on the Python executor.
+
+    These tests fake failures inside Native's Python integrator (`__post_init__`,
+    `_solve`), which the C op-tree executor doesn't call; its own fallback (a
+    failed node re-runs in Python) is tested in test_op_tree_conformance.py.
+    """
+    monkeypatch.setattr(_native_tree, "run", lambda _ex, roots, _out, _failed: roots)
+
+
 def test_compile_failure_falls_back(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native, NativeLoweringError  # noqa: PLC0415
 
     attempts = []
@@ -253,6 +264,7 @@ def test_compile_failure_falls_back(
 def test_solve_failure_falls_back(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
 ) -> None:
+    _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     def fail(*_: Any) -> None:
@@ -273,6 +285,7 @@ def test_solve_failure_falls_back(
 def test_failed_point_needs_scipy_to_fail_too(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     monkeypatch.setattr(Native, "_solve", lambda *_: None)
@@ -333,6 +346,7 @@ def test_scipy_retries_from_the_state_the_solve_started_at(
 
 
 def test_explicit_integrator_has_no_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     def never(*_: Any, **__: Any) -> None:

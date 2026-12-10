@@ -84,16 +84,16 @@ class _Settings:
 
 def _settings(integrator: IntegratorType) -> _Settings:
     """Backend, solver and tolerances of a Native integrator."""
-    from mxlpy.fit._native import _SOLVERS  # noqa: PLC0415
+    from mxlpy.analysis._native_tree import SOLVERS  # noqa: PLC0415
 
     backend, get = native_options(integrator)
     method = get("method")
-    if method not in _SOLVERS:
-        msg = f"the compiled adjoint supports the methods {list(_SOLVERS)}, not {method!r}"
+    if method not in SOLVERS:
+        msg = f"the compiled adjoint supports the methods {list(SOLVERS)}, not {method!r}"
         raise NativeUnsupported(msg)
     return _Settings(
         backend=backend,
-        solver=_SOLVERS[str(method)],
+        solver=SOLVERS[str(method)],
         rtol=float(get("rtol")),
         atol=float(get("atol")),
     )

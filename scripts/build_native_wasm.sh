@@ -14,16 +14,17 @@ command -v emcc >/dev/null || { echo "emcc not found; install and activate emsdk
 cd "$src/c"
 MATH=(exp log sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh pow)
 EXPORTS='"_mxn_abi_version","_mxn_set_model","_mxn_radau","_mxn_lsoda","_mxn_cvode","_mxn_cvode_sens","_mxn_eval_rows","_malloc","_free"'
-for f in set_fns set_cancel_fn set_priors init chunk nfev residual_norm params predictions jacobian free; do EXPORTS+=",\"_mxn_fit_$f\""; done
+for f in set_fns set_cancel_fn set_priors init init_tree chunk failed_experiment nfev residual_norm params predictions jacobian free; do EXPORTS+=",\"_mxn_fit_$f\""; done
+for f in model_add model_remove model_clear run_tree tree_rows tree_x_len tree_p_len tree_get_rows tree_status tree_checkpoint tree_free; do EXPORTS+=",\"_mxn_$f\""; done
 for f in set_fns vjp; do EXPORTS+=",\"_mxn_adjoint_$f\""; done
 for f in forward backward replay free tape_steps tape_bytes; do EXPORTS+=",\"_mxn_da_$f\""; done
 for f in "${MATH[@]}"; do EXPORTS+=",\"_mxn_$f\""; done
 V=vendor
-# The Levenberg-Marquardt fit loop (mxn_fit_*), continuous (mxn_adjoint_*) and discrete
+# The op-tree executor (mxn_run_tree, mxn_model_*, mxn_tree_*), the Levenberg-Marquardt fit loop (mxn_fit_*), continuous (mxn_adjoint_*) and discrete
 # (mxn_da_*) adjoint gradients, CVODES' forward sensitivities (mxn_cvode_sens) and the
 # solver layer they run on.
 FIT=($V/dop853.c $V/dopri5.c $V/radau5_wrapper.c $V/solver_common.c $V/cvodes_wrapper.c $V/fit_experiments.c
-  $V/jacobian_wrapper.c $V/adjoint_wrapper.c $V/discrete_adjoint.c
+  $V/op_tree.c $V/op_tree_host.c $V/fit_tree.c $V/jacobian_wrapper.c $V/adjoint_wrapper.c $V/discrete_adjoint.c
   $V/minpack/{lmder,dpmpar,enorm,lmpar,qrfac,qrsolv}.c)
 # Every SUNDIALS file mxl-solvers vendors is needed (CVODES only).
 mapfile -t SUNDIALS < <(find $V/sundials/src -name '*.c' | LC_ALL=C sort)

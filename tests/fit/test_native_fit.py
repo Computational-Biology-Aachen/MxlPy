@@ -309,10 +309,10 @@ def test_sundials_fits_with_the_compiled_cvode() -> None:
     sundials = pytest.importorskip("mxlpy.integrators.int_sundials").Sundials
     runner = KineticRunner(integrator=partial(sundials, rtol=1e-9, atol=1e-11))  # type: ignore[arg-type]
     _, solver, rtol, atol = _native._solver_settings(runner)
-    assert (solver, rtol, atol) == (_native._SOLVERS["CVODE_BDF"], 1e-9, 1e-11)
+    assert (solver, rtol, atol) == (_native.SOLVERS["CVODE_BDF"], 1e-9, 1e-11)
     adams = KineticRunner(integrator=partial(sundials, method="Adams"))  # type: ignore[arg-type]
     _, solver, rtol, atol = _native._solver_settings(adams)
-    expected = (_native._SOLVERS["CVODE_Adams"], sundials.rtol, sundials.atol)
+    expected = (_native.SOLVERS["CVODE_Adams"], sundials.rtol, sundials.atol)
     assert (solver, rtol, atol) == expected
 
 
@@ -979,7 +979,7 @@ def test_other_integrators_keep_their_method_and_tolerances() -> None:
 
     runner = KineticRunner(integrator=partial(Scipy, rtol=1e-10, atol=1e-12))  # type: ignore[arg-type]
     _, solver, rtol, atol = _native._solver_settings(runner)
-    assert (solver, rtol, atol) == (_native._SOLVERS[Native.method], 1e-10, 1e-12)
+    assert (solver, rtol, atol) == (_native.SOLVERS[Native.method], 1e-10, 1e-12)
     bdf = KineticRunner(integrator=partial(Scipy, method="BDF"))  # type: ignore[arg-type]
     with pytest.raises(NativeUnsupported, match="not 'BDF'"):
         _native._solver_settings(bdf)

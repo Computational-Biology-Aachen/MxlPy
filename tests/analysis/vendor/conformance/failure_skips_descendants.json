@@ -1,0 +1,167 @@
+{
+ "name": "failure_skips_descendants",
+ "description": "A steady state that never comes: its node fails, every descendant is skipped, the next root still runs.",
+ "model": "growth",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "r",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "r": 1.0
+  },
+  "fns": {}
+ },
+ "wrt": [],
+ "directions": [],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 0.0
+   },
+   "p": {
+    "r": 1.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  },
+  {
+   "x": {
+    "x": 0.0
+   },
+   "p": {
+    "r": 1.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-06,
+     "t_max": 100.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "failed",
+   "skipped",
+   "skipped",
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 3,
+    "t": 0.0,
+    "x": {
+     "x": 0.0
+    }
+   },
+   {
+    "node": 3,
+    "t": 1.0,
+    "x": {
+     "x": 1.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

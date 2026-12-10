@@ -4,8 +4,10 @@
 
 The fit (`mxn_fit_*`) and adjoint (`mxn_adjoint_*`) entry points take the same kinds
 of arguments on both backends. Their callers build the list once as `Arg`s:
-("i", int), ("d", float), ("ints", list[int]), ("doubles", array) or ("out", array)
-for an output the call writes. `call_llvm` passes them through ctypes, `call_wasm`
+("i", int), ("d", float), ("ints", list[int]), ("doubles", array), ("out", array)
+for an output the call writes, ("iout", int32 array) for an int output, ("ptr", int) for
+a function pointer (wasm: table index), ("ptrs", list[int]) for an array of them, or
+("null", None) for a NULL pointer. `call_llvm` passes them through ctypes, `call_wasm`
 copies them into solver memory.
 """
 
@@ -40,7 +42,8 @@ def pointers(functions: list[Any], n: int = 4) -> list[int]:
 def call_llvm(fn: Callable[..., Any], args: list[Arg]) -> Any:
     """Call the ctypes function `fn` (its argtypes set) with `args`.
 
-    "out" arrays must be contiguous float64: the call writes them in place.
+    "out" arrays must be contiguous float64 ("iout": int32): the call writes them in
+    place.
     """
     values: list[Any] = []
     for kind, value in args:
@@ -52,6 +55,14 @@ def call_llvm(fn: Callable[..., Any], args: list[Arg]) -> Any:
             values.append((ct.c_int * max(len(value), 1))(*value))
         elif kind == "out":
             values.append(value.ctypes.data_as(_DP))
+        elif kind == "iout":
+            values.append(value.ctypes.data_as(ct.POINTER(ct.c_int)))
+        elif kind == "ptr":
+            values.append(ct.c_ssize_t(value))
+        elif kind == "ptrs":
+            values.append((ct.c_ssize_t * max(len(value), 1))(*value))
+        elif kind == "null":
+            values.append(None)
         else:
             array = np.ascontiguousarray(value, dtype=float)
             values.append((ct.c_double * max(len(array), 1))(*array))
@@ -70,15 +81,22 @@ def call_wasm(rt: _Runtime, name: str, args: list[Arg]) -> Any:
     values: list[Any] = []
     buffers: list[int] = []
     outputs: list[tuple[int, Any]] = []
+    int_outputs: list[tuple[int, Any]] = []
     for kind, value in args:
-        if kind in ("i", "d"):
+        if kind in ("i", "d", "ptr"):
             values.append(value)
             continue
-        ptr = (
-            rt.write_ints(list(value))
-            if kind == "ints"
-            else rt.write(np.ascontiguousarray(value, dtype=float))
-        )
+        if kind == "null":
+            values.append(0)
+            continue
+        if kind in ("ints", "ptrs"):
+            # wasm32: pointers are table indices of 32 bits
+            ptr = rt.write_ints(list(value))
+        elif kind == "iout":
+            ptr = rt.write_ints([0] * len(value))
+            int_outputs.append((ptr, value))
+        else:
+            ptr = rt.write(np.ascontiguousarray(value, dtype=float))
         buffers.append(ptr)
         values.append(ptr)
         if kind == "out":
@@ -91,5 +109,11 @@ def call_wasm(rt: _Runtime, name: str, args: list[Arg]) -> Any:
     # Memory can move when it grows, so read the outputs only now
     for ptr, out in outputs:
         out[:] = rt.view(ptr, len(out))
+    if int_outputs:
+        base = ct.addressof(rt.memory.data_ptr(rt.store).contents)
+        for ptr, out in int_outputs:
+            out[:] = np.ctypeslib.as_array(
+                (ct.c_int32 * len(out)).from_address(base + ptr)
+            )
     rt.free(*buffers)
     return result

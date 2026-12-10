@@ -1249,6 +1249,10 @@ class Executor:
         Run the unedited structure on `model` itself, with only its free
         parameter values (a fit's working copy, which the caller restores),
         instead of on an IEEE copy; variables it doesn't have are ignored
+    native
+        Let `execute` run eligible value-only trees of a `Native` integrator in
+        mxl-solvers' C op-tree executor (`_native_tree`); False runs everything
+        in Python (the reference)
 
     """
 
@@ -1259,6 +1263,7 @@ class Executor:
         *,
         carrier: DerivativeCarrier | None = None,
         in_place: bool = False,
+        native: bool = True,
     ) -> None:
         """Run scenarios of `model`."""
         self.model = model
@@ -1267,6 +1272,7 @@ class Executor:
             NoDerivatives() if carrier is None else carrier
         )
         self.in_place = in_place
+        self.native = native
         self._models: dict[Structure, DynamicModel] = {}
         self._defaults: dict[Structure, Checkpoint] = {}
         self._data: Mapping[str, tuple[float, ...]] = {}
@@ -1485,7 +1491,9 @@ class Executor:
 
         A failed scenario with `allowFailure` gives None, its continuations too;
         any other failure raises. Output frames are those of `NoDerivatives`;
-        other carriers hold their own results.
+        other carriers hold their own results. With `native`, value-only trees of
+        a `Native` integrator run in mxl-solvers' C op-tree executor
+        (`_native_tree.run`, #296); the rest here.
         """
         out: dict[str, list[pd.DataFrame]] = {}
         failed: set[str] = set()
@@ -1506,6 +1514,11 @@ class Executor:
             for child in node.children:
                 walk(child, end)
 
+        if isinstance(self.carrier, NoDerivatives) and self.native:
+            # mxl-solvers' op-tree executor for what it can run (#296)
+            from mxlpy.analysis import _native_tree  # noqa: PLC0415
+
+            roots = _native_tree.run(self, roots, out, failed)
         for root in roots:
             walk(root, self.initial())
         names = report if report is not None else set(out) | failed

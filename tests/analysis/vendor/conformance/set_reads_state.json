@@ -1,0 +1,196 @@
+{
+ "name": "set_reads_state",
+ "description": "`initialise` whose parameter expression reads the incoming state (`param.k = init.x / 4`, read before the reset), then mid-run `k = x / 4` with dk/d\u03b8 from the state's sensitivities.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "x0"
+ ],
+ "directions": [
+  "x0",
+  "k"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": true,
+   "ops": [
+    {
+     "op": "set",
+     "pre": "k_from_x",
+     "pre_params": [
+      "k"
+     ],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "set",
+     "pre": "k_from_x",
+     "pre_params": [
+      "k"
+     ],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 2.0
+    },
+    "S": {
+     "x0": {
+      "x": 1.0
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 0.7357588823428847
+    },
+    "S": {
+     "x0": {
+      "x": 0.36787944117144233
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.6121410555967108
+    },
+    "S": {
+     "x0": {
+      "x": 0.24977200043560172
+     }
+    }
+   }
+  ],
+  "checkpoints": [
+   {
+    "node": 0,
+    "x": {
+     "x": 0.6121410555967108
+    },
+    "S": {
+     "x0": {
+      "x": 0.24977200043560172
+     }
+    },
+    "p": {
+     "k": 0.18393972058572117,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "P": {
+     "x0": {
+      "k": 0.09196986029286058,
+      "x0": 1.0,
+      "a": 0.0
+     }
+    },
+    "offset": 2.0
+   }
+  ]
+ }
+}
