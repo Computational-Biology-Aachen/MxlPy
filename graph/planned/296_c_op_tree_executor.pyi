@@ -176,4 +176,77 @@ Start here:
   mxl-solvers `c/{fit_experiments,discrete_adjoint,jacobian_wrapper,cvodes_wrapper}.*`, `scripts/vendor.sh`,
   `docs/DESIGN.md`; mxlpy-native `c/mxn_solvers.c`; green-sloth `src/lib/validation/*`; mxlweb-core
   `src/{workers,backends/wasm,fit,modelIr.ts}`, `src-c/`; mxl-e2e `e2e/{analysis,validation_goldens}.py`.
+
+Grill decisions (2026-12-10, second pass: the open slices):
+- ForwardCarrier dispatch: eligible trees with forward sensitivities run in C `run_tree`: S/P through IntegrateTo,
+  SetValues gradients from compiled functions linked into the model module (never per-op Python/JS callbacks),
+  `initialise` chain factors as the root's S/P, a parameter set to an expression over fitted parameters as a P
+  row, steady states by C's IFT with the host's link matrix. Moving boundaries (dτ/dθ, Phase 3b) stay Python.
+  Gate: on every golden scenario C == Python on S rows AND both == central finite differences (DA: C == Python
+  alone misses a bug both share).
+- Scenario fit conditions (user, was: whole fit → Python if any condition is ineligible): `fit/_native.py` stops
+  rejecting `kind == "scenario"`; eligible conditions are op-tree experiments for `mxn_fit_init_tree`, and an
+  ineligible one (Edit inside a `from` chain, moving boundary, …) becomes a **host experiment** in the C fit
+  session: a function pointer returns its residuals and forward-sensitivity Jacobian, computed by the Python
+  executor (ForwardCarrier, the same Native solver settings via `_native_tree.solver_settings`); ctypes callback
+  on llvm, imported function on wasm. A failed host experiment is a rejected step like a failed C op; the cancel
+  hook and priors/bounds stay in C. INFO log per fit naming each host-evaluated condition and its reason.
+  SIGNATURE (C ABI): new host-experiment export → MXN_ABI_VERSION 9 → 10 with MxlPy's NATIVE_ABI and the wasm
+  check, mxlpy-native 0.12.0 on PyPI (mxl-solvers `fit_tree.c` gets the experiment kind; vendor; rebuild
+  solvers.wasm). Model handles: one per distinct root structure, deduplicated by content, compiled eagerly before
+  iteration 1 (compile failures surface at the start), no cap. (researched: AMICI/D2D/COPASI never mix engines,
+  AMICI refuses; D2D dedupes conditions by checksum)
+- Rejection cap 8 stays internal; a failure at the start point is a `FitFailure` (multi-start keeps its other
+  starts), for scenario conditions and host experiments too.
+- Host split below roots in `execute` (values only): MxlPy and the mxlweb-core interpreter split NoDerivatives
+  trees at an Edit, map the checkpoint by name (`_edit` semantics: kept by name, new from the edited model's
+  defaults) and call `run_tree` per single-structure segment; replaces the whole-root-tree Python fallback. Trees
+  carrying S with an Edit below a root stay Python (`_edit` doesn't remap S; S remapping is not designed). A
+  golden executor scenario and an mxl-e2e case cover it (DA: two host implementations drift; the shared e2e case
+  is the guard).
+- mxlweb-core per-op fallback (mxl-web's pure-JS / Pyodide backends): values only; an analysis needing S there
+  raises "needs the wasm backend". It runs the conformance vectors with solver tolerances one per-backend factor
+  below the vector's (default 1e4, floored at 1e-12 so stiff vectors don't stall) and an explicit per-backend skip
+  list (S vectors, unsupported solver ids) printed in the test output. (researched: AMICI's SBML suite tightens
+  per backend by 1e4 / 1e2 and skips via NotImplementedError; BioSimulators skip exceptions) (DA argued for
+  wasm-only; user kept the fallback)
+- Cancel in the browser: like FitSession: one `run_tree` call per single-structure subtree / scenario, cancel by
+  not sending the next, `worker.terminate()` as the hard stop. No C-side polling, no SharedArrayBuffer (no site
+  is cross-origin isolated; GitHub Pages can't set COOP/COEP). (researched: Pyodide's SAB interrupt buffer needs
+  isolation; COPASI.js only terminates)
+- mxl-e2e MxlPy vs mxlweb-core on every green-sloth analysis: both sides on the same C solver and settings at
+  solver rtol = atol = 1e-10, compared at the Emit grid points each side computes (no resampling). Metric per
+  column: max |a-b| / (|b| + 1e-10·max|column|) <= 1e-7, max relative error reported per analysis; a stiff
+  analysis that can't meet it gets an explicit per-analysis override with a reason. (researched: builds of one
+  solver differ across platforms (libm, FMA → other step sequences); SUNDIALS compares 4 digits, AMICI rtol 1e-5)
+  (DA proposed a measured per-analysis baseline; user kept the fixed bound)
+- mxlweb-core FitSession stays on the flat `fit_init` layout; op-tree fits in TS get a new TODO.md entry.
+- `param.` step durations: backwards compatible (number | expression string), mxl-schemas minor bump + fixtures;
+  the TS interpreter resolves them numerically at the current parameter values, no dτ in TS (a TS fit over a
+  `param.` duration is unsupported; say so in the error).
+- cvode.wasm: fail on > 50% growth of the shipped (optimized) build; report the delta in KB in the commit.
+- mxl-solvers `docs/DESIGN.md` holds the user's uncommitted DE-suite design: don't commit it. The D-entry text
+  goes into `docs/design/op-tree.md`; a TODO.md line tracks adding it to DESIGN.md once the user commits that.
+- Eligibility table (DA): every `eligible` / `_c_eligible` reason is listed in one place (docstring or a table in
+  `docs/design/op-tree.md`) and each reason has a test that it routes to Python / a host experiment.
+Fold-ins (unchanged): mxl-schemas `param.` durations; mxlweb-core re-vendor (CVODES + lmder_bc, now at ABI 10);
+  green-sloth#124 ready once mxl-schemas#4 is in. Not folded in: the flaky
+  `test_native_models_with_equal_content_share_the_code[wasm]`, #294 `Candidate.min_spacing`.
+Devil's advocate (second pass, 9 points): folded in: finite-difference gate on S; INFO log + eager handle
+  compile; host split values-only (S across Edit unaddressed); floor on the tightened fallback tolerance + explicit
+  "needs wasm" error; SAB cancel dropped (dead on Pages); eligibility table; D-entry tracked. Corrected: "host
+  callbacks per SetValues" was a misreading (compiled into the module). Tradeoffs the user decided: whole-fit
+  fallback vs mixing (user overturned: mix via host experiments); wasm-only vs fallback (kept fallback); fixed vs
+  measured e2e bound (kept fixed); KB budget vs 50% (kept 50%).
+Start here (remainder):
+- pkg-py/MxlPy/src/mxlpy/analysis/_native_tree.py:525 `eligible` — admit ForwardCarrier; S/P marshalling in
+  `call_tree` (618) / `run` (774); host split replacing `_structure_changes` fallback (435).
+- misc/mxl-solvers/c/fit_tree.c — host-experiment kind (function pointer: residuals + Jacobian, status); push,
+  then mxlpy-native `c/mxn_solvers.c` export + ABI 10 + 0.12.0.
+- pkg-py/MxlPy/src/mxlpy/fit/_native.py:229 — drop the scenario rejection; build op-tree / host experiments,
+  eager handle table, INFO log.
+- pkg-js/mxlweb-core/src — `./analysis` port + wasm executor + per-op fallback (values only), host split, re-vendor.
+- Dependents to keep working: `tests/analysis/test_golden_executor.py`, `test_op_tree_conformance.py`,
+  `test_execute.py`, scenario fit tests, `design.*` on scenarios, `_tree._native_fast_path` (unchanged), mxl-e2e
+  `e2e/analysis.py`, green-sloth `validation.golden.json`.
 """
