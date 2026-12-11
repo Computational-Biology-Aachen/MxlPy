@@ -242,3 +242,36 @@ def test_initial_assignments_and_division_by_zero() -> None:
     res = analysis.execute(m, _analysis(scenarios))
     assert _rel(res.scenarios["base"]["x"], [4.0]) < 1e-6
     assert np.isinf(res.scenarios["base"]["inv"].iloc[0])
+
+
+def _total(spectrum: pd.Series) -> float:
+    return np.sum(spectrum)
+
+
+def _uptake(light: float, x: float) -> float:
+    return light * x
+
+
+def test_set_data_reads_the_analysis_data_on_native() -> None:
+    """The C executor's eligibility check builds edited models with the file's data."""
+    native = pytest.importorskip("mxlpy.integrators").Native
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_data("spectrum", pd.Series(np.ones(3)))
+        .add_derived("light", _total, args=["spectrum"])
+        .add_reaction("v", _uptake, args=["light", "x"], stoichiometry={"x": -1})
+    )
+    a = _analysis(
+        {
+            "dim": {
+                "edits": [
+                    {"setData": "spectrum", "to": {"type": "Name", "value": "data.dim"}}
+                ],
+                "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+            }
+        },
+        data={"dim": [0.1, 0.2, 0.2]},
+    )
+    x = analysis.execute(model, a, integrator=native).scenarios["dim"]["x"]
+    assert x.iloc[-1] == pytest.approx(np.exp(-0.5), rel=1e-5)

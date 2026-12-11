@@ -988,6 +988,8 @@ def run(
     rest: list[TreeNode] = []
     items: list[_Item] = []
     for i, root in enumerate(roots):
+        # setData edits read the analysis' data, as in Executor.run
+        executor._data = root.scenario.data  # noqa: SLF001
         if (why := eligible(executor, root)) is not None:
             _LOGGER.debug("Scenario %s runs in Python: %s", root.scenario.name, why)
             rest.append(root)
