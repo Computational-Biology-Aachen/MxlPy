@@ -28,7 +28,10 @@ import pandas as pd
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy.analysis._native_tree import SOLVERS
+from mxlpy.fit import _native_tree as _tree
 from mxlpy.fit._gradient import GradientResidual, _TransformedGradient
+from mxlpy.fit._joint import _JointGradient
+from mxlpy.fit._problem import _RenamedJoint
 from mxlpy.fit.callbacks import untracked
 from mxlpy.fit.losses import GaussianNll, as_noise
 from mxlpy.fit.penalties import (
@@ -201,11 +204,12 @@ def _prior_rows(penalised: _PenalisedGradient, names: list[str]) -> list[_PriorR
 
 def _unwrap(
     residual_fn: Residual,
-) -> tuple[GradientResidual, set[str], _PenalisedGradient | None]:
+) -> tuple[GradientResidual | _JointGradient, set[str], _PenalisedGradient | None]:
     """The fit's residual, its log-fitted names and its penalties (if any).
 
     The wrappers are `_TransformedGradient(_PenalisedGradient(GradientResidual))`,
-    each optional: penalties apply to the untransformed values.
+    each optional: penalties apply to the untransformed values. Joint fits
+    (`_JointGradient`) run as op-tree fits (`_native_tree`).
     """
     log: set[str] = set()
     inner: Any = residual_fn
@@ -216,8 +220,54 @@ def _unwrap(
         penalised, inner = inner, inner.inner
     if isinstance(inner, GradientResidual):
         return inner, log, penalised
+    if isinstance(inner, _JointGradient):
+        return inner, log, penalised
     msg = "The native backend needs residual vectors, fit with one of the residual functions of mxlpy.fit.residuals"
     raise TypeError(msg)
+
+
+def _observations(residual: GradientResidual) -> tuple[pd.DataFrame, Array, Array]:
+    """The data as a frame, its values (NaN: not compared) and each target's scale.
+
+    The compiled residual of an entry is (model - data) / scale, as the
+    residual vector of `residual`: standard-scaled data (constant columns
+    left out), 1 / sigma of constant absolute Gaussian noise, else 1.
+    Raises `NativeUnsupported` for noise the compiled loop can't express.
+    """
+    s = residual.settings
+    data = s.data
+    names = residual.names
+    raw = data.to_frame().T if isinstance(data, pd.Series) else data
+    values_y = raw.to_numpy(dtype=float).copy()
+    if residual.scaled:
+        # A Series' scale is one number, a DataFrame's one per column
+        scale = (
+            np.full(len(names), float(s.scale))
+            if np.isscalar(s.scale)
+            else np.asarray(pd.Series(s.scale).reindex(names), dtype=float)
+        )
+        # Constant columns are skipped by the losses, so they are missing data here
+        values_y[:, ~(np.isfinite(scale) & (scale > 0))] = np.nan
+        scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
+    elif residual.noise is not None:
+        # GaussianNll: residuals weighted by 1 / sigma per observable
+        noise = as_noise(cast(GaussianNll, s.loss_fn).noise)
+        sigma = noise.absolute
+        if not residual.noise.is_constant:
+            msg = "relative noise and detection limits can't be compiled"
+            raise NativeUnsupported(msg)
+        if isinstance(sigma, pd.DataFrame):
+            msg = "sigma per data point can't be compiled"
+            raise NativeUnsupported(msg)
+        scale = (
+            np.asarray(sigma.reindex(names), dtype=float)
+            if isinstance(sigma, pd.Series)
+            else np.full(len(names), float(cast(float, sigma)))
+        )
+    else:
+        scale = np.ones(len(names))
+
+    return raw, values_y, scale
 
 
 def _build(
@@ -266,7 +316,6 @@ def _build(
     finally:
         _apply_updates(values, s)
 
-    data = s.data
     names = residual.names
     derived = [n for n in names if n not in var_names]
     target_kind = [_TARGET_STATE if n in var_names else _TARGET_DERIVED for n in names]
@@ -274,36 +323,7 @@ def _build(
         var_names.index(n) if n in var_names else derived.index(n) for n in names
     ]
 
-    raw = data.to_frame().T if isinstance(data, pd.Series) else data
-    values_y = raw.to_numpy(dtype=float).copy()
-    if residual.scaled:
-        # A Series' scale is one number, a DataFrame's one per column
-        scale = (
-            np.full(len(names), float(s.scale))
-            if np.isscalar(s.scale)
-            else np.asarray(pd.Series(s.scale).reindex(names), dtype=float)
-        )
-        # Constant columns are skipped by the losses, so they are missing data here
-        values_y[:, ~(np.isfinite(scale) & (scale > 0))] = np.nan
-        scale = np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)
-    elif residual.noise is not None:
-        # GaussianNll: residuals weighted by 1 / sigma per observable
-        noise = as_noise(cast(GaussianNll, s.loss_fn).noise)
-        sigma = noise.absolute
-        if not residual.noise.is_constant:
-            msg = "relative noise and detection limits can't be compiled"
-            raise NativeUnsupported(msg)
-        if isinstance(sigma, pd.DataFrame):
-            msg = "sigma per data point can't be compiled"
-            raise NativeUnsupported(msg)
-        scale = (
-            np.asarray(sigma.reindex(names), dtype=float)
-            if isinstance(sigma, pd.Series)
-            else np.full(len(names), float(cast(float, sigma)))
-        )
-    else:
-        scale = np.ones(len(names))
-
+    raw, values_y, scale = _observations(residual)
     ovr_idx: list[int] = []
     seg_ovr = np.zeros(0)
     if residual.kind == "steady_state":
@@ -502,6 +522,14 @@ class _LlvmFit:
     def free(self) -> None:
         self.lib.mxn_fit_free()
 
+    def call(self, name: str, args: list[Arg]) -> Any:
+        return call_llvm(getattr(self.lib, name), args)
+
+    def host(self, host: _tree.HostEvaluator) -> tuple[int, Any]:
+        """The host experiments' function address, and what keeps it alive."""
+        fn = _tree.llvm_host(host)
+        return int(ct.cast(fn, ct.c_void_p).value or 0), fn
+
 
 class _WasmFit:
     """solvers.wasm's mxn_fit_* through wasmtime.
@@ -563,6 +591,13 @@ class _WasmFit:
     def free(self) -> None:
         if not self.trapped:
             self._call("mxn_fit_free", [])
+
+    def call(self, name: str, args: list[Arg]) -> Any:
+        return self._call(name, args)
+
+    def host(self, host: _tree.HostEvaluator) -> tuple[int, Any]:
+        """The host experiments' table index (a new one per fit)."""
+        return _tree.wasm_host(host, self.rt), None
 
 
 def _trapped(e: Exception) -> str:
@@ -754,12 +789,18 @@ def least_squares(
     The scipy backend keeps Uniform and LogUniform as pseudo-residual rows
     (zero inside the box): at a MAP on a bound the two backends can stop at
     slightly different points, the compiled loop exactly on the bound.
+    Analysis-scenario conditions and joint fits run as op-tree fits
+    (`_native_tree`): each `from` prefix once per evaluation, a condition the
+    executor can't run (no scenario, a moving switch time, ...) as a host
+    experiment evaluated in Python within the same compiled loop, logged at
+    INFO with its reason.
     Fits the compiled loop can't express fall back to the scipy backend with a
     one-time warning: models that don't lower or use arrays, events, a
     `postprocess_fn`, fitted initial values or initial values depending on
-    fitted parameters, relative noise, scenarios, other priors (Laplace, Beta,
-    Skewnorm, GaussianKde) and penalties, joint fits, no working Native
-    backend, and a trap in the wasm backend (for that fit only).
+    fitted parameters, relative noise, other priors (Laplace, Beta, Skewnorm,
+    GaussianKde) and penalties, joint fits none of whose conditions runs in
+    the tree, conditions on different integrators, no working Native backend,
+    and a trap in the wasm backend (for that fit only).
     """
     # Progress tracking can't see into the compiled loop, only the fallbacks
     tracked_fn, residual_fn = residual_fn, untracked(residual_fn)
@@ -777,6 +818,17 @@ def least_squares(
         )
     to_inner = getattr(residual_fn, "to_inner", lambda x: x)
     values = cast(dict[str, float], to_inner(p0))
+    if isinstance(residual, _JointGradient) or residual.kind == "scenario":
+        return _least_squares_tree(
+            residual,
+            values,
+            log,
+            penalised,
+            tracked_fn,
+            p0=p0,
+            bounds=bounds,
+            max_nfev=max_nfev,
+        )
     runner = residual.settings.runner
     try:
         backend, solver, rtol, atol = _solver_settings(runner)
@@ -804,8 +856,22 @@ def least_squares(
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
             tracked_fn, p0, bounds
         )
-
     fitted = {k: float(pars[i]) for k, i in zip(values, problem.theta, strict=True)}
+    return _finish(
+        fitted, info, failed=str(failed), priors=priors, log=log, tracked_fn=tracked_fn
+    )
+
+
+def _finish(
+    fitted: dict[str, float],
+    info: int,
+    *,
+    failed: str,
+    priors: list[_PriorRow],
+    log: set[str],
+    tracked_fn: Residual,
+) -> Result[OptimisationState]:
+    """The minimizer's result from the compiled loop's fitted (natural) values."""
     for name in dict.fromkeys(r.name for r in priors if r.at_edge(fitted[r.name])):
         _LOGGER.warning(
             "The fit stopped at the edge of the support of the prior of %r", name
@@ -825,3 +891,210 @@ def least_squares(
         _LOGGER.warning(msg)
         return Result(FitFailure(extra_info=[msg]))
     return Result(OptimisationState(parameters=parameters, residual=float(loss)))
+
+
+def _tree_parts(
+    residual: GradientResidual | _JointGradient,
+) -> list[tuple[GradientResidual, dict[str, str], float]]:
+    """The fit's conditions: each residual, its source, its squares factor.
+
+    The source maps each model parameter a part fits to the fitted name it
+    reads (itself, but for condition-specific names). A single residual
+    keeps factor 1 (as the flat compiled fit); a joint fit's parts are
+    weighted like `_JointGradient.residuals`.
+    """
+    if isinstance(residual, GradientResidual):
+        return [(residual, {k: k for k in residual.settings.p_names}, 1.0)]
+    factors = residual._factors()  # noqa: SLF001
+    sources = (
+        residual.sources
+        if isinstance(residual, _RenamedJoint)
+        else [{k: k for k in names} for names in residual.names]
+    )
+    return [
+        (part, dict(src), float(c))
+        for part, src, c in zip(residual.parts, sources, factors, strict=True)
+    ]
+
+
+def _least_squares_tree(
+    residual: GradientResidual | _JointGradient,
+    values: dict[str, float],
+    log: set[str],
+    penalised: _PenalisedGradient | None,
+    tracked_fn: Residual,
+    *,
+    p0: dict[str, float],
+    bounds: Bounds,
+    max_nfev: int,
+) -> Result[OptimisationState]:
+    """Scenario conditions (and joint fits) as an op-tree fit (`_native_tree`, #296)."""
+    try:
+        parts = _tree_parts(residual)
+    except TypeError as e:
+        _warn_once(f"Fitting with scipy instead of the compiled loop, as {e}")
+        return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
+            tracked_fn, p0, bounds
+        )
+    names = list(values)
+    try:
+        backend, solver, rtol, atol = _common_settings(parts)
+        priors = [] if penalised is None else _prior_rows(penalised, names)
+        values = _off_box_edges(values, priors, log)
+        if outside := [r.name for r in priors if not r.contains(values[r.name])]:
+            msg = f"p0 of {outside[0]!r} lies outside the support of its prior"
+            return Result(FitFailure(extra_info=[msg]))
+        for part, source, _ in parts:
+            _apply_updates({k: values[v] for k, v in source.items()}, part.settings)
+        fit = _tree.build(parts, names, backend)
+        info, theta, failed = _run_tree(
+            fit,
+            residual,
+            parts,
+            theta0=[values[k] for k in names],
+            log=[int(k in log) for k in names],
+            priors=priors,
+            solver=solver,
+            rtol=rtol,
+            atol=atol,
+            max_nfev=max_nfev,
+        )
+    except _StartFailed as e:
+        return Result(FitFailure(extra_info=[str(e)]))
+    except NativeUnsupported as e:
+        for part, source, _ in parts:
+            _apply_updates({k: values[v] for k, v in source.items()}, part.settings)
+        _warn_once(f"Fitting with scipy instead of the compiled loop, as {e}")
+        return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
+            tracked_fn, p0, bounds
+        )
+    fitted = {k: float(theta[i]) for i, k in enumerate(names)}
+    return _finish(
+        fitted, info, failed=failed, priors=priors, log=log, tracked_fn=tracked_fn
+    )
+
+
+def _common_settings(
+    parts: list[tuple[GradientResidual, dict[str, str], float]],
+) -> tuple[str, int, float, float]:
+    """`_solver_settings` of the conditions' runners, which must agree."""
+    settings = {_solver_settings(p.settings.runner) for p, _, _ in parts}
+    if len(settings) != 1:
+        msg = "the conditions use different integrators"
+        raise NativeUnsupported(msg)
+    [only] = settings
+    return only
+
+
+def _host_rows(
+    residual: GradientResidual | _JointGradient,
+    parts: list[tuple[GradientResidual, dict[str, str], float]],
+) -> Any:
+    """`evaluate(part, updates, want_jac)` of the host experiments."""
+
+    def evaluate(
+        i: int,
+        updates: dict[str, float],
+        want_jac: bool,  # noqa: FBT001
+    ) -> tuple[Array, Array | None]:
+        part, _, c = parts[i]
+        if isinstance(residual, _JointGradient):
+            sub = residual._sub(i, updates)  # noqa: SLF001
+            res = np.sqrt(c) * part.residuals(sub)
+            jac = (
+                np.sqrt(c) * residual._pull(i, updates, part.jacobian(sub))  # noqa: SLF001
+                if want_jac
+                else None
+            )
+            return res, jac
+        res = part.residuals(updates)
+        return res, part.jacobian(updates) if want_jac else None
+
+    return evaluate
+
+
+def _set_hosts(
+    adapter: _LlvmFit | _WasmFit, fit: _tree.TreeFit, host: _tree.HostEvaluator
+) -> Any:
+    """Register the host experiments for the next init; what keeps their function alive."""
+    address, keep = adapter.host(host)
+    args: list[Arg] = [
+        ("i", len(fit.hosts)),
+        ("ints", [p.rows for p in fit.hosts]),
+        ("ptr", address),
+    ]
+    if (rc := int(adapter.call("mxn_fit_tree_host", args))) != 0:
+        msg = f"the compiled fit couldn't store its host conditions (code {rc})"
+        raise NativeUnsupported(msg)
+    return keep
+
+
+def _run_tree(
+    fit: _tree.TreeFit,
+    residual: GradientResidual | _JointGradient,
+    parts: list[tuple[GradientResidual, dict[str, str], float]],
+    *,
+    theta0: list[float],
+    log: list[int],
+    priors: list[_PriorRow],
+    solver: int,
+    rtol: float,
+    atol: float,
+    max_nfev: int,
+) -> tuple[int, Array, str]:
+    """The op-tree fit in C: (MINPACK info, θ, the last failed condition)."""
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    adapter = _adapter(fit.backend)
+    host = _tree.HostEvaluator(fit, _host_rows(residual, parts))
+    prior_args: list[Arg] = [
+        ("i", len(priors)),
+        ("ints", [r.col for r in priors]),
+        ("ints", [r.transform for r in priors]),
+        ("doubles", [r.lo for r in priors]),
+        ("doubles", [r.hi for r in priors]),
+        ("doubles", [r.scale for r in priors]),
+        ("doubles", [r.mult for r in priors]),
+    ]
+    with _LOCK:
+        handles = _tree.register(fit, adapter.call)
+        keep: Any = None
+        adapter.set_cancel(on=True)
+        try:
+            if fit.hosts:
+                keep = _set_hosts(adapter, fit, host)
+            if (rc := adapter.set_priors(prior_args)) != 0:
+                msg = f"the compiled fit couldn't store its priors (code {rc})"
+                raise NativeUnsupported(msg)
+            args = _tree.init_args(
+                fit, handles, theta0, log, solver=solver, rtol=rtol, atol=atol
+            )
+            rc = int(adapter.call("mxn_fit_init_tree", args))
+            if rc == _START_FAILED:
+                name = fit.failed_name(adapter.failed_experiment())
+                msg = f"the model can't be simulated at the start values ({name})"
+                raise _StartFailed(msg)
+            if rc != 0:
+                msg = f"the compiled fit couldn't start (code {rc})"
+                raise NativeUnsupported(msg)
+            info, used = _OUT_OF_EVALUATIONS, 0
+            while info == _OUT_OF_EVALUATIONS and used < max_nfev:
+                _check_cancelled()
+                n = min(_MAXFEV_CHUNK, max_nfev - used)
+                info = adapter.chunk(n)
+                used += n
+            theta = adapter.params(len(theta0))
+            failed = fit.failed_name(adapter.failed_experiment())
+        finally:
+            adapter.set_cancel(on=False)
+            adapter.free()
+            if not getattr(adapter, "trapped", False):
+                for h in handles:
+                    adapter.call("mxn_model_remove", [("i", h)])
+            del keep
+    for e in host.errors:
+        _LOGGER.debug("A host condition failed", exc_info=e)
+    if info == _CANCELLED:
+        _check_cancelled()
+        raise Cancelled
+    return info, theta, failed

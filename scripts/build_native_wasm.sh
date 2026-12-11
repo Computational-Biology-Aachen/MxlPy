@@ -14,7 +14,7 @@ command -v emcc >/dev/null || { echo "emcc not found; install and activate emsdk
 cd "$src/c"
 MATH=(exp log sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh pow)
 EXPORTS='"_mxn_abi_version","_mxn_set_model","_mxn_radau","_mxn_lsoda","_mxn_cvode","_mxn_cvode_sens","_mxn_eval_rows","_malloc","_free"'
-for f in set_fns set_cancel_fn set_priors init init_tree chunk failed_experiment nfev residual_norm params predictions jacobian free; do EXPORTS+=",\"_mxn_fit_$f\""; done
+for f in set_fns set_cancel_fn set_priors init init_tree tree_host chunk failed_experiment nfev residual_norm params predictions jacobian free; do EXPORTS+=",\"_mxn_fit_$f\""; done
 for f in model_add model_remove model_clear run_tree tree_rows tree_x_len tree_p_len tree_get_rows tree_status tree_checkpoint tree_free; do EXPORTS+=",\"_mxn_$f\""; done
 for f in set_fns vjp; do EXPORTS+=",\"_mxn_adjoint_$f\""; done
 for f in forward backward replay free tape_steps tape_bytes; do EXPORTS+=",\"_mxn_da_$f\""; done
