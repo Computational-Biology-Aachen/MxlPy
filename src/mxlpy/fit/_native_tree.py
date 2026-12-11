@@ -34,6 +34,7 @@ from __future__ import annotations
 import ctypes as ct
 import itertools
 import logging
+import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -74,7 +75,7 @@ if TYPE_CHECKING:
     from mxlpy.integrators._native.calls import Arg
     from mxlpy.types import Array
 
-__all__ = ["HostPart", "TreeFit", "build"]
+__all__ = ["HostPart", "TreeFit", "WasmSlot", "build"]
 
 _LOGGER = logging.getLogger(__name__)
 _TARGET_STATE, _TARGET_DERIVED = 0, 1
@@ -355,6 +356,7 @@ def _add_part(
     factor: float,
     keys: dict[tuple[Any, ...], int],
     prefixes: dict[tuple[Any, ...], int],
+    label: str,
 ) -> None:
     """Lower part `i`'s chain onto the tree; raises `NativeUnsupported` (host).
 
@@ -421,7 +423,7 @@ def _add_part(
     fit.obs_n.append(n_obs)
     order = np.argsort(np.asarray(raw.index, dtype=float), kind="stable")
     fit.node_data.append((i, values_y if steady else values_y[order]))
-    fit.node_name.append(target.name)
+    fit.node_name.append(label)
     if parent < 0:
         _root(fit, root)
 
@@ -467,12 +469,15 @@ def build(
     parts: list[tuple[GradientResidual, dict[str, str], float]],
     theta: list[str],
     backend: str,
+    *,
+    labels: list[str] | None = None,
 ) -> TreeFit:
     """The tree of the parts' conditions; the others as host experiments.
 
     `parts`: each residual with its source (model parameter -> the fitted
     name in `theta` it reads) and its squares factor (its rows are scaled by
-    its root).
+    its root). `labels`: the conditions' names, for the log and messages
+    (default: their scenarios').
     Raises `NativeUnsupported` if no condition can be a node.
     """
     fit = TreeFit(backend=backend, theta=theta)
@@ -484,19 +489,17 @@ def build(
             try:
                 _add_part(
                     fit, i, residual, source, factor=factor, keys=keys,
-                    prefixes=prefixes,
+                    prefixes=prefixes, label=_label(residual, i, labels),
                 )  # fmt: skip
                 continue
             except NativeUnsupported as e:
                 why = str(e)
             except KeyError as e:
                 why = f"unknown name {e}"
-        rows = int(np.asarray(residual.mask).sum())
+        # with non-constant noise, two blocks per data point
+        rows = int(np.asarray(residual.mask).sum()) * residual.n_blocks
         fit.hosts.append(HostPart(i, rows, why))
-        scenario = residual.settings.scenario
-        fit.host_names.append(
-            scenario.name if scenario is not None else f"condition {i}"
-        )
+        fit.host_names.append(_label(residual, i, labels))
     if not fit.wire.parent:
         reasons = sorted({p.reason for p in fit.hosts})
         msg = f"no condition runs in the compiled tree ({'; '.join(reasons)})"
@@ -505,6 +508,14 @@ def build(
         _LOGGER.info("Fit condition %s is evaluated in Python: %s", name, p.reason)
     _derived(fit)
     return fit
+
+
+def _label(residual: GradientResidual, i: int, labels: list[str] | None) -> str:
+    """Condition `i`'s name: its label, else its scenario's."""
+    if labels is not None:
+        return labels[i]
+    scenario = residual.settings.scenario
+    return scenario.name if scenario is not None else f"condition {i}"
 
 
 def _derived(fit: TreeFit) -> None:
@@ -670,8 +681,39 @@ def llvm_host(host: HostEvaluator) -> Any:
     return _HOST_FN(fn)
 
 
-def wasm_host(host: HostEvaluator, rt: Any) -> int:
-    """`host` as a function in the wasm table; its index."""
+@dataclass
+class WasmSlot:
+    """A runtime's one table entry for host experiments, pointed at a fit's host.
+
+    The entry is added once per runtime (the table never shrinks); each fit
+    points it at its own `HostEvaluator` and releases it afterwards, so a
+    finished fit's models and data aren't kept alive.
+    """
+
+    index: int
+    store: Any
+    host: HostEvaluator | None = None
+
+    def release(self) -> None:
+        """Drop the fit's host (a call now fails the experiment)."""
+        self.host = None
+
+
+_SLOTS: weakref.WeakKeyDictionary[Any, WasmSlot] = weakref.WeakKeyDictionary()
+
+
+def wasm_host(host: HostEvaluator, rt: Any) -> WasmSlot:
+    """The runtime's host-experiment table entry, pointed at `host`."""
+    # a trap rebuilds the runtime's instance, with a new store and table
+    if (slot := _SLOTS.get(rt)) is None or slot.store is not rt.store:
+        slot = _new_slot(rt)
+        _SLOTS[rt] = slot
+    slot.host = host
+    return slot
+
+
+def _new_slot(rt: Any) -> WasmSlot:
+    """Add the runtime's host-experiment function to its table."""
     import wasmtime as wt  # noqa: PLC0415
 
     def read(ptr: int, n: int) -> Array:
@@ -688,6 +730,9 @@ def wasm_host(host: HostEvaluator, rt: Any) -> int:
     def fn(  # noqa: PLR0917 (the C signature)
         exp: int, n_theta: int, theta: int, want_jac: int, res: int, jac: int
     ) -> int:
+        host = slot.host
+        if host is None:
+            return 1
         try:
             status, r, j = host(exp, read(theta, n_theta), want_jac=bool(want_jac))
             if status:
@@ -704,9 +749,5 @@ def wasm_host(host: HostEvaluator, rt: Any) -> int:
 
     i32 = wt.ValType.i32()
     func = wt.Func(rt.store, wt.FuncType([i32] * 6, [i32]), fn)
-    return int(rt.table.grow(rt.store, 1, func))
-
-
-def call_for(backend: str) -> Callable[[str, list[Any]], Any]:
-    """A caller of the solver library's exports (`_native_tree._library`)."""
-    return nt._library(backend)  # noqa: SLF001
+    slot = WasmSlot(int(rt.table.grow(rt.store, 1, func)), rt.store)
+    return slot

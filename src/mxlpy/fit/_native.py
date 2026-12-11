@@ -19,7 +19,8 @@ from __future__ import annotations
 import ctypes as ct
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -596,8 +597,9 @@ class _WasmFit:
         return self._call(name, args)
 
     def host(self, host: _tree.HostEvaluator) -> tuple[int, Any]:
-        """The host experiments' table index (a new one per fit)."""
-        return _tree.wasm_host(host, self.rt), None
+        """The host experiments' table index (one per runtime), and its slot."""
+        slot = _tree.wasm_host(host, self.rt)
+        return slot.index, slot
 
 
 def _trapped(e: Exception) -> str:
@@ -811,7 +813,7 @@ def least_squares(
             raise
         # e.g. joint fits, whose residual vectors span several models
         _warn_once(
-            "Fitting with scipy instead of the compiled loop, as it only runs single fits"
+            "Fitting with scipy instead of the compiled loop, as it needs residual vectors"
         )
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
             tracked_fn, p0, bounds
@@ -946,7 +948,8 @@ def _least_squares_tree(
             return Result(FitFailure(extra_info=[msg]))
         for part, source, _ in parts:
             _apply_updates({k: values[v] for k, v in source.items()}, part.settings)
-        fit = _tree.build(parts, names, backend)
+        labels = getattr(residual, "labels", None)
+        fit = _tree.build(parts, names, backend, labels=labels)
         info, theta, failed = _run_tree(
             fit,
             residual,
@@ -986,18 +989,52 @@ def _common_settings(
     return only
 
 
+def _on_native(
+    part: GradientResidual, backend: str, solver: int, rtol: float, atol: float
+) -> GradientResidual:
+    """`part` with its runner on the tree's Native solver (one engine per fit).
+
+    Host experiments then integrate (and differentiate) with the same C
+    solver and tolerances as the tree's nodes, whatever the runner's own
+    integrator. A runner without an integrator stays as it is.
+    """
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    runner = part.settings.runner
+    if not hasattr(runner, "integrator"):
+        return part
+    method = {v: k for k, v in SOLVERS.items()}[solver]
+    integrator = partial(
+        Native,
+        backend=cast(Any, backend),
+        method=cast(Any, method),
+        rtol=rtol,
+        atol=atol,
+    )
+    try:
+        runner = replace(cast(Any, runner), integrator=integrator)
+    except TypeError:
+        return part
+    settings = replace(part.settings, runner=runner)
+    return GradientResidual(part.fn.func, settings)
+
+
 def _host_rows(
     residual: GradientResidual | _JointGradient,
     parts: list[tuple[GradientResidual, dict[str, str], float]],
+    hosts: list[int],
+    settings: tuple[str, int, float, float],
 ) -> Any:
-    """`evaluate(part, updates, want_jac)` of the host experiments."""
+    """`evaluate(part, updates, want_jac)` of the host experiments (parts `hosts`)."""
+    on_native = {i: _on_native(parts[i][0], *settings) for i in hosts}
 
     def evaluate(
         i: int,
         updates: dict[str, float],
         want_jac: bool,  # noqa: FBT001
     ) -> tuple[Array, Array | None]:
-        part, _, c = parts[i]
+        _, _, c = parts[i]
+        part = on_native[i]
         if isinstance(residual, _JointGradient):
             sub = residual._sub(i, updates)  # noqa: SLF001
             res = np.sqrt(c) * part.residuals(sub)
@@ -1046,7 +1083,15 @@ def _run_tree(
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     adapter = _adapter(fit.backend)
-    host = _tree.HostEvaluator(fit, _host_rows(residual, parts))
+    host = _tree.HostEvaluator(
+        fit,
+        _host_rows(
+            residual,
+            parts,
+            [p.index for p in fit.hosts],
+            (fit.backend, solver, rtol, atol),
+        ),
+    )
     prior_args: list[Arg] = [
         ("i", len(priors)),
         ("ints", [r.col for r in priors]),
@@ -1061,14 +1106,15 @@ def _run_tree(
         keep: Any = None
         adapter.set_cancel(on=True)
         try:
-            if fit.hosts:
-                keep = _set_hosts(adapter, fit, host)
             if (rc := adapter.set_priors(prior_args)) != 0:
                 msg = f"the compiled fit couldn't store its priors (code {rc})"
                 raise NativeUnsupported(msg)
             args = _tree.init_args(
                 fit, handles, theta0, log, solver=solver, rtol=rtol, atol=atol
             )
+            # last before init, which consumes them (also when it fails)
+            if fit.hosts:
+                keep = _set_hosts(adapter, fit, host)
             rc = int(adapter.call("mxn_fit_init_tree", args))
             if rc == _START_FAILED:
                 name = fit.failed_name(adapter.failed_experiment())
@@ -1091,6 +1137,8 @@ def _run_tree(
             if not getattr(adapter, "trapped", False):
                 for h in handles:
                     adapter.call("mxn_model_remove", [("i", h)])
+            if isinstance(keep, _tree.WasmSlot):
+                keep.release()
             del keep
     for e in host.errors:
         _LOGGER.debug("A host condition failed", exc_info=e)

@@ -3,9 +3,8 @@
 """Differentiable switch times of scenarios and protocols (#288 Phase 3b, #294).
 
 Durations are bound via `design.Free` and via expression-valued step
-durations in Python-built scenarios / protocols (`{"duration": <Value>}`).
-Allowing `param.` in step durations of analysis FILES is a follow-up in
-mxl-schemas, not part of this.
+durations (`{"duration": <Value>}`), in Python-built scenarios / protocols
+and in analysis files (mxl-schemas analysis spec_version 0.2).
 
 `bind_durations` evaluates the expressions at the model's parameter values
 before a scenario runs (keeping each under `"durationExpr"`), so offsets,

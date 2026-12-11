@@ -92,12 +92,14 @@ def _fit(
     start: dict[str, float] = START,
     allow_failure: bool = False,
     postprocess_fn: Any = None,
+    model: Any = None,
+    loss_fn: Any = fit.mean_squared,
 ) -> Any:
     p = setup_problem(
-        sc._model(),
+        sc._model() if model is None else model,
         conditions,
         start,
-        loss_fn=fit.mean_squared,
+        loss_fn=loss_fn,
         minimizer=minimizer,
         y0=None,
         protocol=None,
@@ -238,6 +240,14 @@ def test_host_experiments_on_both_backends(
     assert len(tree.hosts) == 1
     for k, v in sc.TRUE.items():
         assert abs(got[k] - v) / v < 1e-6
+    if backend == "wasm":
+        # one table entry per runtime, reused by the next fit and released
+        slots = list(native_tree._SLOTS.values())
+        assert len(slots) == 1
+        assert slots[0].host is None
+        index = slots[0].index
+        _fit(conditions, NATIVE)
+        assert [s.index for s in native_tree._SLOTS.values()] == [index]
 
 
 def test_conditions_with_their_own_parameters_get_their_own_roots(
@@ -360,6 +370,10 @@ def test_host_reasons(
         got = _fit(conditions, NATIVE)
     [tree] = spy.fits
     assert [p.reason for p in tree.hosts] == ["it isn't an analysis scenario"]
+    assert (
+        "Fit condition plain is evaluated in Python: it isn't an analysis scenario"
+        in caplog.text
+    )
     for k, v in sc.TRUE.items():
         assert abs(got[k] - v) / v < 1e-6
 
@@ -390,3 +404,58 @@ def test_host_reason_per_setting(
     _fit(conditions, NATIVE, allow_failure=True, **kwargs)
     [e] = calls
     assert reason in str(e)
+
+
+def test_relative_noise_is_a_host_experiment_with_two_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-constant noise: two residual rows per data point on the host."""
+    spy = _Spy(monkeypatch)
+    scenarios = sc._scenarios()
+    conditions = {
+        "light": fit.Condition(
+            sc._values(scenarios["light"], sc.TIMES), scenario=scenarios["light"]
+        ),
+        "steps": fit.Condition(
+            sc._values(scenarios["steps"], [0.5, 1, 2, 3]),
+            scenario=scenarios["steps"],
+            noise=fit.Noise(absolute=0.01, relative=0.05),
+        ),
+    }
+    loss = fit.GaussianNll(0.01)
+    got = _fit(conditions, NATIVE, loss_fn=loss)
+    [tree] = spy.fits
+    [host] = tree.hosts
+    assert host.rows == 2 * 5 * 2  # 5 times x 2 columns, two blocks each
+    want = _fit(conditions, SCIPY, loss_fn=loss)
+    for k in sc.TRUE:
+        assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
+
+
+def test_initial_assignments_are_host_experiments(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every condition on such a model is: the fit falls back to scipy."""
+    from mxlpy import InitialAssignment, fns  # noqa: PLC0415
+
+    calls: list[Exception] = []
+    build = native_tree.build
+
+    def spy(*args: Any, **kw: Any) -> Any:
+        try:
+            return build(*args, **kw)
+        except Exception as e:
+            calls.append(e)
+            raise
+
+    monkeypatch.setattr(native_tree, "build", spy)
+    m = sc._model()
+    m.add_parameter("s_twice", InitialAssignment(fn=fns.twice, args=["s_in"]))
+    conditions = _conditions([("light", sc.TIMES), ("steps", [0.5, 1, 2, 3])])
+    with caplog.at_level(logging.WARNING):
+        got = _fit(conditions, NATIVE, model=m)
+    [e] = calls
+    assert "the model has initial assignments" in str(e)
+    assert "scipy" in caplog.text
+    for k, v in sc.TRUE.items():
+        assert abs(got[k] - v) / v < 1e-6

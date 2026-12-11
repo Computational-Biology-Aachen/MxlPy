@@ -300,10 +300,13 @@ class _RenamedJoint(_JointGradient):
         parts: list[GradientResidual],
         p0: dict[str, float],
         sources: list[_Sources],
+        labels: list[str] | None = None,
     ) -> None:
         super().__init__(loss, parts, p0)
         names = list(p0)
         self.sources = sources
+        # the conditions' names, for messages
+        self.labels = labels
         self.names = [list(src) for src in sources]
         self.columns = [[names.index(v) for v in src.values()] for src in sources]
 
@@ -315,8 +318,12 @@ def _joint(
     parts: Sequence[tuple[FitResidual, _Settings[Any]]],
     sources: Sequence[_Sources],
     p0: dict[str, float],
+    labels: Sequence[str] | None = None,
 ) -> Any:
-    """The summed loss of `parts` (with derivatives if they all provide them)."""
+    """The summed loss of `parts` (with derivatives if they all provide them).
+
+    `labels`: the conditions' names, for messages (compiled fits log them).
+    """
 
     def loss(updates: dict[str, float]) -> float:
         return float(
@@ -333,6 +340,7 @@ def _joint(
         [GradientResidual(fn, settings) for fn, settings in parts],
         p0,
         list(sources),
+        None if labels is None else list(labels),
     )
 
 
@@ -576,7 +584,7 @@ class _Problem:
         if not self._direct:
             parts, sources = self._settings(model, list(p0), fixed)
             res = _minimize_joint(
-                _joint(parts, sources, p0),
+                _joint(parts, sources, p0, [part.name for part in self.parts]),
                 parts=parts,
                 p0=p0,
                 minimizer=self.minimizer,
