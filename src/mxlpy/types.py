@@ -425,6 +425,26 @@ class Derived:
         args[name] = cast(float, self.fn(*(args[arg] for arg in self.args)))
 
 
+def _calculate_ieee(element: Any, name: str, args: dict[str, Any]) -> None:
+    """`element.calculate_inpl`, dividing by zero as numpy and mxlweb do (inf / nan).
+
+    For the one evaluation at the initial state that builds a model's cache: a
+    value that is singular there (e.g. a conductance of zero flux) mustn't make
+    the whole model unusable.
+    """
+    try:
+        element.calculate_inpl(name, args)
+    except ZeroDivisionError:
+        ieee = {
+            k: np.float64(v) if type(v) in (float, int) else v for k, v in args.items()
+        }
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            element.calculate_inpl(name, ieee)
+        for k, v in ieee.items():
+            if k not in args:
+                args[k] = float(v) if isinstance(v, np.floating) else v
+
+
 @dataclass(kw_only=True, slots=True)
 class InitialAssignment:
     """Container for a derived value."""

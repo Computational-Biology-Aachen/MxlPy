@@ -41,6 +41,7 @@ from mxlpy.types import (
     Slider,
     StructureToken,
     Term,
+    _calculate_ieee,
 )
 from mxlpy.unit_inference import (
     MdText,
@@ -501,7 +502,7 @@ class OdeModelBuilder(TermsMixin, HiddenStatesMixin):
             | {"time": 0.0}
         )
         for name in order:
-            to_sort[name].calculate_inpl(name, dependent)
+            _calculate_ieee(to_sort[name], name, dependent)
 
         # Sort readouts. They may read everything computed above (parameters,
         # variables, derived values, fluxes, surrogate outputs) as well as
