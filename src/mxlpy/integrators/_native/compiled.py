@@ -77,6 +77,20 @@ class NativeBackendUnusable(ImportError):
     """
 
 
+def native_module() -> Any:
+    """`mxlpy.integrators.int_native`, which needs a Native backend installed.
+
+    Raises `NativeUnsupported` with its install hint (`pip install
+    "mxlpy[native]"`) if none is: callers that can run without Native fall
+    back, those that need it say what to install.
+    """
+    try:
+        from mxlpy.integrators import int_native  # noqa: PLC0415
+    except ImportError as e:
+        raise NativeUnsupported(str(e)) from e
+    return int_native
+
+
 def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any]]:
     """Backend of a Native integrator and a getter of its other options.
 
@@ -90,8 +104,9 @@ def native_options(integrator: IntegratorType) -> tuple[str, Callable[[str], Any
     """
     from mxlpy.forward_sensitivities._core import _unwrap  # noqa: PLC0415
     from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
-    from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
 
+    native = native_module()
+    Native, _pick_backend = native.Native, native._pick_backend  # noqa: SLF001
     base, kwargs = _unwrap(integrator)
     if not (isinstance(base, type) and issubclass(base, Native)):
         msg = "the integrator isn't Native"

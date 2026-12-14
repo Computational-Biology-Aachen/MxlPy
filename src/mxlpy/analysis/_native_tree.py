@@ -728,16 +728,21 @@ class Settings:
 def solver_settings(integrator: IntegratorType) -> Settings:
     """The C executor's settings of a `Native` (or `NativeOrScipy`) integrator.
 
-    Raises `NativeUnsupported` for other integrators and methods.
+    Raises `NativeUnsupported` for other integrators and methods, and without
+    a Native backend installed (its install hint).
     """
     from mxlpy.analysis._integrator import (  # noqa: PLC0415
         NativeOrScipy,
         radau5_tolerances,
     )
     from mxlpy.forward_sensitivities._core import _unwrap  # noqa: PLC0415
-    from mxlpy.integrators._native.compiled import native_options  # noqa: PLC0415
-    from mxlpy.integrators.int_native import Native, _pick_backend  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+        native_module,
+        native_options,
+    )
 
+    native = native_module()
+    Native, _pick_backend = native.Native, native._pick_backend  # noqa: SLF001
     base, keywords = _unwrap(integrator)
     kwargs = cast("dict[str, Any]", keywords)
     get: Callable[[str], Any]

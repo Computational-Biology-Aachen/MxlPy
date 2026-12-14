@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import subprocess
+import sys
 from typing import TYPE_CHECKING
 
 import pytest
@@ -170,3 +172,56 @@ def test_auto_without_a_working_backend_falls_back(
 
     monkeypatch.setattr(int_native, "_pick_backend", none_works)
     assert not _native.supports(functools.partial(Native))
+
+
+_WITHOUT_NATIVE = """
+import sys
+sys.modules["mxlpy_native"] = None
+sys.modules["wasmtime"] = None
+import numpy as np
+import pandas as pd
+from mxlpy import Model, analysis
+from mxlpy import adjoint_sensitivities as ads
+from mxlpy.analysis._native_tree import solver_settings
+from mxlpy.integrators._native.compiled import NativeUnsupported
+
+def rate(k, x):
+    return k * x
+
+m = (
+    Model()
+    .add_parameter("k", 1.0)
+    .add_variable("x", 1.0)
+    .add_reaction("v", rate, args=["k", "x"], stoichiometry={"x": -1})
+)
+try:
+    solver_settings(None)
+except NativeUnsupported as e:
+    assert 'pip install "mxlpy[native]"' in str(e), e
+else:
+    raise AssertionError("no error")
+# sensitivities and analyses that can run without Native still do
+[a] = analysis.from_file({"kind": "analysis", "analyses": [{"id": "a", "scenarios": {
+    "s": {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}}}}]})
+assert analysis.execute(m, a).scenarios["s"] is not None
+cot = pd.DataFrame({"x": [1.0, 1.0]}, index=[0.0, 1.0])
+assert ads.time_course(m, cot, ["k"], method="continuous_adjoint") is not None
+try:
+    ads.time_course(m, cot, ["k"], method="discrete_adjoint")
+except ValueError as e:
+    assert 'pip install "mxlpy[native]"' in str(e), e
+else:
+    raise AssertionError("no error")
+"""
+
+
+def test_without_native_backend_errors_name_the_install() -> None:
+    """Without a Native backend: callers fall back, those needing it name the install."""
+    out = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", _WITHOUT_NATIVE],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=600,
+    )
+    assert out.returncode == 0, out.stderr[-3000:]

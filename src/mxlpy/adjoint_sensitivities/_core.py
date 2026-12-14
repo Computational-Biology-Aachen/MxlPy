@@ -1096,7 +1096,11 @@ def _candidates(
         raise ValueError(msg)
     if method == "discrete_adjoint":
         if not discrete:
+            from mxlpy.integrators._native.backends import installed  # noqa: PLC0415
+
             msg = "Discrete adjoints need the Native integrator"
+            if not installed():
+                msg += ', which needs an optional backend: pip install "mxlpy[native]"'
             raise ValueError(msg)
         return ["discrete_adjoint"]
     if method == "continuous_adjoint":
