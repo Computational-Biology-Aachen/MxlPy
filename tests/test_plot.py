@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import cast
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,9 +12,11 @@ from matplotlib import pyplot as plt
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 
+from mxlpy.fit import AugmentedFit
 from mxlpy.plot import (
     add_grid,
     bars,
+    correction,
     grid_layout,
     heatmap,
     heatmap_from_2d_idx,
@@ -344,4 +349,24 @@ def test_identifiability_test() -> None:
     fig, axs = identifiability_test(test)
     assert len(axs) == 2
     assert list(axs)[1].get_title() == "flat direction found"
+    plt.close(fig)
+
+
+def test_correction_legend_with_several_data_sets_on_a_grid() -> None:
+    # Regression: with more than one row of axes, `axs[0]` was a row of axes,
+    # so the legend call raised for every result with several data sets
+    terms = ["a", "b", "c", "d"]
+    index = pd.MultiIndex.from_product([["ds1", "ds2"], [0.0, 1.0, 2.0]])
+    res = SimpleNamespace(
+        correction=pd.DataFrame(
+            np.arange(len(index) * len(terms), dtype=float).reshape(len(index), -1),
+            index=index,
+            columns=terms,
+        ),
+        scales=dict.fromkeys(terms, 2.0),
+    )
+    fig, axs = correction(cast(AugmentedFit, res), n_cols=3)
+    legend = next(iter(axs)).get_legend()
+    assert legend is not None
+    assert [t.get_text() for t in legend.get_texts()] == ["ds1", "ds2"]
     plt.close(fig)
