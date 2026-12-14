@@ -419,38 +419,27 @@ class LSTM(eqx.Module):
         self.n_hidden = n_hidden
         self.linear = eqx.nn.Linear(n_hidden, n_outputs, key=k2)
 
-    def __call__(
-        self,
-        x: Array,
-        *,
-        h: Array | None = None,
-        c: Array | None = None,
-    ) -> Array:
-        """Forward pass through the LSTM network.
+    def __call__(self, x: Array) -> Array:
+        """Forward pass of one sequence through the LSTM network.
+
+        Batch over sequences with ``jax.vmap``, as the loss functions do.
 
         Parameters
         ----------
         x
-            Input tensor of shape (seq_len, batch_size, n_inputs).
-        h
-            Optional initial hidden state (batch_size, n_hidden).
-        c
-            Optional initial cell state (batch_size, n_hidden).
+            Input sequence of shape (seq_len, n_inputs).
 
         Returns
         -------
-            Output tensor of shape (seq_len, batch_size, n_outputs).
+            Output of shape (n_outputs,), from the last hidden state.
 
         """
-        seq_len, batch_size, _ = x.shape
-        if h is None:
-            h = jnp.zeros((batch_size, self.n_hidden))
-        if c is None:
-            c = jnp.zeros((batch_size, self.n_hidden))
 
-        outputs = []
-        for t in range(seq_len):
-            h, c = self.lstm_cell(x[t], (h, c))
-            outputs.append(h)
-        outputs = jnp.stack(outputs, axis=0)
-        return jax.vmap(self.linear)(outputs)
+        def step(
+            state: tuple[Array, Array], xt: Array
+        ) -> tuple[tuple[Array, Array], None]:
+            return self.lstm_cell(xt, state), None
+
+        init = (jnp.zeros(self.n_hidden), jnp.zeros(self.n_hidden))
+        (h, _), _ = jax.lax.scan(step, init, x)
+        return self.linear(h)

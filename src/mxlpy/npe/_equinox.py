@@ -19,7 +19,6 @@ from typing import Self, cast
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 import optax
 import pandas as pd
 
@@ -35,6 +34,17 @@ __all__ = [
     "train_steady_state",
     "train_time_course",
 ]
+
+
+def _to_sequences(features: pd.Series | pd.DataFrame, n_samples: int) -> jax.Array:
+    """Reshape (sample, time)-indexed features to (samples, time, features).
+
+    The models are applied per sample with ``jax.vmap``, so the sample axis
+    comes first, matching the targets' rows.
+    """
+    return jnp.array(
+        features.to_numpy().reshape((n_samples, len(features) // n_samples, -1))
+    )
 
 
 @dataclass(kw_only=True)
@@ -84,19 +94,7 @@ class TimeCourse(AbstractEstimator):
 
         """
         idx = cast(pd.MultiIndex, features.index)
-        features_ = jnp.array(
-            np.swapaxes(
-                features.to_numpy().reshape(
-                    (
-                        len(idx.levels[0]),
-                        len(idx.levels[1]),
-                        len(features.columns),
-                    )
-                ),
-                axis1=0,
-                axis2=1,
-            ),
-        )
+        features_ = _to_sequences(features, n_samples=idx.get_level_values(0).nunique())
         # One has to implement __call__ on eqx.Module, so this should
         # always exist. Should really be abstract on eqx.Module
         pred = jax.vmap(self.model)(features_)  # type: ignore
@@ -217,6 +215,7 @@ class TimeCourseTrainer:
     optimizer: optax.GradientTransformation
     losses: list[pd.Series]
     loss_fn: LossFn
+    seed: int
 
     def __init__(
         self,
@@ -225,6 +224,8 @@ class TimeCourseTrainer:
         model: eqx.Module | None = None,
         optimizer: optax.GradientTransformation | None = None,
         loss_fn: LossFn = mean_abs_error,
+        *,
+        seed: int = 0,
     ) -> None:
         """Initialize the trainer with features, targets, and model.
 
@@ -235,13 +236,14 @@ class TimeCourseTrainer:
         targets
             DataFrame containing the target values for training
         model
-            Predefined neural network model (None to use default LSTM)
+            Predefined neural network model (None to use default LSTM).
+            It is applied to one (time, features) sequence per sample.
         optimizer
             Optimizer class to use for training (default: Adam)
-        device
-            Device to run the training on (default: DefaultDevice)
         loss_fn
             Loss function
+        seed
+            seed of random initialisation
 
         """
         self.features = features
@@ -252,7 +254,7 @@ class TimeCourseTrainer:
                 n_inputs=len(features.columns),
                 n_outputs=len(targets.columns),
                 n_hidden=1,
-                key=jnp.array([]),
+                key=jax.random.PRNGKey(seed),
             )
         self.model = model
         self.optimizer = (
@@ -260,6 +262,7 @@ class TimeCourseTrainer:
         )
         self.loss_fn = loss_fn
         self.losses = []
+        self.seed = seed
 
     def train(
         self,
@@ -278,15 +281,7 @@ class TimeCourseTrainer:
         """
         self.model, losses = _train(
             model=self.model,
-            features=jnp.array(
-                np.swapaxes(
-                    self.features.to_numpy().reshape(
-                        (len(self.targets), -1, len(self.features.columns))
-                    ),
-                    axis1=0,
-                    axis2=1,
-                )
-            ),
+            features=_to_sequences(self.features, n_samples=len(self.targets)),
             targets=jnp.array(self.targets.to_numpy()),
             epochs=epochs,
             optimizer=self.optimizer,
