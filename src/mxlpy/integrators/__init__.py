@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 from .abstract import IntegratorProtocol, IntegratorType
 from .int_scipy import Scipy
 from .utils import (
+    DetectOscillations,
+    DetectOscillationsScipY,
     OscillationDetector,
     detect_oscillations,
     detect_oscillations_scipy,
@@ -62,6 +64,8 @@ def __getattr__(name: str) -> object:
 __all__ = [
     "Assimulo",
     "DefaultIntegrator",
+    "DetectOscillations",
+    "DetectOscillationsScipY",
     "Diffrax",
     "IntegratorProtocol",
     "IntegratorType",

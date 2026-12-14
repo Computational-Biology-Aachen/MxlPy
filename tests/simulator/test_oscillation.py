@@ -8,10 +8,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pytest
+from scipy.integrate import solve_ivp
 
 from mxlpy import KineticModelBuilder, Simulator
 from mxlpy.fns import mass_action_1s
-from mxlpy.integrators import Scipy
+from mxlpy.integrators import DetectOscillations, DetectOscillationsScipY, Scipy
 from mxlpy.integrators.utils import detect_oscillations
 from mxlpy.types import NoSteadyState, OscillationDetected
 
@@ -142,6 +143,57 @@ def test_detect_oscillations_only_oscillating_species_listed() -> None:
     assert "flat" not in result.oscillating_species
 
 
+def _selkov(b: float, t_end: float) -> tuple[np.ndarray, np.ndarray]:
+    """Sel'kov glycolysis model (a = 0.08), sampled on [t_end - 100, t_end]."""
+    a = 0.08
+
+    def rhs(_t: float, y: np.ndarray) -> tuple[float, float]:
+        x, z = y
+        return (-x + a * z + x**2 * z, b - a * z - x**2 * z)
+
+    res = solve_ivp(
+        rhs,
+        (0.0, t_end),
+        [0.5, 0.5],
+        method="LSODA",
+        rtol=1e-8,
+        atol=1e-8,
+        t_eval=np.linspace(t_end - 100.0, t_end, 500),
+    )
+    return res.t, res.y.T
+
+
+@pytest.mark.parametrize("b", [0.87, 0.9, 1.0])
+def test_detect_oscillations_damped_selkov(b: float) -> None:
+    """Damped oscillations towards Sel'kov's stable spiral are not reported."""
+    t, y = _selkov(b, t_end=200.0)
+    assert DetectOscillations()(y, ["x", "y"], times=t) is None
+
+
+def test_detect_oscillations_selkov_limit_cycle() -> None:
+    """Sel'kov's limit cycle (unstable steady state) is reported."""
+    t, y = _selkov(0.6, t_end=200.0)
+    result = DetectOscillations()(y, ["x", "y"], times=t)
+    assert result is not None
+    assert set(result.oscillating_species) == {"x", "y"}
+
+
+def test_detectors_exported_from_integrators() -> None:
+    """Both detector classes are importable from mxlpy.integrators."""
+    t = np.linspace(0, 100, 500)
+    sine = np.sin(t)[:, np.newaxis]
+    assert DetectOscillations()(sine, ["a"]) is not None
+    assert DetectOscillationsScipY()(sine, ["a"]) is not None
+
+
+def test_detect_oscillations_damped_sine() -> None:
+    """A decaying sine is not reported, a sustained one is."""
+    t = np.linspace(0, 100, 500)
+    sine = np.sin(t)[:, np.newaxis]
+    assert DetectOscillations()(np.exp(-0.05 * t)[:, np.newaxis] * sine, ["a"]) is None
+    assert DetectOscillations()(sine, ["a"]) is not None
+
+
 # ---------------------------------------------------------------------------
 # Integration tests: Simulator + Scipy
 # ---------------------------------------------------------------------------
@@ -225,6 +277,8 @@ def test_oscillation_detected_exception_message() -> None:
     """OscillationDetected has the expected human-readable message."""
     exc = OscillationDetected(oscillating_species=["x", "y"], period=42.0)
     assert "oscillat" in str(exc).lower()
+    assert "does not converge to a steady state" in str(exc)
+    assert "no steady state exists" not in str(exc)
     assert exc.oscillating_species == ["x", "y"]
     assert exc.period == 42.0
 

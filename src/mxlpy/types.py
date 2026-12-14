@@ -186,7 +186,10 @@ class OscillationDetected(Exception):
 
     """
 
-    message: str = "Oscillatory behaviour detected; no steady state exists."
+    message: str = (
+        "Oscillatory behaviour detected; the simulation does not converge to a "
+        "steady state (an unstable one may exist)."
+    )
     oscillating_species: list[str]
     period: float | None
 

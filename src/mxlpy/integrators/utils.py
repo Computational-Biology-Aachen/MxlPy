@@ -58,7 +58,7 @@ class OscillationDetector(Protocol):
     Customise detection sensitivity::
 
         Simulator(model).simulate_to_steady_state(
-            oscillation_detector=DetectOscillations(autocorr_threshold=0.5)
+            oscillation_detector=DetectOscillations(autocorr_threshold=0.7)
         )
 
     Use a scipy peak-finding detector::
@@ -128,7 +128,12 @@ class DetectOscillations:
 
     Analyses a trajectory by computing the normalised autocorrelation of each
     variable.  A significant secondary peak (above *autocorr_threshold*) at
-    lag >= *min_lag* is treated as evidence of sustained oscillation.
+    lag >= *min_lag* is evidence of oscillation.  To count as *sustained*, the
+    oscillation must also not decay: the peak-to-peak amplitude in the second
+    half of the window must be at least *min_amplitude_ratio* times the one in
+    the first half.  Damped oscillations towards a stable spiral fail this
+    check.  With the default threshold of 0.5, a peak at the period requires
+    the window to span at least two periods, so each half contains a full one.
 
     Attributes
     ----------
@@ -138,7 +143,11 @@ class DetectOscillations:
         step-to-step correlation.  Default: 2.
     autocorr_threshold
         Minimum normalised autocorrelation value for a secondary peak to be
-        counted as evidence of oscillation (0 < threshold < 1).  Default: 0.3.
+        counted as evidence of oscillation (0 < threshold < 1).  Default: 0.5.
+    min_amplitude_ratio
+        Minimum ratio of the peak-to-peak amplitude in the second half of the
+        window to the one in the first half.  Lower ratios mean the
+        oscillation is decaying (damped), which is not reported.  Default: 0.8.
     min_samples
         Minimum number of samples required to attempt detection.  Trajectories
         shorter than this are considered insufficient to distinguish oscillation
@@ -150,7 +159,7 @@ class DetectOscillations:
 
     Examples
     --------
-    >>> detector = DetectOscillations(autocorr_threshold=0.5)
+    >>> detector = DetectOscillations(autocorr_threshold=0.7)
     >>> Simulator(model).simulate_to_steady_state(
     ...     oscillation_detector=detector
     ... )
@@ -158,9 +167,20 @@ class DetectOscillations:
     """
 
     min_lag: int = 2
-    autocorr_threshold: float = 0.3
+    autocorr_threshold: float = 0.5
+    min_amplitude_ratio: float = 0.8
     min_samples: int = 10
     flat_signal_threshold: float = 1e-6
+
+    def _is_decaying(self, y: np.ndarray, times: np.ndarray | None) -> bool:
+        n = len(y)
+        if times is not None and len(times) == n:
+            first = times <= 0.5 * (times[0] + times[-1])
+        else:
+            first = np.arange(n) < n // 2
+        first_amp = float(np.ptp(y[first]))
+        second_amp = float(np.ptp(y[~first]))
+        return second_amp < self.min_amplitude_ratio * first_amp
 
     def __call__(
         self,
@@ -169,7 +189,7 @@ class DetectOscillations:
         *,
         times: np.ndarray | None = None,
     ) -> OscillationDetected | None:
-        """Detect oscillatory behaviour in a trajectory of variable values.
+        """Detect sustained oscillatory behaviour in a trajectory.
 
         Parameters
         ----------
@@ -225,7 +245,9 @@ class DetectOscillations:
                 continue
 
             best_lag = int(peak_idx[np.argmax(ac[peak_idx])])
-            if ac[best_lag] >= self.autocorr_threshold:
+            if ac[best_lag] >= self.autocorr_threshold and not self._is_decaying(
+                y, times
+            ):
                 oscillating.append(name)
                 if times is not None and len(times) == n and n > 1:
                     dt = float(times[-1] - times[0]) / (n - 1)
