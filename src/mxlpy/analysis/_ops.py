@@ -39,7 +39,7 @@ from mxlpy.simulation import Simulation
 from mxlpy.simulator import Simulator
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.analysis._spec import Node, Scenario, Value
@@ -930,6 +930,40 @@ class ForwardCarrier:
             p_rows.setdefault(k, np.zeros(n))[cols] = chain[i]
         return x_rows, p_rows
 
+    def switched_wrt(
+        self,
+        model: DynamicModel,
+        compiled: list[str],
+        parameters: Iterable[str],
+    ) -> list[str]:
+        """The parameters an `Edit` to `model` compiles the sensitivities for.
+
+        Its fitted parameters and initial assignments first (the layout an
+        `initialise` expects), then those `compiled` before that it still has,
+        then those it adds to the incoming `parameters` (an op may set them).
+        The C executor's directions of the structure (`_native_tree`).
+        """
+        from mxlpy._computed_names import _assigned_parameters  # noqa: PLC0415
+
+        free = model.get_parameter_names()
+        assigned = _assigned_parameters(model)
+        known = {*free, *assigned}
+        before = set(parameters)
+        return list(
+            dict.fromkeys(
+                [
+                    *(
+                        k
+                        for k in self.wrt
+                        if k in free and k not in self._wrt_variables
+                    ),
+                    *assigned,
+                    *(k for k in compiled if k in known),
+                    *(k for k in free if k not in before),
+                ]
+            )
+        )
+
     def _switch(self, model: DynamicModel, before: Checkpoint) -> None:
         """An `Edit` changed the structure: carry S and dp/dθ over by name.
 
@@ -954,9 +988,7 @@ class ForwardCarrier:
 
         old = self.setup
         rows = dict(zip(old.compiled_wrt, old.chain, strict=True))
-        free = model.get_parameter_names()
-        assigned = _assigned_parameters(model)
-        known = {*free, *assigned}
+        known = {*model.get_parameter_names(), *_assigned_parameters(model)}
         if self.s is None:
             extra = [k for k in old.compiled_wrt if k in known]
             self.setup = _setup(
@@ -968,20 +1000,7 @@ class ForwardCarrier:
                 also=extra,
             )
             return
-        compiled = list(
-            dict.fromkeys(
-                [
-                    *(
-                        k
-                        for k in self.wrt
-                        if k in free and k not in self._wrt_variables
-                    ),
-                    *assigned,
-                    *(k for k in old.compiled_wrt if k in known),
-                    *(k for k in free if k not in before.parameters),
-                ]
-            )
-        )
+        compiled = self.switched_wrt(model, old.compiled_wrt, before.parameters)
         names = model.get_variable_names()
         index = {k: i for i, k in enumerate(old.var_names)}
         x_rows, p_rows = self._default_rows(model)

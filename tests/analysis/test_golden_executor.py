@@ -119,8 +119,8 @@ SCENARIOS: dict[str, Any] = {
             ],
         },
     },
-    # a stage chain with an edit, and a continuation of it: the C executor
-    # splits the tree at the edit (#296)
+    # a stage chain with an edit, and a continuation of it: the edit is a
+    # SWITCH of the C executor (#296, #299)
     "staged": {
         "from": "dark",
         "stages": [

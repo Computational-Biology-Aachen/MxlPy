@@ -36,6 +36,7 @@ from mxlpy.analysis._ops import Checkpoint
 from mxlpy.analysis._switch_times import bind_durations
 from mxlpy.integrators._native.backends import problem
 from mxlpy.integrators._native.compiled import (
+    NativeUnsupported,
     lower_checked,
     shared_augmented,
     shared_plain,
@@ -46,7 +47,7 @@ VENDOR = Path(__file__).parent / "vendor"
 VECTORS = sorted((VENDOR / "conformance").glob("*.json"))
 BACKENDS = [b for b in ("llvm", "wasm") if problem(b) is None]
 OPS = {"set": 0, "restart": 1, "integrate": 2, "steady": 3, "push": 4, "pop": 5,
-       "emit": 6, "emit_state": 7, "discard": 8}  # fmt: skip
+       "emit": 6, "emit_state": 7, "discard": 8, "switch": 9}  # fmt: skip
 
 
 def _decay() -> Model:
@@ -78,7 +79,26 @@ def _growth() -> Model:
     return m
 
 
-MODELS = {"decay": _decay, "conserved": _conserved, "growth": _growth}
+def _isomer() -> Model:
+    """decay's x with a second pool y (variables in another order than decay's)."""
+    m = Model()
+    m.add_parameters({"r": 0.25, "k": 0.5, "x0": 2.0})
+    m.add_variables({"y": 0.0, "x": 4.0})
+    m.add_reaction(
+        "v",
+        lambda k, x, r, y: k * x - r * y,
+        args=["k", "x", "r", "y"],
+        stoichiometry={"x": -1, "y": 1},
+    )
+    return m
+
+
+MODELS = {
+    "decay": _decay,
+    "conserved": _conserved,
+    "growth": _growth,
+    "isomer": _isomer,
+}
 
 
 def test_vectors_are_vendored_unmodified() -> None:
@@ -97,58 +117,119 @@ def test_vectors_are_vendored_unmodified() -> None:
     assert len(VECTORS) >= 11
 
 
-def _compiled(vec: dict[str, Any], backend: str) -> tuple[nt._Model, nt.Sens | None]:
-    m = MODELS[str(vec["model"])]()
-    low, _ = lower_checked(m, [])
-    entry = shared_plain(m, backend=backend, par_names=low.par_names)
-    wrt, directions = vec.get("wrt", []), vec.get("directions", [])
-    model = nt._Model(
-        m=m,
-        structure=(),
-        low=low,
-        var_names=list(m.get_variable_names()),
-        ids=Ids.of(m),
-        rhs=entry.compiled,
-    )
-    # SET's functions from the vector's expressions, in its order
-    symbols = {v: sympy.Symbol(f"y{i}") for i, v in enumerate(model.var_names)}
-    symbols |= {p: sympy.Symbol(f"p{i}") for i, p in enumerate(low.par_names)}
-    for outputs in vec["definition"]["fns"].values():
-        exprs = [sympy.parse_expr(str(e), local_dict=symbols) for e in outputs.values()]
-        model.fns.append(nt.compile_values(low, exprs, backend, gradient=bool(wrt)))
-    if not wrt:
-        return model, None
-    n_y, n_p = len(model.var_names), len(low.par_names)
-    root_p = np.zeros((len(vec["roots"]), len(wrt), n_p))
-    for q, name in enumerate(wrt):
-        # dp/dθ = I on the fitted parameters, S = 0 (test_op_tree.c)
-        root_p[:, q, low.par_names.index(name)] = 1.0
-    sens = nt.Sens(
-        n_wrt=len(wrt),
-        dir_par=[low.par_names.index(k) for k in directions],
-        aug_direct=shared_augmented(m, directions, 0, backend=backend, plain=entry)
-        if len(directions) == len(wrt)
-        else None,
-        aug_general=shared_augmented(
-            m, directions, len(wrt), backend=backend, plain=entry
-        ),
-        link=np.asarray(vec["definition"].get("link", []), dtype=float).reshape(
-            -1, n_y
-        ),
-        root_s=np.zeros((len(vec["roots"]), len(wrt), n_y)),
-        root_p=root_p,
-    )
-    return model, sens
+def _definitions(vec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The vector's models by name: its `models`, else its one `model`."""
+    if "models" in vec:
+        return dict(vec["models"])
+    return {
+        vec["model"]: {
+            "definition": vec["definition"],
+            "directions": vec.get("directions", []),
+        }
+    }
 
 
-def _wire(vec: dict[str, Any], model: nt._Model) -> nt.Wire:
-    var = {n: i for i, n in enumerate(model.var_names)}
-    par = {n: i for i, n in enumerate(model.low.par_names)}
-    fn = {n: i for i, n in enumerate(vec["definition"]["fns"])}
+def _compiled(
+    vec: dict[str, Any], backend: str
+) -> tuple[list[nt._Model], list[nt.Sens] | None, dict[str, int]]:
+    """Every model of the vector compiled, its sensitivities, its index by name."""
+    wrt = vec.get("wrt", [])
+    models: list[nt._Model] = []
+    sens: list[nt.Sens] = []
+    index: dict[str, int] = {}
+    for name, spec in _definitions(vec).items():
+        m = MODELS[name]()
+        low, _ = lower_checked(m, [])
+        entry = shared_plain(m, backend=backend, par_names=low.par_names)
+        directions = spec.get("directions", [])
+        model = nt._Model(
+            m=m,
+            structure=(name,),
+            low=low,
+            var_names=list(m.get_variable_names()),
+            ids=Ids.of(m),
+            rhs=entry.compiled,
+        )
+        # SET's functions from the vector's expressions, in its order
+        symbols = {v: sympy.Symbol(f"y{i}") for i, v in enumerate(model.var_names)}
+        symbols |= {p: sympy.Symbol(f"p{i}") for i, p in enumerate(low.par_names)}
+        for outputs in spec["definition"]["fns"].values():
+            exprs = [
+                sympy.parse_expr(str(e), local_dict=symbols) for e in outputs.values()
+            ]
+            model.fns.append(nt.compile_values(low, exprs, backend, gradient=bool(wrt)))
+        index[name] = len(models)
+        models.append(model)
+        n_y = len(model.var_names)
+        sens.append(
+            nt.Sens(
+                n_wrt=len(wrt),
+                dir_par=[low.par_names.index(k) for k in directions],
+                aug_direct=shared_augmented(
+                    m, directions, 0, backend=backend, plain=entry
+                )
+                if len(directions) == len(wrt)
+                else None,
+                aug_general=shared_augmented(
+                    m, directions, len(wrt), backend=backend, plain=entry
+                ),
+                link=np.asarray(
+                    spec["definition"].get("link", []), dtype=float
+                ).reshape(-1, n_y),
+            )
+        )
+    return models, (sens if wrt else None), index
+
+
+def _switch(
+    op: dict[str, Any],
+    vec: dict[str, Any],
+    source: nt._Model,
+    target: nt._Model,
+    index: dict[str, int],
+) -> tuple[list[int], list[float]]:
+    """A vector's SWITCH on MxlPy's models: its gather by name, in their orders."""
+    defs = _definitions(vec)
+    src_def = defs[source.structure[0]]["definition"]
+    dst_def = defs[op["model"]]["definition"]
+    sx, sp = list(src_def["variables"]), list(src_def["parameters"])
+    dx, dp = list(dst_def["variables"]), list(dst_def["parameters"])
+    # target name -> source name (None: added), and the added names' values / rows
+    from_x = {
+        k: sx[i] if i >= 0 else None for k, i in zip(dx, op["src_x"], strict=True)
+    }
+    from_p = {
+        k: sp[i] if i >= 0 else None for k, i in zip(dp, op["src_p"], strict=True)
+    }
+    added = [k for k, v in from_x.items() if v is None]
+    added += [k for k, v in from_p.items() if v is None]
+    values = dict(zip(added, op["defaults"], strict=True))
+    rows = dict(zip(added, op["default_rows"], strict=False))
+    src_x = [
+        -1 if (n := from_x[k]) is None else source.var_names.index(n)
+        for k in target.var_names
+    ]
+    src_p = [
+        -1 if (n := from_p[k]) is None else source.low.par_names.index(n)
+        for k in target.low.par_names
+    ]
+    order = [k for k, i in zip(target.var_names, src_x, strict=True) if i < 0]
+    order += [k for k, i in zip(target.low.par_names, src_p, strict=True) if i < 0]
+    dargs = [values[k] for k in order]
+    if vec.get("wrt"):
+        dargs += [v for k in order for v in rows[k]]
+    return [index[op["model"]], *src_x, *src_p], dargs
+
+
+def _wire(
+    vec: dict[str, Any], models: list[nt._Model], index: dict[str, int]
+) -> nt.Wire:
+    defs = _definitions(vec)
     w = nt.Wire()
     for node in vec["nodes"]:
+        current = index[node.get("model", vec["model"])]
         w.parent.append(node["parent"])
-        w.node_model.append(0)
+        w.node_model.append(current)
         w.flags.append(
             (nt.OT_NODE_RECORD if node.get("record", True) else 0)
             | (nt.OT_NODE_CHECKPOINT if node.get("checkpoint", False) else 0)
@@ -156,6 +237,13 @@ def _wire(vec: dict[str, Any], model: nt._Model) -> nt.Wire:
         w.op_start.append(len(w.op_code))
         w.op_count.append(len(node["ops"]))
         for op in node["ops"]:
+            model = models[current]
+            var = {n: i for i, n in enumerate(model.var_names)}
+            par = {n: i for i, n in enumerate(model.low.par_names)}
+            fn = {
+                n: i
+                for i, n in enumerate(defs[model.structure[0]]["definition"]["fns"])
+            }
             kind = op["op"]
             iargs: list[int] = []
             dargs: list[float] = []
@@ -180,6 +268,10 @@ def _wire(vec: dict[str, Any], model: nt._Model) -> nt.Wire:
                 dargs = [op.get("tol", 1e-6), op.get("t_max", 0.0)]
             elif kind == "emit":
                 dargs = [np.nan if op.get("shift") is None else op["shift"]]
+            elif kind == "switch":
+                target = index[op["model"]]
+                iargs, dargs = _switch(op, vec, model, models[target], index)
+                current = target
             w.op(OPS[kind], iargs, dargs)
     return w
 
@@ -201,15 +293,33 @@ CASES = [
 @pytest.mark.parametrize(("path", "solver", "backend"), CASES)
 def test_conformance(path: Path, solver: int, backend: str) -> None:
     vec = json.loads(path.read_text())
-    model, sens = _compiled(vec, backend)
-    wire = _wire(vec, model)
+    models, sens, index = _compiled(vec, backend)
+    wire = _wire(vec, models, index)
+    wrt = {n: q for q, n in enumerate(vec.get("wrt", []))}
+    starts = [
+        models[index[node.get("model", vec["model"])]]
+        for node in vec["nodes"]
+        if node["parent"] < 0
+    ]
     roots = [
         Checkpoint(offset=r.get("offset", 0.0), variables=r["x"], parameters=r["p"])
         for r in vec["roots"]
     ]
-    rows = nt.call_tree(
+    root_sens = None
+    if sens is not None:
+        root_sens = []
+        for mo in starts:
+            p = np.zeros((len(wrt), len(mo.low.par_names)))
+            for name, q in wrt.items():
+                # dp/dθ = I on the fitted parameters, S = 0 (test_op_tree.c)
+                if name in mo.low.par_names:
+                    p[q, mo.low.par_names.index(name)] = 1.0
+            root_sens.append((np.zeros((len(wrt), len(mo.var_names))), p))
+    exp = vec["expected"]
+    call = partial(
+        nt.call_tree,
         backend,
-        model,
+        models,
         wire,
         roots,
         solver=solver,
@@ -217,28 +327,39 @@ def test_conformance(path: Path, solver: int, backend: str) -> None:
         atol=vec["solver_atol"],
         nmax=0,
         sens=sens,
+        root_sens=root_sens,
     )
-    exp = vec["expected"]
-    wrt = {n: q for q, n in enumerate(vec.get("wrt", []))}
+    if exp.get("rc") == "bad_tree":
+        # the host runs such a tree in Python
+        with pytest.raises(NativeUnsupported, match="a bad op tree"):
+            call()
+        return
+    rows = call()
     rtol, atol = vec["rtol"], vec["atol"]
     for k, s in enumerate(exp["status"]):
         got = int(rows.status[k])
         ok = {"ok": got == nt.OT_OK, "skipped": got == nt.OT_SKIPPED}.get(s, got < 0)
         assert ok, f"node {k}: status {got}, expected {s}"
     assert len(rows.node) == len(exp["rows"])
-    var = {n: i for i, n in enumerate(model.var_names)}
-    par = {n: i for i, n in enumerate(model.low.par_names)}
     for r, row in enumerate(exp["rows"]):
         assert int(rows.node[r]) == row["node"]
+        # x / S by name in the model of the op that recorded the row
+        mo = models[int(rows.model[r])]
+        var = {n: i for i, n in enumerate(mo.var_names)}
+        assert set(row["x"]) == set(var), f"row {r}"
         for name, v in row["x"].items():
-            assert _close(float(rows.x[r, var[name]]), v, rtol, atol), f"row {r} {name}"
+            assert _close(float(rows.x[r][var[name]]), v, rtol, atol), f"row {r} {name}"
         for w, by_var in row.get("S", {}).items():
             assert rows.s is not None
             for name, v in by_var.items():
-                got = float(rows.s[r, wrt[w], var[name]])
+                got = float(rows.s[r][wrt[w], var[name]])
                 assert _close(got, v, rtol, atol), f"row {r} d{name}/d{w}"
+    _, end_model = wire.models_of()
     for cp in exp["checkpoints"]:
         x, p, offset = rows.checkpoints[cp["node"]]
+        mo = models[end_model[cp["node"]]]
+        var = {n: i for i, n in enumerate(mo.var_names)}
+        par = {n: i for i, n in enumerate(mo.low.par_names)}
         for name, v in cp["x"].items():
             assert _close(float(x[var[name]]), v, rtol, atol)
         for name, v in (cp.get("p") or {}).items():
@@ -262,7 +383,7 @@ def _constant(integrator: Any, _: Any) -> Any:
 def test_c_executor_equals_python(
     integrator: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`analysis.execute`'s scenarios in C (one call per structure) equal Python's.
+    """`analysis.execute`'s scenarios in C (one call, edits as SWITCHes) equal Python's.
 
     Same solver (Native's RADAU5) and the same output grids: equal to the last bit.
     "default" is `analysis.execute`'s own `NativeOrScipy`.
@@ -295,8 +416,8 @@ def test_c_executor_equals_python(
                 out[native] = ex.execute(
                     _ops.lower(bind_durations(a.scenarios, m)), set(a.scenarios)
                 )
-            # one call per structure: the base, then `staged`'s edited one
-            assert len(calls) == (2 if native else 0)
+            # one call for every tree, `staged`'s edit a SWITCH in it
+            assert len(calls) == (1 if native else 0)
         assert set(out[True]) == set(out[False])
         for name, want in out[False].items():
             got = out[True][name]
@@ -332,3 +453,70 @@ def test_zero_length_step_fails_as_in_python(monkeypatch: pytest.MonkeyPatch) ->
     with pytest.raises(_ops.ScenarioFailed):
         ex.execute([node], {"z"})
     assert calls == []
+
+
+LOWERING = sorted((VENDOR / "conformance" / "lowering").glob("*.json"))
+
+
+@pytest.mark.parametrize("path", LOWERING, ids=[p.stem for p in LOWERING])
+def test_lowering_vectors(path: Path) -> None:
+    """Scenario-level SWITCHes: MxlPy's lowering matches names as every host must.
+
+    Per switch (from one structure, mxl-schemas model edits, to another): the
+    target's variables / parameters with the source name each comes from, the
+    added names' defaults and, for `wrt`, their rows d default / dθ.
+    """
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    vec = json.loads(path.read_text())
+    m = MODELS[vec["model"]]()
+    wrt = list(vec["wrt"])
+    backend = BACKENDS[0]
+    setup = _setup(m, wrt, [], y0_from_model=True, displacement=1e-3)
+    carrier = _ops.ForwardCarrier(setup=setup, wrt=wrt)
+    executor = _ops.Executor(m, partial(_constant, Native), carrier=carrier)
+    table = nt._Table(executor, backend)
+    base = table.get(())
+    directions = {base: list(setup.compiled_wrt)}
+    lowering = nt.Lowering(
+        table.models,
+        backend,
+        resolve=table,
+        tolerance=1e-6,
+        rel_norm=False,
+        gradient=True,
+        mode="forward",
+        switch_rows=nt.forward_switch_rows(carrier, table, directions, {}),
+    )
+    for switch in vec["switches"]:
+        source = table.get(_ops._structure(switch["from"]))
+        if source not in directions:
+            lowering._switch(base, source)
+        target = table.get(_ops._structure(switch["to"]))
+        lowering._switch(source, target)
+        w = lowering.wire
+        assert w.op_code[-1] == nt.OT_SWITCH
+        a, b = table.models[source], table.models[target]
+        iargs = w.iargs[w.op_iarg[-1] :]
+        dargs = w.dargs[w.op_darg[-1] :]
+        assert iargs[0] == target
+        src_x = iargs[1 : 1 + len(b.var_names)]
+        src_p = iargs[
+            1 + len(b.var_names) : 1 + len(b.var_names) + len(b.low.par_names)
+        ]
+        exp = switch["expected"]
+        assert {
+            k: a.var_names[i] if i >= 0 else None
+            for k, i in zip(b.var_names, src_x, strict=True)
+        } == exp["variables"]
+        assert {
+            k: a.low.par_names[i] if i >= 0 else None
+            for k, i in zip(b.low.par_names, src_p, strict=True)
+        } == exp["parameters"]
+        added = [k for k, i in zip(b.var_names, src_x, strict=True) if i < 0]
+        added += [k for k, i in zip(b.low.par_names, src_p, strict=True) if i < 0]
+        n = len(added)
+        assert dict(zip(added, dargs[:n], strict=True)) == exp["defaults"]
+        rows = np.asarray(dargs[n:]).reshape(n, len(wrt))
+        for k, row in zip(added, rows, strict=True):
+            np.testing.assert_allclose(row, exp["default_rows"][k], atol=1e-12)
