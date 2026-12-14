@@ -207,3 +207,34 @@ def test_train_polynomial_surrogate_with_args_and_stoichiometries(
 
     assert surrogate.args == surrogate_args
     assert surrogate.stoichiometries == surrogate_stoichiometries
+
+
+def test_train_aic_estimates_residual_variance() -> None:
+    # With large-scale data an AIC assuming unit residual variance is dominated
+    # by the RSS and picks the highest degree; the estimated variance picks 2.
+    rng = np.random.default_rng(0)
+    x = np.linspace(-1, 1, 50)
+    y = 1e3 * (x**2 + rng.normal(0, 0.1, size=50))
+
+    surrogate, stats = train(feature=x, target=y, degrees=range(1, 7))
+
+    assert stats.index[np.argmin(stats["score"])] == 2
+    assert surrogate.model.degree() == 2
+
+
+@pytest.mark.parametrize("upper", [1.0, 10.0])
+def test_train_aic_picks_smallest_exact_degree(upper: float) -> None:
+    # Round-off residuals of exact fits must not rank the models
+    x = np.linspace(0, upper, 50)
+
+    surrogate, _ = train(feature=x, target=1 + 2 * x + 3 * x**2)
+
+    assert surrogate.model.degree() == 2
+
+
+def test_train_aic_is_finite_for_exact_fit() -> None:
+    x = np.linspace(0, 1, 10)
+
+    _, stats = train(feature=x, target=2 * x + 1, degrees=[1, 2])
+
+    assert np.isfinite(stats["score"]).all()

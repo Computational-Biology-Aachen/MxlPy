@@ -151,13 +151,25 @@ def train(
 
     fn_series = series_dictionary[series]
 
+    degrees = np.array(list(degrees))
     models = [fn_series.fit(feature, target, degree) for degree in degrees]
     predictions = np.array([model(feature) for model in models], dtype=float)
-    errors = np.sqrt(np.mean(np.square(predictions - target.reshape(1, -1)), axis=1))
-    log_likelihood = -0.5 * np.sum(
-        np.square(predictions - target.reshape(1, -1)), axis=1
+    residuals = predictions - target.reshape(1, -1)
+    errors = np.sqrt(np.mean(np.square(residuals), axis=1))
+
+    # Gaussian AIC with the residual variance estimated from the fit:
+    # n log(RSS / n) + 2k with k = degree + 1 coefficients.
+    # Exact fits (e.g. deterministic simulation output) leave only round-off
+    # residuals (~1e-15 relative), which must not rank the models. Floor the
+    # RMS residual at sqrt(eps) relative to the data scale, so exact fits tie
+    # and the 2k term picks the smallest exact degree.
+    n = len(target)
+    rss_floor = max(
+        (np.sqrt(np.finfo(float).eps) * np.max(np.abs(target))) ** 2,
+        np.finfo(float).tiny,
     )
-    score = 2 * np.array(degrees) - 2 * log_likelihood
+    mean_rss = np.maximum(np.sum(np.square(residuals), axis=1) / n, rss_floor)
+    score = n * np.log(mean_rss) + 2 * (degrees + 1)
 
     # Choose the model with the lowest AIC
     model = models[np.argmin(score)]
@@ -172,7 +184,7 @@ def train(
         ),
         pd.DataFrame(
             {"models": models, "error": errors, "score": score},
-            index=pd.Index(np.array(degrees), name="degree"),
+            index=pd.Index(degrees, name="degree"),
         ),
     )
 
