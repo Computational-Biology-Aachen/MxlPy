@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -64,8 +65,11 @@ def unit_of_expr(
     Unlike substituting the units into the expression, terms of a sum are
     not combined arithmetically, so ``a - b`` with ``a`` and ``b`` in
     ``mol`` yields ``mol`` instead of ``0``.
-    If the terms of a sum have different dimensions, the unevaluated sum of
-    their units is returned, which will not match any valid unit.
+    Numbers in ``expr`` (``2 * a``) are dimensionless, while numeric scale
+    factors inside a unit (``mol / 1000``) are kept.
+    If the terms of a sum have different units (``mmol`` and ``mol``), the
+    unevaluated sum of their units is returned, which will not match any
+    valid unit.
 
     Parameters
     ----------
@@ -94,7 +98,7 @@ def unit_of_expr(
             known = [i for i in factors if i is not None]
             if len(known) != len(factors):
                 return None
-            return unit_of(sympy.Mul(*known))
+            return sympy.Mul(*known)
         case sympy.Pow():
             base, exp = expr.args
             if not exp.is_number:
@@ -140,7 +144,7 @@ def _unit_of_terms(
     if len(known) != len(term_units):
         return None
     first, *rest = known
-    if all(_same_dim(first, i) for i in rest):
+    if all(_same_unit(first, i) for i in rest):
         return first
     return sympy.Add(*known, evaluate=False)
 
@@ -173,14 +177,12 @@ def _solve_unit(
             rest = [arg for arg in expr.args if candidate not in arg.free_symbols]
             if (rest_unit := unit_of_expr(sympy.Mul(*rest), units)) is None:
                 return None
-            return _solve_unit(inner[0], unit_of(target / rest_unit), candidate, units)  # type: ignore[arg-type, operator]
+            return _solve_unit(inner[0], target / rest_unit, candidate, units)  # type: ignore[arg-type, operator]
         case sympy.Pow():
             base, exp = expr.args
             if not exp.is_number:
                 return None
-            return _solve_unit(
-                base, unit_of(target ** (1 / _exact(exp))), candidate, units
-            )  # type: ignore[arg-type, operator]
+            return _solve_unit(base, target ** (1 / _exact(exp)), candidate, units)  # type: ignore[arg-type, operator]
         case sympy.Add() | sympy.Min() | sympy.Max():
             return _solve_terms(expr.args, target, candidate, units)  # type: ignore[arg-type]
         case sympy.Abs():
@@ -217,17 +219,13 @@ def _fmt_failed(s: str) -> str:
     return f"<span style='color: red'>{s}</span>"
 
 
-def _same_dim(a: sympy.Expr, b: sympy.Expr) -> bool:
-    """Return True if *a* and *b* represent the same physical dimension.
+def _same_unit(a: sympy.Expr, b: sympy.Expr) -> bool:
+    """Return True if *a* and *b* represent the same unit, including scale.
 
-    Units that differ only by a scale factor from prefix stripping
-    (e.g. ``mmol/s`` vs ``mol/s`` differ by ``milli``) are treated
-    as consistent - the discrepancy is an artefact of how
-    ``sympy.solve`` normalises ``Prefix`` objects.
-
-    We strip all ``Prefix`` atoms by substituting their ``scale_factor``
-    (a rational number) and then check whether the ratio of the two
-    resulting expressions is a pure number.
+    ``Prefix`` atoms are replaced by their ``scale_factor`` (a rational
+    number), so equal units written differently (e.g. ``milli*mol/s`` vs
+    ``mol/(1000*s)``) compare equal, while units of the same dimension but
+    different scale (``mmol`` vs ``mol``) do not.
     """
     if a == b:
         return True
@@ -238,7 +236,7 @@ def _same_dim(a: sympy.Expr, b: sympy.Expr) -> bool:
             return expr.subs(prefix_subs)  # type: ignore[arg-type]
 
         ratio = sympy.simplify(_strip(a) / _strip(b))  # type: ignore[operator]
-        return bool(ratio.is_number)
+        return bool(ratio.is_number) and math.isclose(float(ratio), 1.0)
     except Exception:  # noqa: BLE001
         return a == b
 
@@ -621,9 +619,9 @@ def infer_units(
         """Unit of the value a term on `target` acts on."""
         if target in variables:
             var_unit = get_unit(target)
-            return None if var_unit is None else unit_of(var_unit / time_unit)  # type: ignore[operator]
+            return None if var_unit is None else var_unit / time_unit  # type: ignore[operator]
         if target in dimensionless:
-            return unit_of(1 / time_unit)  # type: ignore[operator]
+            return 1 / time_unit  # type: ignore[operator]
         return get_unit(target)
 
     def term_value_unit(name: str, t: Term, base: sympy.Expr) -> sympy.Expr | None:
@@ -723,7 +721,7 @@ def infer_units(
                 factor = stoich_unit(rxn_name, var_name, stoich)
                 if rxn_unit is None or factor is None:
                     continue
-                candidate = unit_of(rxn_unit * factor * time_unit)  # type: ignore[operator]
+                candidate = rxn_unit * factor * time_unit  # type: ignore[operator]
                 if record(var_name, candidate, f"from_rxn:{rxn_name}"):
                     changed = True
 
@@ -737,7 +735,7 @@ def infer_units(
                     continue
                 if (factor := stoich_unit(rxn_name, var_name, stoich)) is None:
                     continue
-                rxn_unit = unit_of(var_unit / time_unit / factor)  # type: ignore[operator]
+                rxn_unit = var_unit / time_unit / factor  # type: ignore[operator]
                 if record(rxn_name, rxn_unit, f"from_var:{var_name}"):
                     changed = True
 
@@ -766,7 +764,7 @@ def infer_units(
                 t.mechanism.name == "additive" and (value := get_unit(key)) is not None
             ):
                 if t.target in variables:
-                    value = unit_of(value * time_unit)  # type: ignore[operator]
+                    value = value * time_unit  # type: ignore[operator]
                 if record(t.target, value, f"from_term:{name}"):
                     changed = True
 
@@ -824,7 +822,7 @@ def infer_units(
                 factor = stoich_unit(rxn_name, var_name, stoich)
                 if rxn_unit is None or factor is None:
                     continue
-                candidate = unit_of(rxn_unit * factor * time_unit)  # type: ignore[operator]
+                candidate = rxn_unit * factor * time_unit  # type: ignore[operator]
                 record(var_name, candidate, f"extra_from_rxn:{rxn_name}")
 
     # ── Build result ─────────────────────────────────────────────────────
@@ -836,7 +834,7 @@ def infer_units(
         if len(units) == 1:
             return units[0]
         first = units[0]
-        if all(_same_dim(u, first) for u in units[1:]):
+        if all(_same_unit(u, first) for u in units[1:]):
             return first
         return Conflict(constraints=dict(sources))
 

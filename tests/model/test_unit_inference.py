@@ -17,7 +17,7 @@ from mxlpy import Conflict, Derived, KineticModelBuilder, fns
 from mxlpy._kinetic_builder import MdText
 from mxlpy.surrogates import qss
 from mxlpy.unit_inference import unit_of_expr
-from mxlpy.units import liter, mmol, second, volt
+from mxlpy.units import deci, liter, mmol, mol, second, volt
 
 mmol_per_second = mmol / second
 per_second = 1 / second  # type: ignore
@@ -405,6 +405,84 @@ def test_unit_of_expr_mismatched_sum() -> None:
     unit = unit_of_expr(a + b, {a: mmol, b: sympy.S.One})
     assert unit is not None
     assert unit not in (mmol, sympy.S.One)
+
+
+def test_unit_of_expr_different_prefixes_inconsistent() -> None:
+    a, b = sympy.symbols("a b")
+    unit = unit_of_expr(a + b, {a: mmol, b: mol})
+    assert unit is not None
+    assert unit not in (mmol, mol)
+
+
+def test_unit_of_expr_equal_units_written_differently() -> None:
+    a, b = sympy.symbols("a b")
+    unit = unit_of_expr(a + b, {a: mmol / second, b: mol / (1000 * second)})  # type: ignore[operator]
+    assert unit == mmol / second
+
+
+def test_unit_of_expr_scaled_unit_times_number() -> None:
+    a, b = sympy.symbols("a b")
+    units = {a: mmol / second, b: mol / (1000 * second)}  # type: ignore[operator]
+    unit = unit_of_expr(a + 2 * b, units)  # type: ignore[arg-type]
+    assert unit == mmol / second
+
+
+def test_unit_of_expr_prefix_arithmetic_times_number() -> None:
+    a, b = sympy.symbols("a b")
+    mmol_dl = mmol / (deci * liter)  # type: ignore[operator]
+    unit = unit_of_expr(a + 2 * b, {a: mmol_dl, b: mmol_dl})
+    assert unit == mmol_dl
+
+
+def test_no_conflict_for_scaled_unit_through_stoichiometry() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("k", 1.0, unit=per_second)
+        .add_variable("S", 1.0, unit=mol / (1000 * liter))  # type: ignore[operator]
+        .add_variable("P", 0.0, unit=mmol / liter)  # type: ignore[operator]
+        .add_reaction(
+            "v1", fns.mass_action_1s, stoichiometry={"S": -1, "P": 1}, args=["S", "k"]
+        )
+    )
+    result = model.infer_units(time_unit=second)
+    assert not result.has_conflicts()
+
+
+def test_derived_sum_of_different_prefixes_not_inferred() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("a", 1.0, unit=mmol)
+        .add_parameter("b", 1.0, unit=mol)
+        .add_derived("total", fns.add, args=["a", "b"])
+    )
+    result = model.infer_units(time_unit=second)
+    assert result.derived["total"] is None
+
+
+def test_conflict_from_stoichiometry_different_prefixes() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("k", 1.0, unit=per_second)
+        .add_variable("S", 1.0, unit=mol)
+        .add_variable("P", 0.0, unit=mmol)
+        .add_reaction(
+            "v1", fns.mass_action_1s, stoichiometry={"S": -1, "P": 1}, args=["S", "k"]
+        )
+    )
+    result = model.infer_units(time_unit=second)
+    assert result.has_conflicts()
+
+
+def test_derived_sum_of_equal_units_written_differently() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("a", 1.0, unit=mmol / second)
+        .add_parameter("b", 1.0, unit=mol / (1000 * second))  # type: ignore[operator]
+        .add_derived("total", fns.add, args=["a", "b"])
+    )
+    result = model.infer_units(time_unit=second)
+    assert result.derived["total"] == mmol / second
+    assert not result.has_conflicts()
 
 
 def test_unit_of_expr_missing_unit() -> None:
