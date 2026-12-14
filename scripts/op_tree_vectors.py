@@ -984,6 +984,209 @@ def _lowering_add_parameter() -> dict[str, Any]:
 LOWERING = [_lowering_clamp, _lowering_add_parameter]
 
 
+# Op-tree fits (MxlPy #300) ####################################################
+#
+# A fit vector is a `jacobian_init_tree` call in readable form: the tree's nodes (the
+# readable ops above), every model with its directions, the fitted parameter each θ feeds
+# in it (`theta`, None: the model has none) and its derived targets (expressions over its
+# names), the targets (state or derived, with their scale), the observations per recorded
+# node and the start θ0. The arrays are flat in fit_tree.h's layout: observation (node k,
+# target t, point j) is entry n_targets * obs_off[k] + t * obs_n[k] + j (obs_off the
+# running sum of obs_n); null is NaN (missing data, or a target the node's models lack).
+#
+# Expected at θ0: `model` (jacobian_get_predictions; null where no model has the target),
+# `residuals` ((model - data) / scale, 0 for missing data) and `jacobian` (one row per
+# residual, d residual / d x with x = log θ for a log-fitted θ, else θ; by the complex step),
+# |got - want| <= rtol |want| + atol. After the fit (data made at θ_true): `theta` within
+# fit_rtol.
+
+THETA_TRUE = {"k": 0.7, "x0": 2.5}
+THETA_0 = {"k": 0.5, "x0": 2.0}
+
+
+def _fit_joint_predictions(theta: dict[str, Any]) -> list[dict[str, list[Any]]]:
+    """Per node, per target its model values at the node's points (None: no such target)."""
+    k, x0 = theta["k"], theta["x0"]
+    tot, kr, kr_pre, r = 1.5, 0.8, 0.2, 0.4
+    xs0 = [x0 * cmath.exp(-k * t) for t in (0.5, 1.0)]
+    x1 = x0 * cmath.exp(-k)
+    iso = [_iso(x1, 0.0, k, r, tau) for tau in (0.5, 1.0)]
+    a_pre = tot * kr_pre / (k + kr_pre)
+    a_eq = tot * kr / (k + kr)
+    a = [a_eq + (a_pre - a_eq) * cmath.exp(-(k + kr) * t) for t in (0.5, 2.0)]
+    return [
+        {"x": xs0, "y": [None] * 2, "kx": [k * x for x in xs0], "A": [None] * 2},
+        {"x": [x0 * cmath.exp(-2 * k)], "y": [None], "kx": [k * x0 * cmath.exp(-2 * k)],
+         "A": [None]},
+        {"x": [x for x, _ in iso], "y": [y for _, y in iso], "kx": [k * x for x, _ in iso],
+         "A": [None] * 2},
+        {"x": [None] * 2, "y": [None] * 2, "kx": [None] * 2, "A": a},
+    ]  # fmt: skip
+
+
+def _flat(per_node: list[dict[str, list[Any]]], targets: list[str]) -> list[Any]:
+    """Per-node values in fit_tree.h's flat layout."""
+    out: list[Any] = []
+    for node in per_node:
+        for t in targets:
+            out += node[t]
+    return out
+
+
+def _fit_joint() -> dict[str, Any]:
+    targets = ["x", "y", "kx", "A"]
+    scale = [1.0, 1.0, 2.0, 0.5]
+    theta, log = ["k", "x0"], [True, False]
+    obs_n = [2, 1, 2, 2]
+    # observed: node 0 x, kx; node 1 x; node 2 x, y (not at 0.5), kx; node 3 A
+    observed = [
+        {"x": [1, 1], "kx": [1, 1]},
+        {"x": [1]},
+        {"x": [1, 1], "y": [0, 1], "kx": [1, 1]},
+        {"A": [1, 1]},
+    ]
+    truth = _fit_joint_predictions(THETA_TRUE)
+    data_nodes = [
+        {
+            t: [
+                v.real if obs.get(t, [0] * n)[j] else None
+                for j, v in enumerate(node[t])
+            ]
+            for t in targets
+        }
+        for node, obs, n in zip(truth, observed, obs_n, strict=True)
+    ]
+    data = _flat(data_nodes, targets)
+    base = _flat(_fit_joint_predictions(THETA_0), targets)
+    model = [None if v is None else v.real for v in base]
+    n_t = len(targets)
+    scales = [
+        scale[t] for k, n in enumerate(obs_n) for t in range(n_t) for _ in range(n)
+    ]
+    residuals = [
+        0.0 if d is None else (m - d) / sc
+        for m, d, sc in zip(model, data, scales, strict=True)
+    ]
+    cols = []
+    for name, is_log in zip(theta, log, strict=True):
+        th: dict[str, Any] = dict(THETA_0)
+        th[name] = th[name] + 1j * H
+        step = _flat(_fit_joint_predictions(th), targets)
+        chain = THETA_0[name] if is_log else 1.0
+        cols.append(
+            [
+                0.0 if d is None else s.imag / H * chain / sc
+                for s, d, sc in zip(step, data, scales, strict=True)
+            ]
+        )
+    jacobian = [list(row) for row in zip(*cols, strict=True)]
+    kx = {"kx": "k * x"}
+    nodes = [
+        _node(
+            -1,
+            [INIT_DECAY, RESTART, _integrate(1.0, [0.5, 1.0]), _emit()],
+            model="decay",
+        ),
+        _node(0, [RESTART, _integrate(1.0, [1.0]), _emit()]),
+        _node(
+            0,
+            [
+                _switch("decay", "isomer", theta),
+                _set(params={"r": 0.4}),
+                RESTART,
+                _integrate(1.0, [0.5, 1.0]),
+                _emit(),
+            ],
+        ),
+        _node(
+            -1,
+            [
+                _set(params={"kr": 0.8}),
+                _set(post="init", post_variables=["A", "B"]),
+                PUSH,
+                _set(params={"kr": 0.2}),
+                RESTART,
+                _steady(tol=1e-12),
+                DISCARD,
+                POP,
+                RESTART,
+                _integrate(2.0, [0.5, 2.0]),
+                _emit(),
+            ],
+            model="conserved",
+        ),
+    ]
+    for n, k in zip(nodes, obs_n, strict=True):
+        n["obs_n"] = k
+        if "model" not in n:
+            n["model"] = "decay"
+
+    def root(model: str) -> dict[str, Any]:
+        d = DEFINITIONS[model]
+        return {
+            "x": {k: v["initial"] for k, v in d["variables"].items()},
+            "p": dict(d["parameters"]),
+        }
+
+    return {
+        "name": "fit_joint",
+        "description": "A joint fit of θ = (log k, x0) over two base models (decay, and"
+        " conserved with kf = k: one θ, per-model theta maps) with a `from` prefix (two"
+        " conditions continue decay's run), a structure switch to isomer with a SET override"
+        " (r = 0.4), a steady-state pre-run under its own kr (PUSH .. POP), derived targets"
+        " (kx = k x in decay and isomer), missing data, targets a model lacks and per-target"
+        " scales. Expected predictions, residuals and Jacobian at θ0 by the complex step, and"
+        " θ̂ = θ_true (noise-free data).",
+        "models": {
+            "decay": {
+                "definition": DEFINITIONS["decay"],
+                "directions": ["k", "x0"],
+                "theta": ["k", "x0"],
+                "derived": kx,
+            },
+            "isomer": {
+                "definition": DEFINITIONS["isomer"],
+                "directions": ["k", "x0"],
+                "theta": ["k", "x0"],
+                "derived": kx,
+            },
+            "conserved": {
+                "definition": DEFINITIONS["conserved"],
+                "directions": ["kf"],
+                "theta": ["kf", None],
+                "derived": {},
+            },
+        },
+        "roots": [root("decay"), root("conserved")],
+        "nodes": nodes,
+        "theta": theta,
+        "theta0": [THETA_0[k] for k in theta],
+        "log": log,
+        "targets": [
+            {"name": t, "kind": "state" if t in {"x", "y", "A"} else "derived"}
+            for t in targets
+        ],
+        "scale": scale,
+        "data": data,
+        "solvers": ALL_SOLVERS,
+        "solver_rtol": 1e-10,
+        "solver_atol": 1e-12,
+        # RADAU5 and CVODE BDF reach ~2e-8 at solver_rtol 1e-10, the explicit solvers 1e-8
+        "rtol": 1e-7,
+        "atol": 1e-10,
+        "fit_rtol": 1e-4,
+        "expected": {
+            "model": model,
+            "residuals": residuals,
+            "jacobian": jacobian,
+            "theta": [THETA_TRUE[k] for k in theta],
+        },
+    }
+
+
+FITS = [_fit_joint]
+
+
 def main() -> None:
     """Write every vector into OUT_DIR."""
     default = Path(__file__).resolve().parents[3] / "misc/mxl-solvers/tests/conformance"
@@ -998,7 +1201,13 @@ def main() -> None:
         (out / "lowering" / f"{v['name']}.json").write_text(
             json.dumps(v, indent=1) + "\n"
         )
-    print(f"wrote {len(VECTORS)} + {len(LOWERING)} vectors to {out}")  # noqa: T201
+    (out / "fit").mkdir(exist_ok=True)
+    for make in FITS:
+        v = make()
+        (out / "fit" / f"{v['name']}.json").write_text(json.dumps(v, indent=1) + "\n")
+    print(  # noqa: T201
+        f"wrote {len(VECTORS)} + {len(LOWERING)} + {len(FITS)} vectors to {out}"
+    )
 
 
 if __name__ == "__main__":
