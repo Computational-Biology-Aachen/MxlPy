@@ -459,3 +459,98 @@ def test_initial_assignments_are_host_experiments(
     assert "scipy" in caplog.text
     for k, v in sc.TRUE.items():
         assert abs(got[k] - v) / v < 1e-6
+
+
+# Edits in a `from` prefix: SWITCHes in the compiled tree (#299) ##############
+
+DROP_K_OUT = {"parameterToAssignment": "k_out", "to": {"type": "Num", "value": 0.5}}
+
+
+def _staged(*edits: list[dict[str, Any]]) -> dict[str, Any]:
+    """A prefix of stages (the first without edits, then one per `edits`), and a condition."""
+    stages = [{"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]}}]
+    stages += [
+        {"edits": e, "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}}
+        for e in edits
+    ]
+    return {
+        "staged": {"from": "dark", "stages": stages},
+        "after": {
+            "from": "staged",
+            "parameters": {"s_in": 2.0},
+            "simulate": {"kind": "timeCourse", "tEval": [0.0, 0.5, 1.0, 2.0]},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "edits",
+    [[{"removeReaction": "v_y"}], [DROP_K_OUT]],
+    ids=["remove_reaction", "drop_fitted"],
+)
+def test_prefix_edits_are_switches_of_the_compiled_tree(
+    monkeypatch: pytest.MonkeyPatch, edits: list[dict[str, Any]]
+) -> None:
+    """A stage edit of a prefix is a SWITCH; dropping a fitted parameter: aug_general."""
+    spy = _Spy(monkeypatch)
+    conditions = _conditions(
+        [("light", sc.TIMES), ("after", [3.0, 3.5, 4.0, 5.0])], **_staged(edits)
+    )
+    got = _fit(conditions, NATIVE)
+    [tree] = spy.fits
+    assert tree.hosts == []
+    assert native_tree.nt.OT_SWITCH in tree.wire.op_code
+    assert len(tree.handles) == 2
+    for k, v in sc.TRUE.items():
+        assert abs(got[k] - v) / v < 1e-6
+    want = _fit(conditions, SCIPY)
+    for k in sc.TRUE:
+        assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
+
+
+def test_prefix_edit_adding_back_a_fitted_parameter_is_a_host_experiment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its default would be θ's start in C (θ goes into the roots only): Python runs it."""
+    spy = _Spy(monkeypatch)
+    conditions = _conditions(
+        [("light", sc.TIMES), ("after", [4.0, 4.5, 5.0, 6.0])],
+        **_staged([DROP_K_OUT], []),
+    )
+    got = _fit(conditions, NATIVE)
+    [tree] = spy.fits
+    assert [p.reason for p in tree.hosts] == [
+        "an edit adds back the fitted parameters ['k_out']"
+    ]
+    want = _fit(conditions, SCIPY)
+    for k, v in sc.TRUE.items():
+        assert abs(got[k] - v) / v < 1e-6
+        assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
+
+
+def test_data_of_a_target_the_run_lacks_is_a_host_experiment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C refuses data of a target no row's model has (fit_tree.c): Python decides."""
+    trees: list[Any] = []
+
+    def capture(fit_: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        trees.append(fit_)
+        msg = "captured"
+        raise _native._StartFailed(msg)
+
+    monkeypatch.setattr(_native, "_run_tree", capture)
+    scenarios = sc._scenarios(**_staged([{"clampVariable": "x", "to": 1.0}]))
+    import pandas as pd  # noqa: PLC0415
+
+    data = pd.DataFrame({"x": [1.0, 1.0], "y": [0.5, 0.6]}, index=[3.5, 4.0])
+    conditions = {
+        "light": fit.Condition(
+            sc._values(scenarios["light"], sc.TIMES), scenario=scenarios["light"]
+        ),
+        "after": fit.Condition(data, scenario=scenarios["after"]),
+    }
+    assert _fit(conditions, NATIVE, allow_failure=True) is None
+    [tree] = trees
+    assert [p.reason for p in tree.hosts] == ["the run's model has no 'x'"]

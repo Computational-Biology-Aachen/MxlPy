@@ -34,7 +34,6 @@ import pandas as pd
 from mxlpy.analysis import _expr
 from mxlpy.analysis._model import Ids
 from mxlpy.analysis._ops import (
-    Edit,
     Emit,
     Executor,
     ForwardCarrier,
@@ -365,9 +364,13 @@ def _retimed(s: Scenario, times: Array | None) -> Scenario:
 
 
 def _ops(s: Scenario) -> list[Op]:
-    """A scenario's own ops; edits of the root are already in the fit's model."""
+    """A scenario's own ops; edits of the root are already in the fit's model.
+
+    The edits of its stages stay (relative to the fit's model): an `Edit`
+    switches the structure, as in `analysis.execute`.
+    """
     ops, _ = _scenario_ops(replace(s, edits=()) if s.from_ is None else s, ())
-    return [op for op in ops if not isinstance(op, Edit)]
+    return ops
 
 
 ###############################################################################
@@ -466,7 +469,14 @@ def _execute_on_executor(
                 rel_norm=bool(getattr(carrier, "rel_norm", False)),
                 mode=carrier.mode,
             )
-            if (hit := _PREFIXES.get(key)) is not None and hit[0] is prefix:
+            # (forward sensitivities of a prefix ending in another structure
+            # are compiled for it: it reruns)
+            hit = _PREFIXES.get(key)
+            if (
+                hit is not None
+                and hit[0] is prefix
+                and (not isinstance(carrier, ForwardCarrier) or not hit[1].structure)
+            ):
                 _PREFIXES.move_to_end(key)
                 _, cp, snapshot = hit
                 _resume_from(carrier, snapshot)
