@@ -69,6 +69,12 @@ DEFINITIONS: dict[str, dict[str, Any]] = {
         "parameters": {"r": 1.0},
         "fns": {},
     },
+    # non-autonomous: an op's fresh IVP starts at its clock (t0 != 0)
+    "forced": {
+        "variables": {"x": {"rhs": "a * time - k * x", "initial": 1.0}},
+        "parameters": {"k": 0.5, "a": 2.0},
+        "fns": {},
+    },
 }
 
 
@@ -869,6 +875,489 @@ VECTORS = [
 ]
 
 
+# Adjoints (MxlPy #301) ########################################################
+#
+# The same op trees taped (OT_FLAG_TAPE on every INTEGRATE / STEADY): `cotangents` weight
+# each expected row (variables and derived values by name), the expected gradient of
+# L = sum(cotangent * row) w.r.t. the `wrt` directions (root P seeds, SWITCH default rows)
+# and λ = dL/dx at every root, by the complex step through closed forms (as the switch
+# vectors' S). An integrate op's `tau` holds dτ_start / dτ_end / dθ of a moving boundary.
+
+ADJ_SOLVERS = [0, 3, 4, 5]  # the solvers with a discrete adjoint
+KX = {"kx": "k * x"}
+
+AdjRows = list[tuple[int, float, dict[str, Any]]]
+
+
+def _defaults(model: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    d = DEFINITIONS[model]
+    return dict(d["parameters"]), {k: v["initial"] for k, v in d["variables"].items()}
+
+
+def _loss(rows: AdjRows, cot: list[dict[str, float]]) -> Any:
+    return sum(
+        c * row[2][k] for row, w in zip(rows, cot, strict=True) for k, c in w.items()
+    )
+
+
+def _adjoint_vector(  # noqa: PLR0917
+    name: str,
+    description: str,
+    model: str,
+    nodes: list[dict[str, Any]],
+    fn: Any,
+    cot: list[dict[str, float]],
+    *,
+    wrt: list[str],
+    models: dict[str, list[str]] | None = None,
+    derived: dict[str, dict[str, str]] | None = None,
+    status: list[str] | None = None,
+    backward: str | None = None,
+    failed_node: int | None = None,
+) -> dict[str, Any]:
+    """An adjoint vector; fn(θ, root states) gives the rows (node, t, values by name)."""
+    theta, x_root = _defaults(model)
+    for m in models or {}:
+        theta = _defaults(m)[0] | theta
+    n_roots = sum(n["parent"] < 0 for n in nodes)
+    roots = [dict(x_root) for _ in range(n_roots)]
+    rows = fn(dict(theta), [dict(r) for r in roots])
+    assert len(rows) == len(cot), (name, len(rows), len(cot))  # noqa: S101
+    models = models or {model: wrt}
+    variables = {m: list(DEFINITIONS[m]["variables"]) for m in models}
+    expected: dict[str, Any] = {
+        "status": status or ["ok"] * len(nodes),
+        "rows": [
+            _row(
+                node,
+                t,
+                {
+                    k: complex(v).real
+                    for k, v in x.items()
+                    if any(k in vs for vs in variables.values())
+                },
+            )
+            for node, t, x in rows
+        ],
+        "checkpoints": [],
+    }
+    if backward is not None:
+        expected["backward"] = {"rc": backward, "node": failed_node}
+    else:
+        grad = {}
+        for w in wrt:
+            th: dict[str, Any] = dict(theta)
+            th[w] = th[w] + 1j * H
+            grad[w] = _loss(fn(th, [dict(r) for r in roots]), cot).imag / H
+        lam = []
+        for i, r in enumerate(roots):
+            li = {}
+            for v in r:
+                xs: list[dict[str, Any]] = [dict(q) for q in roots]
+                xs[i][v] = xs[i][v] + 1j * H
+                li[v] = _loss(fn(dict(theta), xs), cot).imag / H
+            lam.append(li)
+        expected["gradient"] = grad
+        expected["root_lambda"] = lam
+    v = _vector(
+        name,
+        description,
+        model,
+        nodes,
+        expected,
+        wrt=wrt,
+        solvers=ADJ_SOLVERS,
+        rtol=1e-5,
+        atol=1e-8,
+        models=models,
+    )
+    v["roots"] = [
+        {"x": r, "p": _defaults(model)[0], "offset": 0.0, "clock": 0.0} for r in roots
+    ]
+    for m, spec in v["models"].items():
+        spec["derived"] = (derived or {}).get(m, {})
+    v["cotangents"] = cot
+    return v
+
+
+def _tau(
+    op: dict[str, Any], start: dict[str, float], end: dict[str, float]
+) -> dict[str, Any]:
+    return op | {"tau": {"start": start, "end": end}}
+
+
+def _adjoint_decay_rows() -> dict[str, Any]:
+    grid = [0.0, 0.5, 1.0, 2.0]
+
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, x0 = th["k"], xs[0]["x"]
+        out: AdjRows = []
+        for t in grid:
+            x = x0 * cmath.exp(-k * t)
+            out.append((0, t, {"x": x, "kx": k * x}))
+        return out
+
+    cot = [{"x": 1.0}, {"x": -0.5}, {"x": 2.0}, {"x": 1.5, "kx": 1.0}]
+    return _adjoint_vector(
+        "adjoint_decay_rows",
+        "Cotangents on every row of one time course (the last one is the final state),"
+        " a derived value's (kx = k x) through derived_grad; λ at the root.",
+        "decay",
+        [_node(-1, [RESTART, _integrate(2.0, grid), _emit()])],
+        fn,
+        cot,
+        wrt=["k"],
+        derived={"decay": KX},
+    )
+
+
+def _adjoint_forced_t0() -> dict[str, Any]:
+    def g(k: Any, a: Any, t: float) -> Any:
+        return a * (t / k - 1.0 / k**2)
+
+    def at(k: Any, a: Any, x_in: Any, t0: float, t: float) -> Any:
+        return (x_in - g(k, a, t0)) * cmath.exp(-k * (t - t0)) + g(k, a, t)
+
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, a, x0 = th["k"], th["a"], xs[0]["x"]
+        x1 = at(k, a, x0, 0.0, 1.0)
+        return [
+            (0, 0.5, {"x": at(k, a, x0, 0.0, 0.5)}),
+            (0, 1.5, {"x": at(k, a, x1, 1.0, 1.5)}),
+            (0, 2.0, {"x": at(k, a, x1, 1.0, 2.0)}),
+        ]
+
+    ops = [
+        RESTART,
+        _integrate(1.0, [0.5]),
+        _integrate(2.0, [1.5, 2.0]),
+        _emit(),
+    ]
+    return _adjoint_vector(
+        "adjoint_forced_t0",
+        "A non-autonomous RHS (x' = a time - k x): the second INTEGRATE's fresh IVP starts at"
+        " its clock t0 = 1, not 0.",
+        "forced",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"x": -1.0}, {"x": 0.5}],
+        wrt=["k", "a"],
+    )
+
+
+def _adjoint_set_initialise() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        del xs  # `initialise` overwrites the root state: λ = 0
+        k2, x0 = 2 * th["k"], th["x0"]
+        return [
+            (0, t, {"x": x0 * cmath.exp(-k2 * t), "kx": k2 * x0 * cmath.exp(-k2 * t)})
+            for t in (0.0, 1.0)
+        ]
+
+    ops = [
+        _set(pre="double_k", pre_params=["k"], post="a_from_k", post_params=["a"]),
+        INIT_DECAY,
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+    ]
+    return _adjoint_vector(
+        "adjoint_set_initialise",
+        "SET with an expression level (k = 2 k) and an initial assignment (a = 3 k), then"
+        " `initialise` from x0: the VJP through the value functions' gradients; derived"
+        " cotangents read the set k.",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0, "kx": 0.5}, {"x": -1.0, "kx": 2.0}],
+        wrt=["k", "x0"],
+        derived={"decay": KX},
+    )
+
+
+def _adjoint_set_reads_state() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        del th  # k is set from the state: no dependence on the root's k
+        x0 = xs[0]["x"]
+        k1 = x0 / 4
+        out: AdjRows = [(0, t, {"x": x0 * cmath.exp(-k1 * t)}) for t in (0.5, 1.0)]
+        x1 = 2 * x0 * cmath.exp(-k1)
+        out.append((0, 2.0, {"x": x1 * cmath.exp(-k1)}))
+        return out
+
+    ops = [
+        _set(pre="k_from_x", pre_params=["k"]),
+        RESTART,
+        _integrate(1.0, [0.5, 1.0]),
+        _set(pre="double_x", pre_variables=["x"]),
+        _integrate(2.0, [2.0]),
+        _emit(),
+    ]
+    return _adjoint_vector(
+        "adjoint_set_reads_state",
+        "SETs reading the incoming state (k = x / 4, x = 2 x): λ flows through their"
+        " gradients w.r.t. x; the root's k is cut (gradient 0).",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"x": 2.0}, {"x": -1.0}],
+        wrt=["k"],
+    )
+
+
+def _adjoint_push_pop() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, x_pre = th["k"], xs[0]["x"] * cmath.exp(-3.0)
+        return [(0, t, {"x": x_pre * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+
+    ops = [
+        PUSH,
+        _set(params={"k": 3.0}),
+        RESTART,
+        _integrate(1.0, []),
+        DISCARD,
+        POP,
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+    ]
+    return _adjoint_vector(
+        "adjoint_push_pop",
+        "A `pre` run under a constant level (PUSH .. POP): the restored k's cotangent goes"
+        " back past the PUSH, the pre run's level has none.",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"x": 3.0}],
+        wrt=["k"],
+    )
+
+
+def _adjoint_switch() -> dict[str, Any]:
+    wrt = ["k", "r"]
+
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, r = th["k"], th["r"]
+        x, y = xs[0]["x"], xs[0]["y"]
+        out: AdjRows = []
+        for tau in (0.0, 1.0):
+            xx, yy = _iso(x, y, k, r, tau)
+            out.append((0, tau, {"x": xx, "y": yy, "kx": k * xx}))
+        x1, _ = _iso(x, y, k, r, 1.0)
+        out += [
+            (
+                0,
+                1.0 + t,
+                {"x": x1 * cmath.exp(-k * t), "kx": k * x1 * cmath.exp(-k * t)},
+            )
+            for t in (0.0, 1.0)
+        ]
+        x2 = x1 * cmath.exp(-k)
+        for tau in (0.0, 1.0):
+            xx, yy = _iso(x2, 0.0, k, r, tau)
+            out.append((0, 2.0 + tau, {"x": xx, "y": yy, "kx": k * xx}))
+        return out
+
+    run = [RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]
+    ops = [
+        *run,
+        _switch("isomer", "decay", wrt),
+        *run,
+        _switch("decay", "isomer", wrt, {"r": [0.0, 1.0]}),
+        *run,
+    ]
+    cot = [
+        {"x": 1.0, "y": 0.5},
+        {"x": -1.0, "y": 2.0, "kx": 1.0},
+        {"x": 0.5},
+        {"x": 1.0, "kx": -2.0},
+        {"y": 1.0},
+        {"x": 2.0, "y": -1.0, "kx": 0.5},
+    ]
+    return _adjoint_vector(
+        "adjoint_switch",
+        "Structure switches isomer -> decay -> isomer: kept slots' cotangents go back to"
+        " their source index, y's added back at its default (0, no row), r's back at its"
+        " fitted value (a unit default row: its cotangent lands in dr); per-row layouts"
+        " change across a SWITCH.",
+        "isomer",
+        [_node(-1, ops, model="isomer")],
+        fn,
+        cot,
+        wrt=wrt,
+        models={"isomer": ["r", "k"], "decay": ["k"]},
+        derived={"isomer": KX, "decay": KX},
+    )
+
+
+def _adjoint_steady_conserved() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        kf, kr = th["kf"], th["kr"]
+        tot = xs[0]["A"] + xs[0]["B"]
+        a = tot * kr / (kf + kr)
+        return [(0, 0.0, {"A": a, "B": tot - a})]
+
+    return _adjoint_vector(
+        "adjoint_steady_conserved",
+        "A steady state with a conserved moiety: the transposed implicit function theorem"
+        " with the link matrix; λ at the root is the gradient w.r.t. the total A + B.",
+        "conserved",
+        [_node(-1, [RESTART, _steady(), _emit()])],
+        fn,
+        [{"A": 1.0, "B": -2.0}],
+        wrt=["kf", "kr"],
+    )
+
+
+def _adjoint_from_branch() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        del xs
+        k, x0 = th["k"], th["x0"]
+        x1 = x0 * cmath.exp(-k)
+        out: AdjRows = [(0, 1.0, {"x": x1})]
+        out += [(1, 1.0 + t, {"x": x1 * cmath.exp(-2.0 * t)}) for t in (0.0, 1.0)]
+        out += [(2, 1.0 + t, {"x": 2 * x1 * cmath.exp(-k * t)}) for t in (0.5, 1.0)]
+        return out
+
+    nodes = [
+        _node(
+            -1, [INIT_DECAY, RESTART, _integrate(1.0, [1.0]), _emit()], checkpoint=True
+        ),
+        _node(
+            0, [_set(params={"k": 2.0}), RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]
+        ),
+        _node(
+            0,
+            [
+                _set(pre="double_x", pre_variables=["x"]),
+                RESTART,
+                _integrate(1.0, [0.5, 1.0]),
+                _emit(),
+            ],
+        ),
+    ]
+    return _adjoint_vector(
+        "adjoint_from_branch",
+        "Two `from` continuations of one prefix: their cotangents at its end are summed, the"
+        " prefix runs backwards once.",
+        "decay",
+        nodes,
+        fn,
+        [{"x": 1.0}, {"x": 2.0}, {"x": -1.0}, {"x": 0.5}, {"x": 1.5}],
+        wrt=["k", "x0"],
+    )
+
+
+def _adjoint_emit_state() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, x0 = th["k"], xs[0]["x"]
+        return [
+            (0, 0.0, {"x": x0}),
+            (0, 0.5, {"x": x0 * cmath.exp(-0.5 * k)}),
+            (0, 1.0, {"x": x0 * cmath.exp(-k)}),
+        ]
+
+    ops = [EMIT_STATE, RESTART, _integrate(1.0, [0.5]), _emit(), EMIT_STATE]
+    return _adjoint_vector(
+        "adjoint_emit_state",
+        "EMIT_STATE rows add their cotangent to λ where they stand.",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"x": 2.0}, {"x": -3.0}],
+        wrt=["k"],
+    )
+
+
+def _adjoint_emit_state_derived() -> dict[str, Any]:
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, x0 = th["k"], xs[0]["x"]
+        x = x0 * cmath.exp(-k)
+        return [(0, 1.0, {"x": x}), (0, 1.0, {"x": x, "kx": k * x})]
+
+    ops = [RESTART, _integrate(1.0, [1.0]), _emit(), EMIT_STATE]
+    return _adjoint_vector(
+        "adjoint_emit_state_derived",
+        "A derived value's cotangent on an EMIT_STATE row isn't supported (MxlPy: such"
+        " cotangents weight variables only): the backward pass is OT_UNSUPPORTED.",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"kx": 1.0}],
+        wrt=["k"],
+        derived={"decay": KX},
+        backward="unsupported",
+    )
+
+
+def _adjoint_moving_boundaries() -> dict[str, Any]:
+    # τ = 2 k (= 1 at k = 0.5): the first run ends at τ, the second runs from τ to τ + 1
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        k, x0 = th["k"], xs[0]["x"]
+        x1 = x0 * cmath.exp(-k * 2 * k)
+        return [(0, 0.0, {"x": x1}), (0, 0.0, {"x": x1 * cmath.exp(-k)})]
+
+    ops = [
+        RESTART,
+        _tau(_integrate(1.0, []), {}, {"k": 2.0}),
+        EMIT_STATE,
+        _tau(_integrate(2.0, []), {"k": 2.0}, {"k": 2.0}),
+        EMIT_STATE,
+    ]
+    return _adjoint_vector(
+        "adjoint_moving_boundaries",
+        "Moving step boundaries (a duration τ = 2 k): an INTEGRATE's tau adds"
+        " (λ_after f_end) dτ_end - (λ_start f_start) dτ_start, λ_after without the op's own"
+        " rows (here EMIT_STATE rows after it).",
+        "decay",
+        [_node(-1, ops)],
+        fn,
+        [{"x": 1.0}, {"x": 2.0}],
+        wrt=["k"],
+    )
+
+
+def _adjoint_failure() -> dict[str, Any]:
+    nodes = [
+        _node(-1, [RESTART, _steady(tol=1e-6), _emit()]),
+        _node(0, [RESTART, _integrate(1.0, [1.0]), _emit()]),
+        _node(-1, [RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]),
+    ]
+
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        return [(2, 0.0, {"x": xs[1]["x"]}), (2, 1.0, {"x": xs[1]["x"] + th["r"]})]
+
+    return _adjoint_vector(
+        "adjoint_failure",
+        "A node fails in the taped forward (a steady state that never comes): the backward"
+        " pass returns its code and index, no partial gradient of the other root.",
+        "growth",
+        nodes,
+        fn,
+        [{"x": 1.0}, {"x": 1.0}],
+        wrt=["r"],
+        status=["failed", "skipped", "ok"],
+        backward="failed",
+        failed_node=0,
+    )
+
+
+ADJOINTS = [
+    _adjoint_decay_rows,
+    _adjoint_forced_t0,
+    _adjoint_set_initialise,
+    _adjoint_set_reads_state,
+    _adjoint_push_pop,
+    _adjoint_switch,
+    _adjoint_steady_conserved,
+    _adjoint_from_branch,
+    _adjoint_emit_state,
+    _adjoint_emit_state_derived,
+    _adjoint_moving_boundaries,
+    _adjoint_failure,
+]
+
+
 # Scenario-level lowering (MxlPy #299) ########################################
 #
 # A host lowers an `Edit` between two structures of a scenario to a SWITCH by matching
@@ -1201,12 +1690,19 @@ def main() -> None:
         (out / "lowering" / f"{v['name']}.json").write_text(
             json.dumps(v, indent=1) + "\n"
         )
+    (out / "adjoint").mkdir(exist_ok=True)
+    for make in ADJOINTS:
+        v = make()
+        (out / "adjoint" / f"{v['name']}.json").write_text(
+            json.dumps(v, indent=1) + "\n"
+        )
     (out / "fit").mkdir(exist_ok=True)
     for make in FITS:
         v = make()
         (out / "fit" / f"{v['name']}.json").write_text(json.dumps(v, indent=1) + "\n")
     print(  # noqa: T201
-        f"wrote {len(VECTORS)} + {len(LOWERING)} + {len(FITS)} vectors to {out}"
+        f"wrote {len(VECTORS)} + {len(LOWERING)} + {len(ADJOINTS)} + {len(FITS)}"
+        f" vectors to {out}"
     )
 
 
