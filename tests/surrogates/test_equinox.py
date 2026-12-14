@@ -17,7 +17,7 @@ to_mxl_json`'s docstring for the raise-vs-`None` contract.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -26,18 +26,19 @@ pytest.importorskip("equinox", exc_type=ImportError)
 
 import equinox as eqx
 import jax
+import jax.numpy as jnp
+import optax
+import pandas as pd
 
-from mxlpy.nn._equinox import MLP
+from mxlpy.nn._equinox import MLP, mean_squared_error
 from mxlpy.surrogates._equinox import (
     OdeSurrogate,
     Surrogate,
+    Trainer,
     ode_surrogate_from_mxl_json,
     surrogate_from_mxl_json,
 )
 from mxlpy.types import SerializationError
-
-if TYPE_CHECKING:
-    import pandas as pd
 
 
 def _dense_softplus_model() -> eqx.nn.Sequential:
@@ -302,3 +303,24 @@ def test_ode_surrogate_to_mxl_json_round_trips_predictions() -> None:
     reconstructed_value = reconstructed.predict(probe)["corr_block_x"]
     assert reconstructed_value == pytest.approx(original, rel=1e-5)
     assert reconstructed.targets == {"corr_block_x": ["x"]}
+
+
+def test_trainer_train_updates_the_model() -> None:
+    rng = np.random.default_rng(0)
+    features = pd.DataFrame(rng.uniform(-1, 1, size=(64, 2)), columns=["a", "b"])
+    targets = pd.DataFrame({"v": 1.5 * features["a"] - 0.5 * features["b"]})
+    trainer = Trainer(
+        features=features,
+        targets=targets,
+        optimizer=optax.adam(1e-2),
+        loss_fn=mean_squared_error,
+    )
+    untrained = trainer.model
+    x = jnp.asarray(features.to_numpy(), dtype=jnp.float32)
+    y = jnp.asarray(targets.to_numpy(), dtype=jnp.float32)
+    before = float(mean_squared_error(untrained, x, y))
+
+    trainer.train(epochs=50)
+
+    assert trainer.model is not untrained
+    assert float(mean_squared_error(trainer.model, x, y)) < 0.5 * before

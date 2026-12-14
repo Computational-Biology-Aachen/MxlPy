@@ -222,7 +222,7 @@ def train(
     optimizer: optax.GradientTransformation,
     batch_size: int | None,
     loss_fn: LossFn,
-) -> pd.Series:
+) -> tuple[eqx.Module, pd.Series]:
     """Train the neural network using mini-batch gradient descent.
 
     Parameters
@@ -237,8 +237,6 @@ def train(
         Number of training epochs.
     optimizer
         Optimizer for training.
-    device
-        torch device
     batch_size
         Size of mini-batches for training.
     loss_fn
@@ -246,8 +244,8 @@ def train(
 
     Returns
     -------
-    pd.Series
-        Series containing the training loss history.
+    tuple[eqx.Module, pd.Series]
+        Trained model and the training loss history.
 
     """
     losses = {}
@@ -308,7 +306,7 @@ def train(
             )
             epoch_loss += train_loss * xb.size(0)
         losses[i] = epoch_loss / len(data_loader.dataset)  # type: ignore
-    return pd.Series(losses, dtype=float)
+    return model, pd.Series(losses, dtype=float)
 
 
 ###############################################################################

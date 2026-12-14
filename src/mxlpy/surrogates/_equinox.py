@@ -612,7 +612,7 @@ class Trainer:
             The trainer instance for method chaining.
 
         """
-        losses = _train(
+        self.model, losses = _train(
             model=self.model,
             features=jnp.array(self.features),
             targets=jnp.array(self.targets),

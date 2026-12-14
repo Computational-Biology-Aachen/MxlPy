@@ -180,7 +180,7 @@ class SteadyStateTrainer:
             Size of mini-batches for training (None for full-batch)
 
         """
-        losses = _train(
+        self.model, losses = _train(
             model=self.model,
             features=jnp.array(self.features),
             targets=jnp.array(self.targets),
@@ -276,7 +276,7 @@ class TimeCourseTrainer:
             Size of mini-batches for training (None for full-batch)
 
         """
-        losses = _train(
+        self.model, losses = _train(
             model=self.model,
             features=jnp.array(
                 np.swapaxes(
