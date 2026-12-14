@@ -1,0 +1,418 @@
+{
+ "name": "switch_in_branches",
+ "description": "A switch inside a `from` branch: its child starts in the branch's end model (isomer), its sibling in the parent's (decay).",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k",
+  "x0"
+ ],
+ "directions": [
+  "k",
+  "x0"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "switch",
+     "model": "isomer",
+     "src_x": [
+      -1,
+      0
+     ],
+     "src_p": [
+      -1,
+      0,
+      1
+     ],
+     "defaults": [
+      0.0,
+      0.25
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 1,
+   "record": true,
+   "checkpoint": false,
+   "model": "isomer",
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k",
+    "x0"
+   ]
+  },
+  "isomer": {
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "-(k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "x0": 2.0
+    },
+    "fns": {
+     "r_from_k": {
+      "r": "k / 2"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "k",
+    "x0"
+   ]
+  }
+ },
+ "expected": {
+  "status": [
+   "ok",
+   "ok",
+   "ok",
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 2.0
+    },
+    "S": {
+     "k": {
+      "x": 0.0
+     },
+     "x0": {
+      "x": 1.0
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "x": 0.6065306597126334
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 1.0,
+    "x": {
+     "y": 0.0,
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "y": 0.0,
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "y": -8.758115402030106e-17,
+      "x": 0.6065306597126335
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 2.0,
+    "x": {
+     "y": 0.4267011504699245,
+     "x": 0.7863601689553423
+    },
+    "S": {
+     "k": {
+      "y": 0.23977267899027846,
+      "x": -1.4528339984155454
+     },
+     "x0": {
+      "y": 0.2133505752349622,
+      "x": 0.3931800844776713
+     }
+    }
+   },
+   {
+    "node": 2,
+    "t": 2.0,
+    "x": {
+     "y": 0.4267011504699245,
+     "x": 0.7863601689553423
+    },
+    "S": {
+     "k": {
+      "y": 0.23977267899027846,
+      "x": -1.4528339984155454
+     },
+     "x0": {
+      "y": 0.2133505752349622,
+      "x": 0.3931800844776713
+     }
+    }
+   },
+   {
+    "node": 2,
+    "t": 3.0,
+    "x": {
+     "y": 0.6282605019680276,
+     "x": 0.5848008174572392
+    },
+    "S": {
+     "k": {
+      "y": 0.15147392130829102,
+      "x": -1.364535240733558
+     },
+     "x0": {
+      "y": 0.3141302509840138,
+      "x": 0.2924004087286196
+     }
+    }
+   },
+   {
+    "node": 3,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "x": 0.6065306597126334
+     }
+    }
+   },
+   {
+    "node": 3,
+    "t": 2.0,
+    "x": {
+     "x": 0.7357588823428847
+    },
+    "S": {
+     "k": {
+      "x": -1.4715177646857696
+     },
+     "x0": {
+      "x": 0.3678794411714424
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

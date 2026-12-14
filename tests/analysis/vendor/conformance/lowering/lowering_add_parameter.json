@@ -1,0 +1,137 @@
+{
+ "name": "lowering_add_parameter",
+ "description": "addParameter adds a parameter at its value; dropping the edit again drops it. Edits compose: the target of a stage with both edits.",
+ "model": "isomer",
+ "definition": {
+  "variables": {
+   "y": {
+    "rhs": "k * x - r * y",
+    "initial": 0.0
+   },
+   "x": {
+    "rhs": "-(k * x - r * y)",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "r": 0.25,
+   "k": 0.5,
+   "x0": 2.0
+  },
+  "fns": {
+   "r_from_k": {
+    "r": "k / 2"
+   }
+  },
+  "link": [
+   [
+    1.0,
+    1.0
+   ]
+  ]
+ },
+ "wrt": [
+  "k"
+ ],
+ "switches": [
+  {
+   "from": [],
+   "to": [
+    {
+     "addParameter": "m",
+     "value": 3.0
+    }
+   ],
+   "expected": {
+    "variables": {
+     "y": "y",
+     "x": "x"
+    },
+    "parameters": {
+     "r": "r",
+     "k": "k",
+     "x0": "x0",
+     "m": null
+    },
+    "defaults": {
+     "m": 3.0
+    },
+    "default_rows": {
+     "m": [
+      0.0
+     ]
+    }
+   }
+  },
+  {
+   "from": [
+    {
+     "addParameter": "m",
+     "value": 3.0
+    }
+   ],
+   "to": [
+    {
+     "addParameter": "m",
+     "value": 3.0
+    },
+    {
+     "clampVariable": "y",
+     "to": 0.5
+    }
+   ],
+   "expected": {
+    "variables": {
+     "x": "x"
+    },
+    "parameters": {
+     "r": "r",
+     "k": "k",
+     "x0": "x0",
+     "m": "m",
+     "y": null
+    },
+    "defaults": {
+     "y": 0.5
+    },
+    "default_rows": {
+     "y": [
+      0.0
+     ]
+    }
+   }
+  },
+  {
+   "from": [
+    {
+     "addParameter": "m",
+     "value": 3.0
+    },
+    {
+     "clampVariable": "y",
+     "to": 0.5
+    }
+   ],
+   "to": [],
+   "expected": {
+    "variables": {
+     "y": null,
+     "x": "x"
+    },
+    "parameters": {
+     "r": "r",
+     "k": "k",
+     "x0": "x0"
+    },
+    "defaults": {
+     "y": 0.0
+    },
+    "default_rows": {
+     "y": [
+      0.0
+     ]
+    }
+   }
+  }
+ ]
+}

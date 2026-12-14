@@ -1,0 +1,278 @@
+{
+ "name": "switch_then_steady",
+ "description": "A steady state after a switch: the new model's conserved totals (its link matrix) and the implicit function theorem.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k",
+  "x0"
+ ],
+ "directions": [
+  "k",
+  "x0"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "isomer",
+     "src_x": [
+      -1,
+      0
+     ],
+     "src_p": [
+      -1,
+      0,
+      1
+     ],
+     "defaults": [
+      0.0,
+      0.25
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-10,
+     "t_max": 100.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k",
+    "x0"
+   ]
+  },
+  "isomer": {
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "-(k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "x0": 2.0
+    },
+    "fns": {
+     "r_from_k": {
+      "r": "k / 2"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "k",
+    "x0"
+   ]
+  }
+ },
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 2.0
+    },
+    "S": {
+     "k": {
+      "x": 0.0
+     },
+     "x0": {
+      "x": 1.0
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "x": 0.6065306597126334
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "y": 0.8087075462835112,
+     "x": 0.40435377314175563
+    },
+    "S": {
+     "k": {
+      "y": -0.2695691820945039,
+      "x": -0.943492137330763
+     },
+     "x0": {
+      "y": 0.4043537731417557,
+      "x": 0.20217688657087782
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

@@ -1,0 +1,97 @@
+{
+ "name": "lowering_clamp",
+ "description": "clampVariable drops a variable and adds a parameter of the same name (a new name: its default is the clamp's value, row 0); undoing it adds the variable back at its initial value. A parameter is never fed from a variable.",
+ "model": "isomer",
+ "definition": {
+  "variables": {
+   "y": {
+    "rhs": "k * x - r * y",
+    "initial": 0.0
+   },
+   "x": {
+    "rhs": "-(k * x - r * y)",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "r": 0.25,
+   "k": 0.5,
+   "x0": 2.0
+  },
+  "fns": {
+   "r_from_k": {
+    "r": "k / 2"
+   }
+  },
+  "link": [
+   [
+    1.0,
+    1.0
+   ]
+  ]
+ },
+ "wrt": [
+  "k",
+  "y"
+ ],
+ "switches": [
+  {
+   "from": [],
+   "to": [
+    {
+     "clampVariable": "y",
+     "to": 0.5
+    }
+   ],
+   "expected": {
+    "variables": {
+     "x": "x"
+    },
+    "parameters": {
+     "r": "r",
+     "k": "k",
+     "x0": "x0",
+     "y": null
+    },
+    "defaults": {
+     "y": 0.5
+    },
+    "default_rows": {
+     "y": [
+      0.0,
+      0.0
+     ]
+    }
+   }
+  },
+  {
+   "from": [
+    {
+     "clampVariable": "y",
+     "to": 0.5
+    }
+   ],
+   "to": [],
+   "expected": {
+    "variables": {
+     "y": null,
+     "x": "x"
+    },
+    "parameters": {
+     "r": "r",
+     "k": "k",
+     "x0": "x0"
+    },
+    "defaults": {
+     "y": 0.0
+    },
+    "default_rows": {
+     "y": [
+      0.0,
+      1.0
+     ]
+    }
+   }
+  }
+ ]
+}
