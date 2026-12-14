@@ -1204,7 +1204,10 @@ def train[Model: JaxModel](
 
     Each curriculum stage re-initialises the optimiser and uses a
     different fraction of the data.  Early stopping triggers when
-    ``loss < target_loss`` during the **last** stage.
+    ``loss < target_loss`` during the **last** stage. The returned model is
+    the best one of the last stage that recorded a step: losses of stages
+    with different data fractions aren't comparable, so a short early stage
+    can't win over the full-trajectory stage.
 
     ``optim`` is wrapped in ``optax.apply_if_finite`` (skip the whole update,
     including the optimiser's own internal state, on a non-finite gradient)
@@ -1327,13 +1330,7 @@ def train[Model: JaxModel](
         see a very different value range than the full trajectory (e.g. a
         growing prefix that only reaches its steady-state magnitude in
         later stages), so a normalisation fit to the full trajectory would
-        otherwise over- or under-weight an early stage's loss. Since each
-        stage's loss is then scaled differently, the best-model tracking
-        (``loss < best_training_loss``, which compares across stage
-        boundaries) is no longer comparing like with like once a stage
-        transition changes the normalisation -- accepted here the same way
-        a caller manually re-invoking this function once per stage already
-        would.
+        otherwise over- or under-weight an early stage's loss.
     y_mean, y_scale : jax.Array or None
         Explicit normalisation, used instead of computing it from ``ys``
         (both or neither must be given). Needed when the loss the caller
@@ -1366,7 +1363,7 @@ def train[Model: JaxModel](
     Returns
     -------
     tuple[Model, LossesPerLesson, GradNormsPerLesson]
-        Best model encountered during training, losses per curriculum
+        Best model of the last stage that recorded a step, losses per curriculum
         lesson, and per-step gradient norms per curriculum lesson --
         including any ``prior_losses``/``prior_grad_norms`` prepended.
     """
@@ -1480,6 +1477,10 @@ def train[Model: JaxModel](
 
     try:
         for i, (steps, cutoff) in enumerate(training_steps, start=1):
+            # Best-model tracking restarts per stage (losses on different
+            # data fractions aren't comparable); best_model is kept, so a
+            # stage without a recorded step returns the previous stage's.
+            best_training_loss = jnp.inf
             if integration_settings_per_stage is not None:
                 stage_ctx = integration_settings_per_stage[i - 1]
                 ctx = default_ctx if stage_ctx is None else stage_ctx
@@ -1669,7 +1670,7 @@ def train_only_nde[T: Ude](
     Returns
     -------
     tuple[T, LossesPerLesson, GradNormsPerLesson]
-        Best model encountered during training, losses per curriculum
+        Best model of the last stage that recorded a step, losses per curriculum
         lesson, and per-step gradient norms per curriculum lesson --
         including any ``prior_losses``/``prior_grad_norms`` prepended.
     """
@@ -1719,6 +1720,8 @@ def train_only_nde[T: Ude](
 
     try:
         for i, (steps, cutoff) in enumerate(training_steps, start=1):
+            # See train(): best-model tracking restarts per stage.
+            best_training_loss = jnp.inf
             opt_state = optim.init(trainable)
             # Fresh per stage, same as opt_state/losses/grad_norms below --
             # a stage's retry budget must not be affected by failures that
@@ -1839,7 +1842,10 @@ def train_protocol[Model: JaxModel](
 
     Each curriculum stage re-initialises the optimiser and uses a
     different fraction of the data.  Early stopping triggers when
-    ``loss < target_loss`` during the **last** stage.
+    ``loss < target_loss`` during the **last** stage. The returned model is
+    the best one of the last stage that recorded a step: losses of stages
+    with different data fractions aren't comparable, so a short early stage
+    can't win over the full-trajectory stage.
 
     ``optim`` is wrapped in ``optax.apply_if_finite``/``optax.adaptive_grad_clip``
     the same way :func:`train` wraps it -- see its docstring. ``proto_make_step``/
@@ -1961,7 +1967,7 @@ def train_protocol[Model: JaxModel](
     Returns
     -------
     tuple[T, LossesPerLesson, GradNormsPerLesson]
-        Best model encountered during training, losses per curriculum
+        Best model of the last stage that recorded a step, losses per curriculum
         lesson, and per-step gradient norms per curriculum lesson --
         including any ``prior_losses``/``prior_grad_norms`` prepended.
     """
@@ -2079,6 +2085,10 @@ def train_protocol[Model: JaxModel](
 
     try:
         for i, (steps, cutoff) in enumerate(training_steps, start=1):
+            # Best-model tracking restarts per stage (losses on different
+            # data fractions aren't comparable); best_model is kept, so a
+            # stage without a recorded step returns the previous stage's.
+            best_training_loss = jnp.inf
             if integration_settings_per_stage is not None:
                 stage_ctx = integration_settings_per_stage[i - 1]
                 ctx = default_ctx if stage_ctx is None else stage_ctx

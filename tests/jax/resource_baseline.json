@@ -863,6 +863,10 @@
   "compiles": 59,
   "peak_mb": 87
  },
+ "tests/jax/test_train.py::test_train_only_nde_returns_best_model_of_last_stage": {
+  "compiles": 61,
+  "peak_mb": 20
+ },
  "tests/jax/test_train.py::test_train_only_nde_returns_losses_and_grad_norms_per_lesson": {
   "compiles": 35,
   "peak_mb": 148
@@ -951,6 +955,10 @@
   "compiles": 20,
   "peak_mb": 171
  },
+ "tests/jax/test_train.py::test_train_protocol_returns_best_model_of_last_stage": {
+  "compiles": 17,
+  "peak_mb": 2
+ },
  "tests/jax/test_train.py::test_train_protocol_returns_losses_and_grad_norms_per_lesson": {
   "compiles": 25,
   "peak_mb": 152
@@ -994,6 +1002,10 @@
  "tests/jax/test_train.py::test_train_retries_after_solver_error": {
   "compiles": 29,
   "peak_mb": 132
+ },
+ "tests/jax/test_train.py::test_train_returns_best_model_of_last_stage": {
+  "compiles": 21,
+  "peak_mb": 3
  },
  "tests/jax/test_train.py::test_train_returns_losses_and_grad_norms_per_lesson": {
   "compiles": 24,

@@ -17,6 +17,7 @@ Also covers regressions for four bugs found in a review of this module:
   train()/train_protocol().
 """
 
+from collections.abc import Sequence
 from functools import partial
 
 import diffrax
@@ -1283,28 +1284,19 @@ def test_train_protocol_early_stop_returns_best_model_not_current_model(
 ) -> None:
     """Regression: the early-stopping return path used to return ``model``
     (the just-computed model for the triggering step) instead of
-    ``best_model``. Here stage 1's step reports a good loss for
-    ``initial_model`` (the model it was actually called with), then stage
-    2's step reports a worse (but still below target_loss) loss for
-    whatever stage 1 produced -- proto_make_step's real contract is that
-    the returned loss describes the model it was CALLED with (computed
-    before that step's update is applied), so the tracked best is
-    ``initial_model``, not either of the two models proto_make_step
-    returns as its "new" model.
+    ``best_model``. proto_make_step's real contract is that the returned
+    loss describes the model it was CALLED with (computed before that
+    step's update is applied): call 2 reports 0.2 < target_loss for
+    ``step1_new_model`` (call 2's input), which is what must be returned,
+    not ``step2_new_model`` (call 2's post-update result).
     """
-    initial_model = Ode(
-        rhs=_decay_rhs, pars=jnp.array([0.1]), variable_names=("y",)
-    )  # the true best
-    stage1_new_model = Ode(
+    initial_model = Ode(rhs=_decay_rhs, pars=jnp.array([0.1]), variable_names=("y",))
+    step1_new_model = Ode(
         rhs=_decay_rhs, pars=jnp.array([0.5]), variable_names=("y",)
-    )  # stage 1's update
-    stage2_new_model = Ode(
-        rhs=_decay_rhs, pars=jnp.array([0.9]), variable_names=("y",)
-    )  # stage 2's update
-    # Each entry's loss describes kwargs["model"] as passed into that call
-    # (0.02 for initial_model, 0.5 for stage1_new_model) -- matching
-    # proto_make_step's real pre-update-loss/post-update-model contract.
-    sequence = [(0.02, stage1_new_model), (0.5, stage2_new_model)]
+    )  # the true best
+    step2_new_model = Ode(rhs=_decay_rhs, pars=jnp.array([0.9]), variable_names=("y",))
+    # Each entry's loss describes kwargs["model"] as passed into that call.
+    sequence = [(0.5, step1_new_model), (0.2, step2_new_model)]
     calls = {"n": 0}
 
     def _fake_proto_make_step(
@@ -1322,15 +1314,15 @@ def test_train_protocol_early_stop_returns_best_model_not_current_model(
         ts=[jnp.array([1.0])],
         ys=jnp.array([[1.0], [0.5]]),
         protocol=jnp.zeros((1, 0)),
-        training_steps=[(1, 1.0), (1, 1.0)],
+        training_steps=[(5, 1.0)],
         avg_every=1,
-        target_loss=1.0,  # stage 2's 0.5 < 1.0 trips early stopping
+        target_loss=0.3,  # call 2's 0.2 < 0.3 trips early stopping
     )
 
     assert calls["n"] == 2
-    assert _allclose_models(trained, initial_model)
-    assert not _allclose_models(trained, stage1_new_model)
-    assert not _allclose_models(trained, stage2_new_model)
+    assert _allclose_models(trained, step1_new_model)
+    assert not _allclose_models(trained, initial_model)
+    assert not _allclose_models(trained, step2_new_model)
 
 
 # ---------------------------------------------------------------------------
@@ -2690,3 +2682,117 @@ def test_train_protocol_freeze_raises_with_grad_pars_history() -> None:
             freeze=lambda m: m.ode,
             grad_pars_history=jax_train.GradParsHistory(),
         )
+
+
+# ---------------------------------------------------------------------------
+# Best-model tracking restarts per curriculum stage: a short early stage's
+# (lower) loss isn't comparable with the full-trajectory stage's, so it must
+# not win. Stage 1 reports a low loss for the initial model; stage 2 reports
+# higher losses, the lower of which describes ``model_b`` (call 3's input).
+# ---------------------------------------------------------------------------
+
+
+def _ode(par: float) -> Ode:
+    return Ode(rhs=_decay_rhs, pars=jnp.array([par]), variable_names=("y",))
+
+
+def _stage_sequence(
+    models: Sequence[eqx.Module],
+) -> list[tuple[float, eqx.Module]]:
+    model_a, model_b, model_c = models
+    return [
+        (0.01, model_a),  # stage 1: describes the initial model
+        (0.5, model_b),  # stage 2: describes model_a
+        (0.3, model_c),  # stage 2: describes model_b -- last stage's best
+    ]
+
+
+def _fake_step(sequence: list[tuple[float, eqx.Module]], calls: dict[str, int]):  # noqa: ANN202
+    def _step(**kwargs: object) -> tuple[jnp.ndarray, object, object, jnp.ndarray]:
+        loss, new_model = sequence[calls["n"]]
+        calls["n"] += 1
+        return jnp.array(loss), new_model, kwargs["opt_state"], jnp.array(0.1)
+
+    return _step
+
+
+def test_train_returns_best_model_of_last_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial = _ode(0.1)
+    models = [_ode(0.2), _ode(0.3), _ode(0.4)]
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        jax_train, "make_step", _fake_step(_stage_sequence(models), calls)
+    )
+    ts, ys = _tiny_training_data()
+
+    trained, _, _ = jax_train.train(
+        initial,
+        ts=ts,
+        ys=ys,
+        training_steps=[(1, 0.5), (2, 1.0)],
+        avg_every=1,
+        target_loss=-1.0,
+    )
+
+    assert calls["n"] == 3
+    assert _allclose_models(trained, models[1])
+    assert not _allclose_models(trained, initial)
+
+
+def test_train_protocol_returns_best_model_of_last_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial = _ode(0.1)
+    models = [_ode(0.2), _ode(0.3), _ode(0.4)]
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        jax_train, "proto_make_step", _fake_step(_stage_sequence(models), calls)
+    )
+
+    trained, _, _ = jax_train.train_protocol(
+        initial,
+        y0=jnp.array([1.0]),
+        ts=[jnp.array([1.0])],
+        ys=jnp.array([[1.0], [0.5]]),
+        protocol=jnp.zeros((1, 0)),
+        training_steps=[(1, 1.0), (2, 1.0)],
+        avg_every=1,
+        target_loss=-1.0,
+    )
+
+    assert calls["n"] == 3
+    assert _allclose_models(trained, models[1])
+    assert not _allclose_models(trained, initial)
+
+
+def test_train_only_nde_returns_best_model_of_last_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _ude_model()
+    filter_spec = jax.tree.map(eqx.is_inexact_array, model)
+    filter_spec = eqx.tree_at(lambda m: m.ode, filter_spec, replace_fn=lambda _: False)
+    trainable0, frozen = eqx.partition(model, filter_spec)
+    models = [
+        jax_train.perturb_model(trainable0, jax.random.PRNGKey(k), 1.0)
+        for k in (1, 2, 3)
+    ]
+    calls = {"n": 0}
+    monkeypatch.setattr(
+        jax_train, "make_step_split", _fake_step(_stage_sequence(models), calls)
+    )
+    ts, ys = _tiny_training_data()
+
+    trained, _, _ = jax_train.train_only_nde(
+        model,
+        ts=ts,
+        ys=ys,
+        training_steps=[(1, 0.5), (2, 1.0)],
+        avg_every=1,
+        target_loss=-1.0,
+    )
+
+    assert calls["n"] == 3
+    assert _allclose_models(trained, eqx.combine(models[1], frozen))
+    assert not _allclose_models(trained, model)
