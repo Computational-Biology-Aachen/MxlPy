@@ -420,3 +420,75 @@ def test_split_tree_runs_each_structure_in_c(monkeypatch: pytest.MonkeyPatch) ->
     assert calls == [2, 2]
     assert out["unstaged"] is not None
     assert out["unstaged"].index[0] == 3.0
+
+
+# Structure switches in the Python reference (#299) ###########################
+
+
+def _pools() -> Model:
+    m = Model()
+    m.add_parameters({"k": 0.5, "s": 1.0})
+    m.add_variables({"x": 1.0, "y": 2.0})
+    m.add_reaction("v", lambda k, x: k * x, args=["k", "x"], stoichiometry={"x": -1})
+    m.add_reaction(
+        "w", lambda s, y: s * y, args=["s", "y"], stoichiometry={"x": 1, "y": -1}
+    )
+    return m
+
+
+CLAMP = ('{"clampVariable": "y", "to": 0.5}',)
+
+
+def _switch_chain() -> list[TreeNode]:
+    run = (Restart(), IntegrateTo(1.0, steps=3), Emit("a"))
+    return [
+        TreeNode(Scenario(name="a"), [Edit(()), SetValues(initialise=True), *run]),
+        TreeNode(Scenario(name="a"), [Edit(CLAMP), *run]),
+        TreeNode(Scenario(name="a"), [Edit(()), *run]),
+    ]
+
+
+def _python_forward(m: Model, wrt: list[str]) -> ForwardCarrier:
+    from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
+
+    setup = _setup(m, wrt, [], y0_from_model=True, displacement=1e-3)
+    carrier = ForwardCarrier(setup=setup, wrt=wrt)
+    ex = _ops.Executor(
+        m,
+        lambda _: partial(Native, **RUNNER_TOL),
+        carrier=carrier,
+        in_place=True,
+        native=False,
+    )
+    cp = ex.initial()
+    for node in _switch_chain():
+        cp = ex.run(node, cp, None, record=True)
+    return carrier
+
+
+def test_python_forward_carries_s_across_a_switch() -> None:
+    """S across a clamp (drops y) and back (y re-added at its default): central differences."""
+    wrt = ["k", "s", "y"]
+    carrier = _python_forward(_pools(), wrt)
+    assert [list(r.simulated.columns)[:2] for r in carrier.recorded] == [
+        ["x", "y"],
+        ["x", "v"],
+        ["x", "y"],
+    ]
+    for name in wrt:
+        frames = []
+        for sign in (1, -1):
+            m = _pools()
+            if name == "y":
+                m.update_variable("y", 2.0 + sign * 1e-5)
+            else:
+                m.update_parameter(name, m.get_parameter_values()[name] + sign * 1e-5)
+            frames.append(_python_forward(m, ["k"]).recorded)
+        for i, rec in enumerate(carrier.recorded):
+            cols = [c for c in ("x", "y") if c in rec.simulated.columns]
+            plus, minus = frames[0][i].simulated, frames[1][i].simulated
+            fd = (plus.loc[:, cols] - minus.loc[:, cols]) / 2e-5
+            assert _rel(rec.derivatives[name].loc[:, cols], fd) <= 1e-6, (name, i)
+    # the re-added y starts from its default initial value, which k doesn't move
+    last = carrier.recorded[2]
+    assert np.abs(last.derivatives["k"]["y"].to_numpy()).max() == 0.0

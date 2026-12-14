@@ -16,6 +16,7 @@ Python executor (MxlPy) and mxlweb-core (wasm and per-op) all run them.
 
 from __future__ import annotations
 
+import cmath
 import json
 import math
 import sys
@@ -50,6 +51,17 @@ DEFINITIONS: dict[str, dict[str, Any]] = {
         },
         "parameters": {"kf": 1.0, "kr": 0.5, "A0": 1.0, "B0": 0.5},
         "fns": {"init": {"A": "A0", "B": "B0"}},
+        "link": [[1.0, 1.0]],
+    },
+    # decay's x with a second pool (an `Edit` adds y and r, drops a); variables in
+    # another order than decay's, so a switch's gather moves indices
+    "isomer": {
+        "variables": {
+            "y": {"rhs": "k * x - r * y", "initial": 0.0},
+            "x": {"rhs": "-(k * x - r * y)", "initial": 4.0},
+        },
+        "parameters": {"r": 0.25, "k": 0.5, "x0": 2.0},
+        "fns": {"r_from_k": {"r": "k / 2"}},
         "link": [[1.0, 1.0]],
     },
     "growth": {
@@ -109,6 +121,36 @@ DISCARD = {"op": "discard"}
 EMIT_STATE = {"op": "emit_state"}
 
 
+def _switch(
+    source: str, target: str, wrt: list[str], rows: dict[str, list[float]] | None = None
+) -> dict[str, Any]:
+    """SWITCH from `source` to `target`: the gather by name (MxlPy `Executor._edit`).
+
+    src_x / src_p: per target variable / parameter its index in the source's x / p, -1
+    for a name the target adds. Those take the target's defaults (`defaults`, x slots
+    then p slots) and, with sensitivities, the defaults' own rows d default / dθ
+    (`default_rows`, one n_wrt row per -1 slot in the same order; `rows` by name, else 0).
+    """
+    src, dst = DEFINITIONS[source], DEFINITIONS[target]
+    sx, sp = list(src["variables"]), list(src["parameters"])
+    src_x = [sx.index(k) if k in sx else -1 for k in dst["variables"]]
+    src_p = [sp.index(k) if k in sp else -1 for k in dst["parameters"]]
+    added = [k for k, i in zip(dst["variables"], src_x, strict=True) if i < 0]
+    added_p = [k for k, i in zip(dst["parameters"], src_p, strict=True) if i < 0]
+    rows = rows or {}
+    return {
+        "op": "switch",
+        "model": target,
+        "src_x": src_x,
+        "src_p": src_p,
+        "defaults": [dst["variables"][k]["initial"] for k in added]
+        + [dst["parameters"][k] for k in added_p],
+        "default_rows": [rows.get(k, [0.0] * len(wrt)) for k in added + added_p]
+        if wrt
+        else [],
+    }
+
+
 def _emit(shift: float | None = None) -> dict[str, Any]:
     return {"op": "emit", "shift": shift}
 
@@ -138,6 +180,8 @@ def _vector(
     rtol: float = 1e-6,
     atol: float = 1e-9,
     solvers: list[int] | None = None,
+    models: dict[str, list[str]] | None = None,
+    rc: str | None = None,
 ) -> dict[str, Any]:
     d = DEFINITIONS[model]
     default_root = {
@@ -161,7 +205,20 @@ def _vector(
         "atol": atol,
         "roots": roots or [default_root] * n_roots,
         "nodes": nodes,
-        "expected": expected,
+        # every model the tree uses (`model` too) with its directions; a node's `model`
+        # is the one it starts in, a SWITCH op moves it to another
+        **(
+            {
+                "models": {
+                    k: {"definition": DEFINITIONS[k], "directions": v}
+                    for k, v in models.items()
+                }
+            }
+            if models is not None
+            else {}
+        ),
+        # `rc`: the run is rejected as a whole (`bad_tree`: ot_check's OT_BAD_TREE)
+        "expected": expected | ({"rc": rc} if rc is not None else {}),
     }
 
 
@@ -171,8 +228,15 @@ def _node(
     *,
     record: bool = True,
     checkpoint: bool = False,
+    model: str | None = None,
 ) -> dict[str, Any]:
-    return {"parent": parent, "record": record, "checkpoint": checkpoint, "ops": ops}
+    return {
+        "parent": parent,
+        "record": record,
+        "checkpoint": checkpoint,
+        **({"model": model} if model is not None else {}),
+        "ops": ops,
+    }
 
 
 def _decay_values() -> dict[str, Any]:
@@ -497,6 +561,290 @@ def _emit_state_and_shift() -> dict[str, Any]:
     )
 
 
+# Structure switches (MxlPy #299) ##############################################
+#
+# Closed forms as functions of the parameters θ (complex-safe), S = dx/dθ by the complex
+# step: exact to rounding, so the expected rows don't depend on a derivative formula.
+
+THETA = {"k": 0.5, "x0": 2.0, "r": 0.25}
+H = 1e-30
+
+Rows = list[tuple[int, float, dict[str, Any]]]
+
+
+def _iso(x1: Any, y1: Any, k: Any, r: Any, tau: float) -> tuple[Any, Any]:
+    """Isomer from (x1, y1) after tau: the total is conserved."""
+    total = x1 + y1
+    xi = total * r / (k + r)
+    x = xi + (x1 - xi) * cmath.exp(-(k + r) * tau)
+    return x, total - x
+
+
+def _with_s(fn: Any, wrt: list[str]) -> list[dict[str, Any]]:
+    """`_row`s of `fn(θ)` (node, t, values) with S by the complex step."""
+    base = fn(dict(THETA))
+    steps = []
+    for w in wrt:
+        theta: dict[str, Any] = dict(THETA)
+        theta[w] = theta[w] + 1j * H
+        steps.append(fn(theta))
+    out = []
+    for i, (node, t, x) in enumerate(base):
+        s = {
+            w: {k: step[i][2][k].imag / H for k in x}
+            for w, step in zip(wrt, steps, strict=True)
+        }
+        out.append(_row(node, t, {k: v.real for k, v in x.items()}, s if wrt else None))
+    return out
+
+
+def _stages(theta: dict[str, Any], *, readd: bool = True) -> Rows:
+    """Decay from x0 on [0, 1], isomer (y added at 0) on [1, 2], decay again on [2, 3]."""
+    k, x0, r = theta["k"], theta["x0"], THETA["r"]
+    rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 0.5, 1.0)]
+    x1 = x0 * cmath.exp(-k)
+    for tau in (0.0, 0.5, 1.0):
+        x, y = _iso(x1, 0.0, k, r, tau)
+        rows.append((0, 1.0 + tau, {"y": y, "x": x}))
+    if readd:
+        x2, _ = _iso(x1, 0.0, k, r, 1.0)
+        rows += [(0, 2.0 + t, {"x": x2 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+    return rows
+
+
+STAGE = [RESTART, _integrate(1.0, [0.0, 0.5, 1.0]), _emit()]
+
+
+def _switch_add_drop(layout: str) -> dict[str, Any]:
+    wrt = ["k", "x0"]
+    # general: isomer's directions include r, so n_dir_p != n_wrt
+    iso_dirs = wrt if layout == "direct" else ["r", "k", "x0"]
+    ops = [
+        INIT_DECAY,
+        *STAGE,
+        _switch("decay", "isomer", wrt),
+        *STAGE,
+        _switch("isomer", "decay", wrt),
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+    ]
+    return _vector(
+        f"switch_add_drop_{layout}",
+        "A stage chain `Emit, Switch, Restart, run, Emit` across structures: decay, isomer"
+        " (adds y and r at their defaults, drops a; variables reordered), decay again (drops"
+        f" y and r, a back at its default). Values and S; the {layout} augmented layout.",
+        "decay",
+        [_node(-1, ops, model="decay")],
+        {
+            "status": ["ok"],
+            "rows": _with_s(_stages, wrt),
+            "checkpoints": [],
+        },
+        wrt=wrt,
+        models={"decay": wrt, "isomer": iso_dirs},
+    )
+
+
+def _switch_default_rows() -> dict[str, Any]:
+    wrt = ["k", "r"]
+
+    def fn(theta: dict[str, Any]) -> Rows:
+        k, r = theta["k"], theta["r"]
+        rows: Rows = []
+        x, y = 4.0, 0.0
+        for tau in (0.0, 1.0):
+            rows.append((0, tau, dict(zip("xy", _iso(x, y, k, r, tau), strict=True))))
+        x1, _ = _iso(x, y, k, r, 1.0)
+        rows += [(0, 1.0 + t, {"x": x1 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        x2 = x1 * cmath.exp(-k)
+        # r is back at its default, the fitted value: its row is a unit row
+        for tau in (0.0, 1.0):
+            xx, yy = _iso(x2, 0.0, k, r, tau)
+            rows.append((0, 2.0 + tau, {"x": xx, "y": yy}))
+        return rows
+
+    run = [RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]
+    ops = [
+        *run,
+        _switch("isomer", "decay", wrt),
+        *run,
+        _switch("decay", "isomer", wrt, {"r": [0.0, 1.0]}),
+        *run,
+    ]
+    return _vector(
+        "switch_default_rows",
+        "A fitted parameter (r) dropped by a switch and added back: it takes its default,"
+        " the fitted value, so its dp/dθ row is the default's (`default_rows`: a unit"
+        " row), not 0. decay has fewer directions than wrt (general layout).",
+        "isomer",
+        [_node(-1, ops, model="isomer")],
+        {"status": ["ok"], "rows": _with_s(fn, wrt), "checkpoints": []},
+        wrt=wrt,
+        models={"isomer": ["r", "k"], "decay": ["k"]},
+    )
+
+
+def _switch_in_branches() -> dict[str, Any]:
+    wrt = ["k", "x0"]
+
+    def fn(theta: dict[str, Any]) -> Rows:
+        k, x0, r = theta["k"], theta["x0"], THETA["r"]
+        x1 = x0 * cmath.exp(-k)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        for tau in (0.0, 1.0):
+            x, y = _iso(x1, 0.0, k, r, tau)
+            rows.append((1, 1.0 + tau, {"y": y, "x": x}))
+        x2, y2 = _iso(x1, 0.0, k, r, 1.0)
+        for tau in (0.0, 1.0):
+            x, y = _iso(x2, y2, k, r, tau)
+            rows.append((2, 2.0 + tau, {"y": y, "x": x}))
+        rows += [(3, 1.0 + t, {"x": x1 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        return rows
+
+    run = [RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]
+    nodes = [
+        _node(-1, [INIT_DECAY, *run], model="decay"),
+        _node(0, [_switch("decay", "isomer", wrt), *run], model="decay"),
+        # starts in its parent's end model
+        _node(1, run, model="isomer"),
+        # a sibling stays on the parent's model
+        _node(0, run, model="decay"),
+    ]
+    return _vector(
+        "switch_in_branches",
+        "A switch inside a `from` branch: its child starts in the branch's end model"
+        " (isomer), its sibling in the parent's (decay).",
+        "decay",
+        nodes,
+        {"status": ["ok"] * 4, "rows": _with_s(fn, wrt), "checkpoints": []},
+        wrt=wrt,
+        models={"decay": wrt, "isomer": wrt},
+    )
+
+
+def _switch_then_assigned() -> dict[str, Any]:
+    wrt = ["k", "x0"]
+
+    def fn(theta: dict[str, Any]) -> Rows:
+        k, x0 = theta["k"], theta["x0"]
+        x1 = x0 * cmath.exp(-k)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        for tau in (0.0, 0.5, 1.0):
+            x, y = _iso(x1, 0.0, k, k / 2, tau)
+            rows.append((0, 1.0 + tau, {"y": y, "x": x}))
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+        _switch("decay", "isomer", wrt),
+        _set(post="r_from_k", post_params=["r"]),
+        *STAGE,
+    ]
+    return _vector(
+        "switch_then_assigned",
+        "A SET after a switch, in the new model's value functions: r = k / 2 makes dp/dθ"
+        " of r 1/2 on k (general layout).",
+        "decay",
+        [_node(-1, ops, model="decay")],
+        {"status": ["ok"], "rows": _with_s(fn, wrt), "checkpoints": []},
+        wrt=wrt,
+        models={"decay": wrt, "isomer": ["r", "k", "x0"]},
+    )
+
+
+def _switch_then_steady() -> dict[str, Any]:
+    wrt = ["k", "x0"]
+
+    def fn(theta: dict[str, Any]) -> Rows:
+        k, x0, r = theta["k"], theta["x0"], THETA["r"]
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        total = x0 * cmath.exp(-k)
+        x = total * r / (k + r)
+        rows.append((0, 1.0, {"y": total - x, "x": x}))
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+        _switch("decay", "isomer", wrt),
+        RESTART,
+        _steady(),
+        _emit(),
+    ]
+    return _vector(
+        "switch_then_steady",
+        "A steady state after a switch: the new model's conserved totals (its link"
+        " matrix) and the implicit function theorem.",
+        "decay",
+        [_node(-1, ops, model="decay")],
+        {"status": ["ok"], "rows": _with_s(fn, wrt), "checkpoints": []},
+        wrt=wrt,
+        models={"decay": wrt, "isomer": wrt},
+        rtol=1e-6,
+        atol=1e-8,
+    )
+
+
+def _switch_failures() -> dict[str, Any]:
+    wrt = ["k", "x0"]
+
+    def fn(theta: dict[str, Any]) -> Rows:
+        k, x0 = theta["k"], theta["x0"]
+        x1 = x0 * cmath.exp(-k)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        rows += [(3, 1.0 + t, {"x": x1 * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+        return rows
+
+    run = [RESTART, _integrate(1.0, [0.0, 1.0]), _emit()]
+    nodes = [
+        _node(-1, [INIT_DECAY, *run], model="decay"),
+        # x0 keeps its dp/dθ row, but isomer has no direction for it: OT_CHAIN
+        _node(0, [_switch("decay", "isomer", wrt), *run], model="decay"),
+        _node(1, run, model="isomer"),
+        _node(0, run, model="decay"),
+    ]
+    return _vector(
+        "switch_failures",
+        "A switch to a model without a direction for a carried parameter that still"
+        " depends on θ (x0): the run fails (OT_CHAIN), its child is skipped, the sibling"
+        " runs.",
+        "decay",
+        nodes,
+        {
+            "status": ["ok", "failed", "skipped", "ok"],
+            "rows": _with_s(fn, wrt),
+            "checkpoints": [],
+        },
+        wrt=wrt,
+        models={"decay": wrt, "isomer": ["k"]},
+    )
+
+
+def _switch_bad_tree(case: str) -> dict[str, Any]:
+    sw = _switch("decay", "isomer", [])
+    ops = {
+        "rows_pending": [INIT_DECAY, RESTART, _integrate(1.0, [1.0]), sw, *STAGE],
+        "push_open": [INIT_DECAY, PUSH, sw, POP, *STAGE],
+    }[case]
+    return _vector(
+        f"switch_bad_tree_{case}",
+        "A switch needs an empty row buffer (no INTEGRATE / STEADY / EMIT_STATE since the"
+        " last RESTART, EMIT or DISCARD) and push depth 0: else the tree is rejected"
+        " (OT_BAD_TREE) and the host runs it in Python.",
+        "decay",
+        [_node(-1, ops, model="decay")],
+        {"status": ["failed"], "rows": [], "checkpoints": []},
+        models={"decay": [], "isomer": []},
+        rc="bad_tree",
+    )
+
+
 VECTORS = [
     _decay_values,
     _decay_sensitivities,
@@ -509,7 +857,131 @@ VECTORS = [
     lambda: _conserved_steady_state("integrate"),
     _failure_skips_descendants,
     _emit_state_and_shift,
+    lambda: _switch_add_drop("direct"),
+    lambda: _switch_add_drop("general"),
+    _switch_default_rows,
+    _switch_in_branches,
+    _switch_then_assigned,
+    _switch_then_steady,
+    _switch_failures,
+    lambda: _switch_bad_tree("rows_pending"),
+    lambda: _switch_bad_tree("push_open"),
 ]
+
+
+# Scenario-level lowering (MxlPy #299) ########################################
+#
+# A host lowers an `Edit` between two structures of a scenario to a SWITCH by matching
+# names. The wire vectors above fix indices; these fix the name matching, which each host
+# does on its own model representation: per switch (from one structure, a list of
+# mxl-schemas model edits, to another) the target's variables / parameters with the
+# source name each comes from (null: added, then its default and, for `wrt`, the
+# default's row d default / dθ). Hosts map the names to their own indices.
+
+CLAMP_Y = {"clampVariable": "y", "to": 0.5}
+ADD_M = {"addParameter": "m", "value": 3.0}
+
+
+def _lowering(
+    name: str, description: str, model: str, wrt: list[str], switches: list[Any]
+) -> dict[str, Any]:
+    d = DEFINITIONS[model]
+    out = []
+    for source, target, expected in switches:
+        out.append({"from": source, "to": target, "expected": expected})
+    return {
+        "name": name,
+        "description": description,
+        "model": model,
+        "definition": d,
+        "wrt": wrt,
+        "switches": out,
+    }
+
+
+def _same(names: list[str]) -> dict[str, str]:
+    return {k: k for k in names}
+
+
+def _lowering_clamp() -> dict[str, Any]:
+    pars = ["r", "k", "x0"]
+    return _lowering(
+        "lowering_clamp",
+        "clampVariable drops a variable and adds a parameter of the same name (a new"
+        " name: its default is the clamp's value, row 0); undoing it adds the variable"
+        " back at its initial value. A parameter is never fed from a variable.",
+        "isomer",
+        ["k", "y"],
+        [
+            (
+                [],
+                [CLAMP_Y],
+                {
+                    "variables": {"x": "x"},
+                    "parameters": {**_same(pars), "y": None},
+                    "defaults": {"y": 0.5},
+                    "default_rows": {"y": [0.0, 0.0]},
+                },
+            ),
+            (
+                [CLAMP_Y],
+                [],
+                {
+                    "variables": {"y": None, "x": "x"},
+                    "parameters": _same(pars),
+                    "defaults": {"y": 0.0},
+                    # y's initial value is fitted: its default is the fitted value
+                    "default_rows": {"y": [0.0, 1.0]},
+                },
+            ),
+        ],
+    )
+
+
+def _lowering_add_parameter() -> dict[str, Any]:
+    pars = ["r", "k", "x0"]
+    return _lowering(
+        "lowering_add_parameter",
+        "addParameter adds a parameter at its value; dropping the edit again drops it."
+        " Edits compose: the target of a stage with both edits.",
+        "isomer",
+        ["k"],
+        [
+            (
+                [],
+                [ADD_M],
+                {
+                    "variables": _same(["y", "x"]),
+                    "parameters": {**_same(pars), "m": None},
+                    "defaults": {"m": 3.0},
+                    "default_rows": {"m": [0.0]},
+                },
+            ),
+            (
+                [ADD_M],
+                [ADD_M, CLAMP_Y],
+                {
+                    "variables": {"x": "x"},
+                    "parameters": {**_same(pars), "m": "m", "y": None},
+                    "defaults": {"y": 0.5},
+                    "default_rows": {"y": [0.0]},
+                },
+            ),
+            (
+                [ADD_M, CLAMP_Y],
+                [],
+                {
+                    "variables": {"y": None, "x": "x"},
+                    "parameters": _same(pars),
+                    "defaults": {"y": 0.0},
+                    "default_rows": {"y": [0.0]},
+                },
+            ),
+        ],
+    )
+
+
+LOWERING = [_lowering_clamp, _lowering_add_parameter]
 
 
 def main() -> None:
@@ -520,7 +992,13 @@ def main() -> None:
     for make in VECTORS:
         v = make()
         (out / f"{v['name']}.json").write_text(json.dumps(v, indent=1) + "\n")
-    print(f"wrote {len(VECTORS)} vectors to {out}")  # noqa: T201
+    (out / "lowering").mkdir(exist_ok=True)
+    for make in LOWERING:
+        v = make()
+        (out / "lowering" / f"{v['name']}.json").write_text(
+            json.dumps(v, indent=1) + "\n"
+        )
+    print(f"wrote {len(VECTORS)} + {len(LOWERING)} vectors to {out}")  # noqa: T201
 
 
 if __name__ == "__main__":

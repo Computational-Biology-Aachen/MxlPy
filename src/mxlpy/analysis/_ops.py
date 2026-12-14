@@ -669,9 +669,16 @@ class ForwardCarrier:
     _clock: Array | None = field(default=None, repr=False)
     _depth: int = field(default=0, repr=False)
     # chain and chain rows remembered by `Push`, restored by `Pop`
-    _pushed: list[tuple[Array, dict[str, Array]]] = field(
+    _pushed: list[tuple[dict[str, Array], dict[str, Array]]] = field(
         default_factory=list, repr=False
     )
+    # the fitted initial values (the rest of `wrt` are parameters), by the
+    # root's structure: an `Edit` may give a parameter one's name (a clamp)
+    _wrt_variables: frozenset[str] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Which fitted names are initial values."""
+        self._wrt_variables = frozenset(self.wrt) & set(self.setup.var_names)
 
     def branch_state(self) -> tuple[dict[str, Array], Array | None]:
         """What a `from` continuation inherits besides S and the chain.
@@ -858,13 +865,15 @@ class ForwardCarrier:
 
     def step(
         self,
-        model: DynamicModel,  # noqa: ARG002
-        before: Checkpoint,  # noqa: ARG002
-        after: Checkpoint,  # noqa: ARG002
+        model: DynamicModel,
+        before: Checkpoint,
+        after: Checkpoint,
         op: Op,
     ) -> None:
-        """A run starts on its own clock, or ends unrecorded."""
-        if isinstance(op, Restart):
+        """A structure switch, a run starting on its own clock, or ending unrecorded."""
+        if isinstance(op, Edit) and before.structure != after.structure:
+            self._switch(model, before)
+        elif isinstance(op, Restart):
             self._t = 0.0
             self._segments = []
             self._clock = None
@@ -872,12 +881,131 @@ class ForwardCarrier:
             self._segments = []
         elif isinstance(op, Push):
             self._depth += 1
-            self._pushed.append((self.setup.chain, dict(self._set_rows)))
+            rows = dict(zip(self.setup.compiled_wrt, self.setup.chain, strict=True))
+            self._pushed.append((rows, dict(self._set_rows)))
         elif isinstance(op, Pop):
-            # the parameter values set in the `pre` run no longer apply
+            # the parameter values set in the `pre` run no longer apply; rows by
+            # name, as an `Edit` may have changed the compiled parameters since
             self._depth -= 1
-            chain, self._set_rows = self._pushed.pop()
-            self.setup = replace(self.setup, chain=chain)
+            rows, set_rows = self._pushed.pop()
+            compiled = self.setup.compiled_wrt
+            self._set_rows = {k: v for k, v in set_rows.items() if k in compiled}
+            self.setup = replace(self.setup, chain=self._rows(rows, compiled))
+
+    def _rows(self, rows: Mapping[str, Array], names: list[str]) -> Array:
+        """Chain rows of `names` by name, 0 for a name without one."""
+        zero = np.zeros(len(self.wrt))
+        return np.array([rows.get(k, zero) for k in names]).reshape(
+            len(names), len(self.wrt)
+        )
+
+    def _default_rows(
+        self, model: DynamicModel
+    ) -> tuple[dict[str, Array], dict[str, Array]]:
+        """D (the model's default values) / d wrt: of its variables, of its parameters.
+
+        A structure's defaults are captured from the model at the fitted
+        values (`Executor.model_for`), so a name an `Edit` adds back depends
+        on the fitted names through them: a fitted parameter or initial value
+        itself (a unit row), an initial assignment (its chain row).
+        """
+        from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
+
+        variables = set(model.get_variable_names())
+        parameters = set(model.get_parameter_names())
+        cols = [
+            j
+            for j, k in enumerate(self.wrt)
+            if k in (variables if k in self._wrt_variables else parameters)
+        ]
+        compiled, chain, s0 = _chain_factors(
+            model, [self.wrt[j] for j in cols], y0_from_model=True, displacement=1e-3
+        )
+        n = len(self.wrt)
+        x_rows: dict[str, Array] = {k: np.zeros(n) for k in model.get_variable_names()}
+        p_rows: dict[str, Array] = {k: np.zeros(n) for k in model.get_parameter_names()}
+        for i, k in enumerate(model.get_variable_names()):
+            x_rows[k][cols] = s0[i]
+        for i, k in enumerate(compiled):
+            p_rows.setdefault(k, np.zeros(n))[cols] = chain[i]
+        return x_rows, p_rows
+
+    def _switch(self, model: DynamicModel, before: Checkpoint) -> None:
+        """An `Edit` changed the structure: carry S and dp/dθ over by name.
+
+        The `Executor._edit` semantics differentiated: kept variables and
+        parameters keep their values, so their S rows and chain rows are
+        copied; names the new structure adds take its (frozen) defaults, so
+        their rows are the defaults' own: d (initial value) / dθ and the
+        chain rows of the model at the fitted values (`_default_rows`; 0 for
+        a constant, e.g. a clamp's value). The sensitivity system is compiled for the new
+        model: the parameters the old one was compiled for that it still
+        has, those it adds (an op may set them), and its fitted parameters
+        and initial assignments first, the layout an `initialise` expects.
+        Before the root's `SetValues` (no S yet) it is set up as a root.
+        """
+        from mxlpy._computed_names import _assigned_parameters  # noqa: PLC0415
+        from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+            _Derivatives,
+            _output_names,
+            _setup,
+        )
+        from mxlpy.symbolic.jacobian import compile_derivatives  # noqa: PLC0415
+
+        old = self.setup
+        rows = dict(zip(old.compiled_wrt, old.chain, strict=True))
+        free = model.get_parameter_names()
+        assigned = _assigned_parameters(model)
+        known = {*free, *assigned}
+        if self.s is None:
+            extra = [k for k in old.compiled_wrt if k in known]
+            self.setup = _setup(
+                model,
+                self.wrt,
+                _output_names(model),
+                y0_from_model=True,
+                displacement=1e-3,
+                also=extra,
+            )
+            return
+        compiled = list(
+            dict.fromkeys(
+                [
+                    *(
+                        k
+                        for k in self.wrt
+                        if k in free and k not in self._wrt_variables
+                    ),
+                    *assigned,
+                    *(k for k in old.compiled_wrt if k in known),
+                    *(k for k in free if k not in before.parameters),
+                ]
+            )
+        )
+        names = model.get_variable_names()
+        index = {k: i for i, k in enumerate(old.var_names)}
+        x_rows, p_rows = self._default_rows(model)
+        s = np.zeros((len(names), len(self.wrt)))
+        for i, k in enumerate(names):
+            if (j := index.get(k)) is not None:
+                s[i] = self.s[j]
+            else:
+                s[i] = x_rows[k]
+        self.s = s
+        rows = {k: p_rows[k] for k in compiled if k not in before.parameters} | rows
+        self._set_rows = {k: v for k, v in self._set_rows.items() if k in known}
+        outputs = _output_names(model)
+        self.setup = replace(
+            old,
+            derivs=_Derivatives(
+                model, compile_derivatives(model, wrt=compiled, outputs=outputs)
+            ),
+            compiled_wrt=compiled,
+            chain=self._rows(rows, compiled),
+            s0=s,
+            var_names=names,
+            outputs=outputs,
+        )
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """The run's `ForwardSensitivities` at `op.keep`, on the output clock."""
