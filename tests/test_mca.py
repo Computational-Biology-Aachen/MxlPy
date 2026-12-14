@@ -581,6 +581,66 @@ def test_steady_state_stability_ode_model() -> None:
     assert result.classification == "unstable node"
 
 
+def test_steady_state_stability_closed_reversible_is_stable_node() -> None:
+    """Closed A⇌B conserves A + B; the structural zero eigenvalue is ignored."""
+    model = (
+        KineticModelBuilder()
+        .add_variables({"A": 1.0, "B": 2.0})
+        .add_parameters({"kf": 1.0, "kr": 2.0})
+        .add_reaction(
+            "v",
+            fn=fns.mass_action_1s_1p,
+            args=["A", "B", "kf", "kr"],
+            stoichiometry={"A": -1.0, "B": 1.0},
+        )
+    )
+    result = steady_state_stability(model, {"A": 2.0, "B": 1.0})
+    assert result.classification == "stable node"
+    assert result.is_stable
+    assert not result.has_oscillatory
+    assert result.spectral_abscissa == pytest.approx(-3.0)
+    np.testing.assert_allclose(
+        np.sort(result.eigenvalues.real), [-3.0, 0.0], atol=1e-12
+    )
+
+
+def test_steady_state_stability_conserved_pool_is_stable_node() -> None:
+    """An open chain driven by an ATP/ADP pool is a stable node."""
+    model = (
+        KineticModelBuilder()
+        .add_variables({"S": 1.0, "P": 1.0, "ATP": 1.0, "ADP": 1.0})
+        .add_parameters({"k_in": 1.0, "k1": 2.0, "k2": 3.0, "k3": 1.5})
+        .add_reaction("v_in", fn=fns.constant, args=["k_in"], stoichiometry={"S": 1})
+        .add_reaction(
+            "v1",
+            fn=fns.mass_action_2s,
+            args=["S", "ATP", "k1"],
+            stoichiometry={"S": -1, "ATP": -1, "P": 1, "ADP": 1},
+        )
+        .add_reaction(
+            "v2",
+            fn=fns.mass_action_1s,
+            args=["ADP", "k2"],
+            stoichiometry={"ADP": -1, "ATP": 1},
+        )
+        .add_reaction(
+            "v3", fn=fns.mass_action_1s, args=["P", "k3"], stoichiometry={"P": -1}
+        )
+    )
+    ss = (
+        Simulator(model)
+        .simulate_to_steady_state()
+        .get_result()
+        .unwrap_or_err()
+        .get_new_y0()
+    )
+    result = steady_state_stability(model, ss)
+    assert result.classification == "stable node"
+    assert result.is_stable
+    assert len(result.eigenvalues) == 4
+    assert np.min(np.abs(result.eigenvalues)) < 1e-10
+
+
 def test_steady_state_stability_hidden_state_block() -> None:
     """Deep hidden-state blocks used to be expanded symbolically (#252)."""
     model = linear_chain().add_hidden_states(

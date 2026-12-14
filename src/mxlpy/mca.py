@@ -951,7 +951,13 @@ class ResponseCoefficientsByPars(Generic[SE]):
 
 @dataclass(kw_only=True, slots=True)
 class SteadyStateStability:
-    """Local stability classification of a steady state."""
+    """Local stability classification of a steady state.
+
+    `eigenvalues` is the full spectrum of the Jacobian, including the
+    structural zero eigenvalue of every conservation law. All other fields
+    are computed from the spectrum restricted to the dynamically independent
+    subspace, see `steady_state_stability`.
+    """
 
     eigenvalues: NDArray[np.complexfloating[Any, Any]]
     spectral_abscissa: float
@@ -962,6 +968,31 @@ class SteadyStateStability:
     def __repr__(self) -> str:
         """Return default representation."""
         return pformat(self)
+
+
+def _dynamic_subspace(
+    model: KineticModelBuilder | OdeModelBuilder,
+    steady_state: dict[str, float],
+) -> Array | None:
+    """Orthonormal basis of range(N), or None if no reduction applies."""
+    if isinstance(model, OdeModelBuilder):
+        return None
+    dynamic, var_terms = model._non_constant_stoichiometries()  # noqa: SLF001
+    if dynamic or var_terms:
+        return None
+    names = model.get_variable_names()
+    stoich = (
+        model.get_stoichiometries(variables=steady_state)
+        .reindex(index=names, fill_value=0.0)
+        .to_numpy(dtype=float)
+    )
+    if stoich.size == 0:
+        return None
+    u, sv, _ = np.linalg.svd(stoich)
+    rank = int(np.sum(sv > max(stoich.shape) * np.finfo(float).eps * sv.max()))
+    if rank in (0, len(names)):
+        return None
+    return u[:, :rank]
 
 
 def steady_state_stability(
@@ -975,6 +1006,15 @@ def steady_state_stability(
     The Jacobian is evaluated numerically at the steady state (and time 0)
     with the chain rule through the model graph, see
     `mxlpy.symbolic.jacobian_fn`, using the model's current parameter values.
+
+    Conservation laws (conserved pools) give the Jacobian one structural zero
+    eigenvalue each, which says nothing about stability. For kinetic models
+    with constant stoichiometry the Jacobian is therefore projected onto the
+    range of the stoichiometric matrix `N` (the subspace the dynamics move in):
+    `J_red = Qᵀ J Q`, with `Q` an orthonormal basis of `range(N)`. The
+    classification uses the spectrum of `J_red`. Models without conserved
+    pools, ODE models and models with variable-dependent stoichiometries or
+    variable terms are classified from the full Jacobian.
 
     Parameters
     ----------
@@ -1003,11 +1043,13 @@ def steady_state_stability(
         0.0, np.array([steady_state[k] for k in model.get_variable_names()])
     )
     eigenvalues = np.linalg.eigvals(jac)
+    q = _dynamic_subspace(model, steady_state)
+    reduced = eigenvalues if q is None else np.linalg.eigvals(q.T @ jac @ q)
 
-    real_parts = eigenvalues.real
+    real_parts = np.real(reduced)
     spectral_abscissa = float(real_parts.max())
     min_real = float(real_parts.min())
-    has_oscillatory = bool(np.any(np.abs(eigenvalues.imag) > threshold))
+    has_oscillatory = bool(np.any(np.abs(np.imag(reduced)) > threshold))
     is_stable = spectral_abscissa < -threshold
 
     if spectral_abscissa < -threshold:
