@@ -485,6 +485,7 @@ def strike_goldd(model: StrikepyModel, options: Options | None = None) -> Result
 
             # If the onx matrix already has full rank... all is observable and identifiable
             if res.rank == len(xaug):
+                res.is_fispo = True
                 res.state_obs = model.states
                 res.input_obs = model.unknown_inputs
                 res.par_ident = model.pars

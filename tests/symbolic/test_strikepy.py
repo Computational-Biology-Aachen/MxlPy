@@ -100,6 +100,7 @@ def los(symbols: str) -> list[sympy.Symbol]:
 def test_bolie_1961() -> None:
     res = strike_goldd(bolie_1961(), Options(parallel=False))
     assert res.rank == 5
+    assert res.is_fispo is False
     assert res.input_obs == []
     assert res.input_unobs == []
     assert res.par_ident == []
@@ -116,6 +117,7 @@ def test_check_identifiability() -> None:
 def test_karin_2016_1a() -> None:
     res = strike_goldd(karin_2016_1a(), Options(parallel=False))
     assert res.rank == 4
+    assert res.is_fispo is True
     assert res.input_obs == []
     assert res.input_unobs == []
     assert res.par_ident == los("p1 p2")
@@ -137,6 +139,7 @@ def test_result_summary() -> None:
 def test_sir() -> None:
     res = strike_goldd(sir(), Options(parallel=False))
     assert res.rank == 5
+    assert res.is_fispo is False
     assert res.input_obs == []
     assert res.input_unobs == []
     assert res.par_ident == los("gamma")
@@ -148,3 +151,15 @@ def test_sir() -> None:
 def test_strike_goldd() -> None:
     # FIXME: implement this
     assert True
+
+
+def test_full_rank_is_fispo() -> None:
+    x, k = sympy.symbols("x k")
+    model = StrikepyModel(states=[x], pars=[k], eqs=[-k * x], outputs=[x])
+    res = strike_goldd(model, Options(parallel=False))
+    assert res.is_fispo is True
+    assert res.par_ident == [k]
+    assert res.par_unident == []
+    assert res.state_obs == [x]
+    assert res.state_unobs == []
+    assert "The model is FISPO." in res.summary()
