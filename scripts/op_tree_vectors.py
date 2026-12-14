@@ -834,9 +834,9 @@ def _switch_bad_tree(case: str) -> dict[str, Any]:
     }[case]
     return _vector(
         f"switch_bad_tree_{case}",
-        "A switch needs an empty row buffer (no INTEGRATE / STEADY / EMIT_STATE since the"
-        " last RESTART, EMIT or DISCARD) and push depth 0: else the tree is rejected"
-        " (OT_BAD_TREE) and the host runs it in Python.",
+        "A switch needs no rows pending (no INTEGRATE / STEADY since the last RESTART,"
+        " EMIT or DISCARD; EMIT_STATE doesn't block it) and push depth 0: else the tree"
+        " is rejected (OT_BAD_TREE) and the host runs it in Python.",
         "decay",
         [_node(-1, ops, model="decay")],
         {"status": ["failed"], "rows": [], "checkpoints": []},
