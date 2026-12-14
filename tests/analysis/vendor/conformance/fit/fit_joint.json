@@ -1,0 +1,624 @@
+{
+ "name": "fit_joint",
+ "description": "A joint fit of \u03b8 = (log k, x0) over two base models (decay, and conserved with kf = k: one \u03b8, per-model theta maps) with a `from` prefix (two conditions continue decay's run), a structure switch to isomer with a SET override (r = 0.4), a steady-state pre-run under its own kr (PUSH .. POP), derived targets (kx = k x in decay and isomer), missing data, targets a model lacks and per-target scales. Expected predictions, residuals and Jacobian at \u03b80 by the complex step, and \u03b8\u0302 = \u03b8_true (noise-free data).",
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k",
+    "x0"
+   ],
+   "theta": [
+    "k",
+    "x0"
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  },
+  "isomer": {
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "-(k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "x0": 2.0
+    },
+    "fns": {
+     "r_from_k": {
+      "r": "k / 2"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "k",
+    "x0"
+   ],
+   "theta": [
+    "k",
+    "x0"
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  },
+  "conserved": {
+   "definition": {
+    "variables": {
+     "A": {
+      "rhs": "-(kf * A - kr * B)",
+      "initial": 1.0
+     },
+     "B": {
+      "rhs": "kf * A - kr * B",
+      "initial": 0.0
+     }
+    },
+    "parameters": {
+     "kf": 1.0,
+     "kr": 0.5,
+     "A0": 1.0,
+     "B0": 0.5
+    },
+    "fns": {
+     "init": {
+      "A": "A0",
+      "B": "B0"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "kf"
+   ],
+   "theta": [
+    "kf",
+    null
+   ],
+   "derived": {}
+  }
+ },
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   }
+  },
+  {
+   "x": {
+    "A": 1.0,
+    "B": 0.0
+   },
+   "p": {
+    "kf": 1.0,
+    "kr": 0.5,
+    "A0": 1.0,
+    "B0": 0.5
+   }
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 2
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 1,
+   "model": "decay"
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "switch",
+     "model": "isomer",
+     "src_x": [
+      -1,
+      0
+     ],
+     "src_p": [
+      -1,
+      0,
+      1
+     ],
+     "defaults": [
+      0.0,
+      0.25
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "r": 0.4
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 2,
+   "model": "decay"
+  },
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "conserved",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "kr": 0.8
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "A",
+      "B"
+     ]
+    },
+    {
+     "op": "push"
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "kr": 0.2
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-12,
+     "t_max": 100.0
+    },
+    {
+     "op": "discard"
+    },
+    {
+     "op": "pop"
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 2
+  }
+ ],
+ "theta": [
+  "k",
+  "x0"
+ ],
+ "theta0": [
+  0.5,
+  2.0
+ ],
+ "log": [
+  true,
+  false
+ ],
+ "targets": [
+  {
+   "name": "x",
+   "kind": "state"
+  },
+  {
+   "name": "y",
+   "kind": "state"
+  },
+  {
+   "name": "kx",
+   "kind": "derived"
+  },
+  {
+   "name": "A",
+   "kind": "state"
+  }
+ ],
+ "scale": [
+  1.0,
+  1.0,
+  2.0,
+  0.5
+ ],
+ "data": [
+  1.7617202242967835,
+  1.2414632594785238,
+  null,
+  null,
+  1.2332041570077483,
+  0.8690242816349666,
+  null,
+  null,
+  0.6164924098540162,
+  null,
+  null,
+  null,
+  0.9072442711788564,
+  0.7144166892538054,
+  null,
+  0.5270465702247183,
+  0.6350709898251995,
+  0.5000916824776638,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  null,
+  0.5795622753875266,
+  0.7767660347616636
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-07,
+ "atol": 1e-10,
+ "fit_rtol": 0.0001,
+ "expected": {
+  "model": [
+   1.5576015661428098,
+   1.2130613194252668,
+   null,
+   null,
+   0.7788007830714049,
+   0.6065306597126334,
+   null,
+   null,
+   0.7357588823428847,
+   null,
+   0.36787944117144233,
+   null,
+   0.9688506124717866,
+   0.8131349907907925,
+   0.24421070695348024,
+   0.3999263286344743,
+   0.4844253062358933,
+   0.4065674953953963,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   0.6649224180852119,
+   0.8863482305533514
+  ],
+  "residuals": [
+   -0.2041186581539738,
+   -0.028401940053256913,
+   0.0,
+   0.0,
+   -0.22720168696817172,
+   -0.13124681096116658,
+   0.0,
+   0.0,
+   0.11926647248886846,
+   0.0,
+   0.0,
+   0.0,
+   0.06160634129293019,
+   0.09871830153698713,
+   0.0,
+   -0.12712024159024404,
+   -0.0753228417946531,
+   -0.046762093541133753,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.0,
+   0.17072028539537065,
+   0.21916439158337564
+  ],
+  "jacobian": [
+   [
+    -0.38940039153570244,
+    0.7788007830714049
+   ],
+   [
+    -0.6065306597126334,
+    0.6065306597126334
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.2920502936517768,
+    0.19470019576785122
+   ],
+   [
+    0.15163266492815836,
+    0.15163266492815836
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    -0.7357588823428847,
+    0.36787944117144233
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    -0.7003914602859127,
+    0.48442530623589336
+   ],
+   [
+    -0.721310843644944,
+    0.4065674953953963
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.1147801839323106,
+    0.19996316431723718
+   ],
+   [
+    0.0671147880464685,
+    0.12110632655897334
+   ],
+   [
+    0.02295603678646213,
+    0.10164187384884907
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    0.0,
+    0.0
+   ],
+   [
+    -0.5299183906418787,
+    0.0
+   ],
+   [
+    -0.6293367704469262,
+    0.0
+   ]
+  ],
+  "theta": [
+   0.7,
+   2.5
+  ]
+ }
+}

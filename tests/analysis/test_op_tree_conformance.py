@@ -45,6 +45,7 @@ from mxlpy.integrators.int_native import Native
 
 VENDOR = Path(__file__).parent / "vendor"
 VECTORS = sorted((VENDOR / "conformance").glob("*.json"))
+FITS = sorted((VENDOR / "conformance" / "fit").glob("*.json"))
 BACKENDS = [b for b in ("llvm", "wasm") if problem(b) is None]
 OPS = {"set": 0, "restart": 1, "integrate": 2, "steady": 3, "push": 4, "pop": 5,
        "emit": 6, "emit_state": 7, "discard": 8, "switch": 9}  # fmt: skip
@@ -93,6 +94,13 @@ def _isomer() -> Model:
     return m
 
 
+def _kx(k: float, x: float) -> float:
+    return k * x
+
+
+# The fit vectors' derived targets: expression -> function, its arguments
+DERIVED = {"k * x": (_kx, ["k", "x"])}
+
 MODELS = {
     "decay": _decay,
     "conserved": _conserved,
@@ -115,6 +123,7 @@ def test_vectors_are_vendored_unmodified() -> None:
     }
     assert actual == manifest
     assert len(VECTORS) >= 11
+    assert FITS
 
 
 def _definitions(vec: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -139,6 +148,9 @@ def _compiled(
     index: dict[str, int] = {}
     for name, spec in _definitions(vec).items():
         m = MODELS[name]()
+        for d, expr in spec.get("derived", {}).items():
+            fn, args = DERIVED[expr]
+            m.add_derived(d, fn, args=args)
         low, _ = lower_checked(m, [])
         entry = shared_plain(m, backend=backend, par_names=low.par_names)
         directions = spec.get("directions", [])
@@ -149,6 +161,7 @@ def _compiled(
             var_names=list(m.get_variable_names()),
             ids=Ids.of(m),
             rhs=entry.compiled,
+            entry=entry,
         )
         # SET's functions from the vector's expressions, in its order
         symbols = {v: sympy.Symbol(f"y{i}") for i, v in enumerate(model.var_names)}
@@ -227,7 +240,7 @@ def _wire(
     defs = _definitions(vec)
     w = nt.Wire()
     for node in vec["nodes"]:
-        current = index[node.get("model", vec["model"])]
+        current = index[node["model"] if "model" in node else vec["model"]]
         w.parent.append(node["parent"])
         w.node_model.append(current)
         w.flags.append(
@@ -545,3 +558,141 @@ def test_node_models_only_count_rows_handed_on() -> None:
     info = lowering.node(node, ops, -1, base, record=True)
     assert info.models == {table.get(clamp)}
     assert info.end == table.get(clamp)
+
+
+FIT_CASES = [
+    pytest.param(path, solver, backend, id=f"{path.stem}-{solver}-{backend}")
+    for path in FITS
+    for solver in json.loads(path.read_text())["solvers"]
+    if solver in nt.SOLVERS.values()
+    for backend in BACKENDS
+]
+
+
+def _fit_args(
+    vec: dict[str, Any],
+    models: list[nt._Model],
+    index: dict[str, int],
+    wire: nt.Wire,
+    handles: list[int],
+    *,
+    solver: int,
+) -> list[Any]:
+    """`mxn_fit_init_tree`'s arguments for a fit vector (`fit._native_tree.init_args`)."""
+    defs = _definitions(vec)
+    names = list(defs)
+    root_x: list[float] = []
+    root_p: list[float] = []
+    starts = [index[n["model"]] for n in vec["nodes"] if n["parent"] < 0]
+    for r, i in zip(vec["roots"], starts, strict=True):
+        root_x += [r["x"][k] for k in models[i].var_names]
+        root_p += [r["p"][k] for k in models[i].low.par_names]
+    n_theta = len(vec["theta"])
+    theta_idx = [
+        -1 if q is None else models[index[n]].low.par_names.index(q)
+        for n in names
+        for q in defs[n]["theta"]
+    ]
+    targets = vec["targets"]
+    kinds = [0 if t["kind"] == "state" else 1 for t in targets]
+    tindex = []
+    for n in names:
+        mo = models[index[n]]
+        for t in targets:
+            table = mo.var_names if t["kind"] == "state" else list(defs[n]["derived"])
+            tindex.append(table.index(t["name"]) if t["name"] in table else -1)
+    obs_n = [n["obs_n"] for n in vec["nodes"]]
+    obs_off = list(np.cumsum([0, *obs_n[:-1]]).astype(int))
+    data = np.array([np.nan if d is None else d for d in vec["data"]], dtype=float)
+    return [
+        ("i", len(handles)), ("ints", [handles[index[n]] for n in names]),
+        ("i", len(wire.parent)), ("ints", wire.parent), ("ints", wire.node_model),
+        ("ints", wire.op_start), ("ints", wire.op_count),
+        ("i", len(wire.op_code)), ("ints", wire.op_code), ("null", None), ("null", None),
+        ("ints", wire.op_iarg), ("ints", wire.op_darg),
+        ("i", len(wire.iargs)), ("ints", wire.iargs),
+        ("i", len(wire.dargs)), ("doubles", np.asarray(wire.dargs, dtype=float)),
+        ("doubles", np.asarray(root_x, dtype=float)),
+        ("doubles", np.asarray(root_p, dtype=float)),
+        ("i", n_theta), ("doubles", np.asarray(vec["theta0"], dtype=float)),
+        ("ints", theta_idx), ("ints", [int(f) for f in vec["log"]]),
+        ("i", len(targets)), ("ints", kinds), ("ints", tindex),
+        ("doubles", np.asarray(vec["scale"], dtype=float)),
+        ("ints", obs_off), ("ints", obs_n),
+        ("i", int(sum(obs_n))), ("doubles", data),
+        ("i", solver), ("d", vec["solver_rtol"]), ("d", vec["solver_atol"]),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(("path", "solver", "backend"), FIT_CASES)
+def test_fit_conformance(path: Path, solver: int, backend: str) -> None:
+    """A fit vector through `mxn_fit_init_tree` with MxlPy's compiled models.
+
+    Predictions, residuals and the Jacobian at θ0, then the fitted θ.
+    """
+    from mxlpy.fit._native import _adapter  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import shared_derived  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    vec = json.loads(path.read_text())
+    # the nodes are the vector's wire; θ are its sensitivity directions
+    fvec = {**vec, "wrt": vec["theta"]}
+    models, sens, index = _compiled(fvec, backend)
+    assert sens is not None
+    wire = _wire(fvec, models, index)
+    defs = _definitions(vec)
+    exp = vec["expected"]
+    m_rows, n_theta = len(vec["data"]), len(vec["theta"])
+    adapter = _adapter(backend)
+    with _LOCK:
+        handles: list[int] = []
+        try:
+            for name, i in index.items():
+                derived = list(defs[name]["derived"])
+                mo = models[i]
+                fns = (
+                    shared_derived(mo.m, mo.low.par_names, derived, backend=backend,
+                                   plain=mo.entry)
+                    if derived
+                    else None
+                )  # fmt: skip
+                handles.append(
+                    nt._register(adapter.call, mo, sens[i], derived=fns,
+                                 n_derived=len(derived))
+                )  # fmt: skip
+            assert adapter.set_priors([("i", 0), *[("ints", [])] * 2,
+                                       *[("doubles", [])] * 4]) == 0  # fmt: skip
+            args = _fit_args(vec, models, index, wire, handles, solver=solver)
+            assert int(adapter.call("mxn_fit_init_tree", args)) == 0
+            pred = np.zeros(m_rows)
+            jac = np.zeros(m_rows * n_theta)
+            adapter.call("mxn_fit_predictions", [("out", pred)])
+            adapter.call("mxn_fit_jacobian", [("out", jac)])
+            info = 5
+            for _ in range(200):
+                info = adapter.chunk(20)
+                if info != 5:
+                    break
+            theta = adapter.params(n_theta)
+        finally:
+            adapter.free()
+            for h in handles:
+                adapter.call("mxn_model_remove", [("i", h)])
+    rtol, atol = vec["rtol"], vec["atol"]
+    data = [np.nan if d is None else d for d in vec["data"]]
+    scale = np.repeat(
+        np.tile(vec["scale"], len(vec["nodes"])),
+        [n["obs_n"] for n in vec["nodes"] for _ in vec["targets"]],
+    )
+    jac = jac.reshape(n_theta, m_rows).T
+    for i in range(m_rows):
+        if (want := exp["model"][i]) is not None:
+            assert _close(float(pred[i]), want, rtol, atol), f"model {i}"
+        res = 0.0 if np.isnan(data[i]) else (pred[i] - data[i]) / scale[i]
+        assert _close(float(res), exp["residuals"][i], rtol, atol), f"residual {i}"
+        for r in range(n_theta):
+            want = exp["jacobian"][i][r]
+            assert _close(float(jac[i, r]), want, rtol, atol), f"jacobian {i}, {r}"
+    assert 1 <= info <= 4, f"info {info}"
+    for got, want in zip(theta, exp["theta"], strict=True):
+        assert _close(float(got), want, vec["fit_rtol"], 0.0)
