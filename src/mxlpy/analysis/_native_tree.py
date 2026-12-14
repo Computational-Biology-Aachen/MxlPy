@@ -559,8 +559,11 @@ class Lowering:
         w.op_start.append(len(w.op_code))
         current = model
         t, first, simulated = 0.0, True, False
-        # rows of the run not yet handed on, ops since the last hand-on, Push depth
+        # rows of the run not yet handed on, ops since the last hand-on, Push depth;
+        # the models of those rows (`info.models` only takes rows handed on, as
+        # C's fit init does: a discarded `pre` run's model doesn't count)
         run, pending, depth = 0, False, 0
+        run_models: set[int] = set()
         for i, op in enumerate(ops):
             at = len(w.op_code)
             match op:
@@ -596,6 +599,7 @@ class Lowering:
                     w.op(OT_RESTART)
                     t, first, simulated = 0.0, True, False
                     run, pending = 0, False
+                    run_models = set()
                 case IntegrateTo(start=start, end=end) if self.mode != "values" and (
                     start is not None or end is not None
                 ):
@@ -606,7 +610,7 @@ class Lowering:
                     w.op(OT_INTEGRATE, [len(grid)], [float(op.t_end), *grid])
                     t, first, simulated = float(op.t_end), False, True
                     run, pending = run + len(grid), True
-                    info.models.add(current)
+                    run_models.add(current)
                 case ToSteadyState(tolerance=tol):
                     tolerance = self.tolerance if tol is None else float(tol)
                     at_end = int(self.mode == "values")
@@ -617,7 +621,7 @@ class Lowering:
                     )
                     first, simulated = False, True
                     run, pending = run + 1, True
-                    info.models.add(current)
+                    run_models.add(current)
                 case Push():
                     w.op(OT_PUSH)
                     depth += 1
@@ -633,7 +637,9 @@ class Lowering:
                     info.emits[e] = op
                     info.shifts[e] = shift
                     info.rows += run
+                    info.models |= run_models
                     run, pending = 0, False
+                    run_models = set()
                 case EmitState() if self.mode == "values" or (
                     self.mode == "fit" and record
                 ):
@@ -646,6 +652,7 @@ class Lowering:
                 case Discard():
                     w.op(OT_DISCARD)
                     run, pending = 0, False
+                    run_models = set()
             if len(w.op_code) > at:
                 info.ops.append((at, op))
         w.op_count.append(len(w.op_code) - w.op_start[-1])

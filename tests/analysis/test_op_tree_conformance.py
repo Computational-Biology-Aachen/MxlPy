@@ -520,3 +520,28 @@ def test_lowering_vectors(path: Path) -> None:
         rows = np.asarray(dargs[n:]).reshape(n, len(wrt))
         for k, row in zip(added, rows, strict=True):
             np.testing.assert_allclose(row, exp["default_rows"][k], atol=1e-12)
+
+
+def test_node_models_only_count_rows_handed_on() -> None:
+    """A discarded run's model isn't among the node's row models (fit targets, C's init)."""
+    m = MODELS["isomer"]()
+    executor = _ops.Executor(m, partial(_constant, Native))
+    table = nt._Table(executor, BACKENDS[0])
+    base = table.get(())
+    clamp = _ops._structure([{"clampVariable": "y", "to": 0.5}])
+    lowering = nt.Lowering(
+        table.models, BACKENDS[0], resolve=table, tolerance=1e-6, rel_norm=False
+    )
+    ops: list[_ops.Op] = [
+        _ops.Restart(),
+        _ops.IntegrateTo(1.0),
+        _ops.Discard(),
+        _ops.Edit(clamp),
+        _ops.Restart(),
+        _ops.IntegrateTo(1.0),
+        _ops.Emit("a"),
+    ]
+    node = _ops.TreeNode(analysis.Scenario(name="a"), ops)
+    info = lowering.node(node, ops, -1, base, record=True)
+    assert info.models == {table.get(clamp)}
+    assert info.end == table.get(clamp)
