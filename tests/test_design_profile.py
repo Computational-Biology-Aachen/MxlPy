@@ -251,9 +251,10 @@ def test_expected_shrinkage_prediction_target_and_seed() -> None:
     data, _ = _setup()
     info = _info()
     target = identify.Prediction("x", 8.0)
-    es = design.ExpectedShrinkage(data=data, targets=target, n_draws=6)
+    assert isinstance(design.ExpectedShrinkage(data=data, targets=target).seed, int)
+    # seeded: 4 se of 6 draws is exceeded by 1 % of the seeds (t with 5 df)
+    es = design.ExpectedShrinkage(data=data, targets=target, n_draws=6, seed=0)
     assert es.targets == [target]
-    assert isinstance(es.seed, int)
     early = design.Allocation.whole(info.candidates[:1])
     value, se = es.score_se(info, early)
     # x(8) is a monotone function of k only: in the linear limit the same
