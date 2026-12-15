@@ -430,10 +430,11 @@ def _cancel_requested() -> int:
 
     Polled after every evaluation (mxn_fit_set_cancel_fn), from C in the thread
     running the fit, so the token of its `with token:` block is the active one.
+    Also 1 once a host condition caught a KeyboardInterrupt (`_tree.interrupted`).
     Must not raise: an exception in a callback traps in wasm.
     """
     token = _active_token()
-    return int(token is not None and token.cancelled)
+    return int((token is not None and token.cancelled) or _tree.interrupted())
 
 
 # Lives as long as the module: the C side keeps the address between fits
@@ -1156,6 +1157,7 @@ def _run_tree(
     with _LOCK:
         handles = _tree.register(fit, adapter.call)
         keep: Any = None
+        _tree._ACTIVE.host = host  # noqa: SLF001
         adapter.set_cancel(on=True)
         try:
             if (rc := adapter.set_priors(prior_args)) != 0:
@@ -1168,6 +1170,8 @@ def _run_tree(
             if fit.hosts:
                 keep = _set_hosts(adapter, fit, host)
             rc = int(adapter.call("mxn_fit_init_tree", args))
+            if host.interrupt is not None:
+                raise host.interrupt
             if rc == _START_FAILED:
                 name = fit.failed_name(adapter.failed_experiment())
                 msg = f"the model can't be simulated at the start values ({name})"
@@ -1183,9 +1187,12 @@ def _run_tree(
                 n = min(_MAXFEV_CHUNK, max_nfev - used)
                 info = adapter.chunk(n)
                 used += n
+            if host.interrupt is not None:
+                raise host.interrupt
             theta = adapter.params(len(theta0))
             failed = fit.failed_name(adapter.failed_experiment())
         finally:
+            _tree._ACTIVE.host = None  # noqa: SLF001
             adapter.set_cancel(on=False)
             adapter.free()
             if not getattr(adapter, "trapped", False):

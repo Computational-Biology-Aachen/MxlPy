@@ -47,6 +47,7 @@ from __future__ import annotations
 import ctypes as ct
 import itertools
 import logging
+import threading
 import weakref
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
@@ -651,12 +652,24 @@ def register(fit: TreeFit, call: Callable[[str, list[Any]], Any]) -> list[int]:
     return out
 
 
+# The host of the compiled fit running in this thread (`interrupted`)
+_ACTIVE = threading.local()
+
+
+def interrupted() -> bool:
+    """Whether the running fit's host caught a KeyboardInterrupt / SystemExit."""
+    host = getattr(_ACTIVE, "host", None)
+    return host is not None and host.interrupt is not None
+
+
 class HostEvaluator:
     """The host experiments' function: residuals and Jacobians of the host parts.
 
     Never raises (an exception in a C callback can't propagate): a failure,
     an exception included, is a failed experiment (nonzero), the exception
-    kept in `errors` for the log.
+    kept in `errors` for the log. A BaseException that isn't an `Exception`
+    (KeyboardInterrupt, SystemExit) is also kept in `interrupt`: the fit's
+    cancel hook (`interrupted`) then stops C, and the fit re-raises it.
     """
 
     def __init__(
@@ -668,6 +681,13 @@ class HostEvaluator:
         self.fit = fit
         self.evaluate = evaluate
         self.errors: list[BaseException] = []
+        self.interrupt: BaseException | None = None
+
+    def record(self, e: BaseException) -> None:
+        """Keep a callback's exception (the first interrupt in `interrupt`)."""
+        self.errors.append(e)
+        if not isinstance(e, Exception) and self.interrupt is None:
+            self.interrupt = e
 
     def __call__(
         self, exp: int, theta: Array, *, want_jac: bool
@@ -684,8 +704,8 @@ class HostEvaluator:
                 jac = np.asarray(jac, dtype=float)
                 if jac.shape != (part.rows, len(self.fit.theta)):
                     return 1, None, None
-        except Exception as e:  # noqa: BLE001
-            self.errors.append(e)
+        except BaseException as e:  # noqa: BLE001
+            self.record(e)
             return 1, None, None
         return 0, res, jac
 
@@ -707,18 +727,22 @@ def llvm_host(host: HostEvaluator) -> Any:
     def fn(  # noqa: PLR0917 (the C signature)
         exp: int, n_theta: int, theta: Any, want_jac: int, res: Any, jac: Any
     ) -> int:
-        th = np.ctypeslib.as_array(theta, shape=(n_theta,)).copy()
-        status, r, j = host(exp, th, want_jac=bool(want_jac))
-        if status:
-            return status
-        assert r is not None  # noqa: S101
-        np.ctypeslib.as_array(res, shape=(len(r),))[:] = r
-        if want_jac:
-            assert j is not None  # noqa: S101
-            # column-major: rows x n_theta
-            np.ctypeslib.as_array(jac, shape=(len(r) * n_theta,))[:] = j.ravel(
-                order="F"
-            )
+        try:
+            th = np.ctypeslib.as_array(theta, shape=(n_theta,)).copy()
+            status, r, j = host(exp, th, want_jac=bool(want_jac))
+            if status:
+                return status
+            assert r is not None  # noqa: S101
+            np.ctypeslib.as_array(res, shape=(len(r),))[:] = r
+            if want_jac:
+                assert j is not None  # noqa: S101
+                # column-major: rows x n_theta
+                np.ctypeslib.as_array(jac, shape=(len(r) * n_theta,))[:] = j.ravel(
+                    order="F"
+                )
+        except BaseException as e:  # noqa: BLE001
+            host.record(e)
+            return 1
         return 0
 
     return _HOST_FN(fn)
@@ -785,8 +809,8 @@ def _new_slot(rt: Any) -> WasmSlot:
             if want_jac:
                 assert j is not None  # noqa: S101
                 write(jac, j.ravel(order="F"))
-        except Exception as e:  # noqa: BLE001
-            host.errors.append(e)
+        except BaseException as e:  # noqa: BLE001
+            host.record(e)
             return 1
         return 0
 

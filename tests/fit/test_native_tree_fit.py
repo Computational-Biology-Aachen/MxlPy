@@ -766,3 +766,40 @@ def test_data_of_a_target_the_run_lacks_is_a_host_experiment(
     assert _fit(conditions, NATIVE, allow_failure=True) is None
     [tree] = trees
     assert [p.reason for p in tree.hosts] == ["the run's model has no 'x'"]
+
+
+@pytest.mark.parametrize("backend", ["llvm", "wasm"])
+def test_keyboard_interrupt_in_a_host_condition_stops_the_fit(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host callback can't raise into C: it records the interrupt, the cancel
+    hook stops the compiled loop, and the fit re-raises it."""
+    from mxlpy.integrators._native.backends import problem as backend_problem  # noqa: PLC0415
+
+    if backend_problem(backend) is not None:
+        pytest.skip(f"no {backend} backend")
+    calls = [0]
+    original = _native._host_rows
+
+    def host_rows(*args: Any, **kwargs: Any) -> Any:
+        evaluate = original(*args, **kwargs)
+
+        def stub(part: int, updates: dict[str, float], want_jac: bool) -> Any:  # noqa: FBT001
+            calls[0] += 1
+            if calls[0] == 3:
+                raise KeyboardInterrupt
+            return evaluate(part, updates, want_jac)
+
+        return stub
+
+    monkeypatch.setattr(_native, "_host_rows", host_rows)
+    monkeypatch.setattr(
+        sys.modules[__name__], "_runner",
+        lambda: KineticRunner(integrator=partial(Native, backend=backend, **RUNNER_TOL)),
+    )  # fmt: skip
+    conditions = _switch_conditions()
+    del conditions["light"]
+    with pytest.raises(KeyboardInterrupt):
+        _switch_fit(conditions, NATIVE, 0.9)
+    assert calls[0] == 3
+    assert not native_tree.interrupted()
