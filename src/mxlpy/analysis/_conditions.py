@@ -37,6 +37,7 @@ from mxlpy.analysis._ops import (
     Emit,
     Executor,
     ForwardCarrier,
+    IntegrateTo,
     NoDerivatives,
     Restart,
     ScenarioFailed,
@@ -376,6 +377,53 @@ def _ops(s: Scenario) -> list[Op]:
     return ops
 
 
+def _at_stage_times(s: Scenario, ops: list[Op], times: Array) -> list[Op]:
+    """The ops of a chain of `stages`, recording at the output `times` within each stage.
+
+    Every stage keeps its duration, and records its start and end besides
+    the times inside (`_stage_chain` drops what wasn't asked for). Raises
+    for times outside the chain.
+    """
+    times = np.unique(np.asarray(times, dtype=float))
+    out = list(ops)
+    start = offset = start_offset(s)
+    run: list[int] = []
+    for i, op in enumerate(ops):
+        match op:
+            case Restart():
+                run = []
+            case IntegrateTo():
+                run.append(i)
+            case Emit(keep=keep):
+                steps = [cast(IntegrateTo, ops[j]) for j in run]
+                end = float(steps[-1].t_end if keep is None else keep[-1])
+                # a time at a step's end is that end up to rounding
+                ends = np.unique([0.0, end, *(step.t_end for step in steps)])
+                local = times - offset
+                inside = local[(local > 0) & (local < end)]
+                inside = inside[~_select_times(inside, ends)]
+                points = np.union1d(ends, inside)
+                t_start = -1.0  # the first step records the start too
+                for j, step in zip(run, steps, strict=True):
+                    at = points[(points > t_start) & (points <= step.t_end)]
+                    t_eval = tuple(float(t) for t in at)
+                    out[j] = replace(step, steps=None, t_eval=t_eval)
+                    t_start = step.t_end
+                if keep is not None:
+                    at = np.union1d([0.0, end], inside)
+                    out[i] = replace(op, keep=tuple(float(t) for t in at))
+                offset += end
+    within = (times >= start) & (times <= offset)
+    within |= _select_times(times, np.array([start, offset]))
+    if not within.all():
+        msg = (
+            f"Scenario {s.name!r}: the times {times[~within].tolist()} are outside"
+            f" its stages, which run from {start} to {offset}"
+        )
+        raise ValueError(msg)
+    return out
+
+
 ###############################################################################
 # Execution
 ###############################################################################
@@ -489,7 +537,10 @@ def _execute_on_executor(
                 if len(_PREFIXES) > _CACHE_SIZE:
                     _PREFIXES.popitem(last=False)
         retimed = _retimed(scenario, times)
-        executor.run(TreeNode(retimed, _ops(retimed)), cp, None, record=True)
+        ops = _ops(retimed)
+        if retimed.stages is not None and times is not None:
+            ops = _at_stage_times(retimed, ops, times)
+        executor.run(TreeNode(retimed, ops), cp, None, record=True)
     finally:
         current = model.get_parameter_values()
         model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
@@ -641,13 +692,14 @@ class _StageChain(Simulation):
         )
 
 
-def _stage_chain(runs: list[Simulation]) -> Simulation:
+def _stage_chain(runs: list[Simulation], times: Array | None = None) -> Simulation:
     """A chain's stages as one `Simulation`, as `analysis.execute` concatenates them.
 
     A later stage's first row (at the earlier stage's end) is dropped: the
-    earlier stage's end row wins. Columns are those of `_StageChain`.
+    earlier stage's end row wins. With `times`, only the rows at those output
+    times are kept. Columns are those of `_StageChain`.
     """
-    if len(runs) == 1:
+    if len(runs) == 1 and times is None:
         return runs[0]
     variables: list[pd.DataFrame] = []
     args: list[pd.DataFrame] = []
@@ -657,10 +709,14 @@ def _stage_chain(runs: list[Simulation]) -> Simulation:
         for j, (v, a, p) in enumerate(
             zip(run.raw_variables, run.raw_args, run.raw_parameters, strict=True)
         ):
-            first = 1 if i > 0 and j == 0 else 0
-            if len(v) > first:
-                variables.append(v.iloc[first:])
-                args.append(a.iloc[first:])
+            rows = np.ones(len(v), dtype=bool)
+            if i > 0 and j == 0:
+                rows[:1] = False
+            if times is not None:
+                rows &= _select_times(v.index.to_numpy(dtype=float), times)
+            if rows.any():
+                variables.append(v.loc[rows])
+                args.append(a.loc[rows])
                 parameters.append(p)
                 models.append(run.model)
     return _StageChain(
@@ -672,19 +728,35 @@ def _stage_chain(runs: list[Simulation]) -> Simulation:
     )
 
 
-def _forward_chain(recorded: list[ForwardSensitivities]) -> ForwardSensitivities:
-    """A chain's stages' sensitivities as one, later stages' first rows dropped."""
-    if len(recorded) == 1:
+def _forward_chain(
+    recorded: list[ForwardSensitivities], times: Array | None = None
+) -> ForwardSensitivities:
+    """A chain's stages' sensitivities as one, with the rows of `_stage_chain`."""
+    if len(recorded) == 1 and times is None:
         return recorded[0]
     first, *later = recorded
+
+    def joined(head: pd.DataFrame, tails: list[pd.DataFrame]) -> pd.DataFrame:
+        df = pd.concat([head, *(t.iloc[1:] for t in tails)])
+        if times is None:
+            return df
+        return df.loc[_select_times(df.index.to_numpy(dtype=float), times)]
+
     return ForwardSensitivities(
-        simulated=pd.concat([first.simulated, *(r.simulated.iloc[1:] for r in later)]),
+        simulated=joined(first.simulated, [r.simulated for r in later]),
         derivatives={
-            k: pd.concat([d, *(r.derivatives[k].iloc[1:] for r in later)])
+            k: joined(d, [r.derivatives[k] for r in later])
             for k, d in first.derivatives.items()
         },
         method=first.method,
     )
+
+
+def _stage_times(scenario: Scenario, times: Array | None) -> Array | None:
+    """The output times a chain of `stages` keeps (None: all it records)."""
+    if scenario.stages is None or times is None:
+        return None
+    return np.asarray(times, dtype=float)
 
 
 def _failure(e: ScenarioFailed) -> Exception:
@@ -758,11 +830,14 @@ def simulate(
     """The condition's recorded run at the data's `times` (None: steady-state data).
 
     Times are output times of the analysis, counting on from the scenario's
-    `from` chain (mxl-schemas ADR 0016). A chain of `stages` records every
-    stage at its own time points (`times` don't apply): each stage runs on its
-    own clock from 0, its rows shifted by the previous stages' ends, and a
-    later stage's first row is dropped (the earlier stage's end row wins), as
-    `analysis.execute` returns it.
+    `from` chain (mxl-schemas ADR 0016). Each stage of a chain of `stages`
+    keeps its duration and runs on its own clock from 0, its rows shifted by
+    the previous stages' ends, so `times` are read on the chain's cumulative
+    clock: a stage records those within it, and a time outside every stage
+    raises a ValueError. Without `times` every stage records its own time
+    points. A time on a stage boundary belongs to the earlier stage (its end
+    row; the later stage's first row is dropped), as in `analysis.execute`.
+    PEtab v2 differs: there it belongs to the later period.
     """
     carrier = _EveryRun(**_runner_steady_state(runner))
     try:
@@ -777,7 +852,8 @@ def simulate(
             [
                 _on_output_clock(sim, offset, keep, steady=steady)
                 for sim, offset, keep in carrier.runs
-            ]
+            ],
+            _stage_times(scenario, times),
         )
     )
 
@@ -791,7 +867,8 @@ def sensitivities(
 ) -> Result[ForwardSensitivities]:
     """Values and forward sensitivities of the condition's recorded run.
 
-    A chain of `stages` returns every stage, as `simulate` does. Raises if
+    A chain of `stages` returns the rows `simulate` does, at `times` on its
+    cumulative clock (a boundary belongs to the earlier stage). Raises if
     they can't be carried (e.g. Native can't compile the augmented system);
     fits then fall back to finite differences.
     """
@@ -811,4 +888,4 @@ def sensitivities(
         _execute_on_executor(model, scenario, times, runner, carrier)
     except ScenarioFailed as e:
         return Result(_failure(e))
-    return Result(_forward_chain(carrier.recorded))
+    return Result(_forward_chain(carrier.recorded, _stage_times(scenario, times)))

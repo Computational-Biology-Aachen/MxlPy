@@ -1344,6 +1344,171 @@ def test_condition_of_stages_returns_every_stage() -> None:
         fit.Condition(got.loc[:, ["x"]], scenario=scenarios["chain"])
 
 
+def _timed_chains() -> dict[str, dict[str, Any]]:
+    """Chains of stages of 1, 1 (an unaligned step end) and 2 time units, after a prefix."""
+    stages = [
+        {"simulate": _tc(0.0, 0.5, 1.0)},
+        {
+            "simulate": {
+                "kind": "protocol",
+                "steps": [
+                    {"duration": 0.3, "set": {"a": 0.8}},
+                    {"duration": 0.7, "set": {"a": 0.1}},
+                ],
+            }
+        },
+        {
+            "edits": [{"clampVariable": "y", "to": 0.5}],
+            "simulate": _tc(0.0, 2.0),
+        },
+    ]
+    return {
+        "chain": {"stages": stages},
+        "parent": {"simulate": _tc(0.0, 1.5)},
+        "child": {"from": "parent", "stages": stages},
+    }
+
+
+@pytest.mark.parametrize(("name", "start"), [("chain", 0.0), ("child", 1.5)])
+def test_condition_of_stages_at_times(name: str, start: float) -> None:
+    """`times` of a stage chain are output times over all its stages (#306)."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    scenario = _sl_scenarios(_timed_chains())[name]
+    m = _forced_isomer()
+    # within stages, on the boundaries (1 and 2) and at the ends (0 and 4)
+    local = np.array([0.0, 0.25, 1.0, 1.3, 1.9, 2.0, 3.1, 4.0])
+
+    # every stage recording densely, at all of them
+    dense = _timed_chains()
+    for s, t in zip(
+        dense[name]["stages"],
+        ([0.0, 0.25, 1.0], [0.3, 0.9, 1.0], [0.0, 1.1, 2.0]),
+        strict=True,
+    ):
+        s["simulate"]["tEval"] = t
+    dense[name]["stages"][1]["simulate"]["tEval"] = [0.0, 0.3, 0.9, 1.0]
+    full = _conditions.simulate(
+        m, _sl_scenarios(dense)[name], None, _stage_runner()
+    ).unwrap_or_err()
+    want = full.get_combined()
+    np.testing.assert_allclose(want.index, local + start, rtol=1e-12)
+
+    got = (
+        _conditions.simulate(m, scenario, local + start, _stage_runner())
+        .unwrap_or_err()
+        .get_combined()
+    )
+    np.testing.assert_allclose(got.index, local + start, rtol=1e-12)
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    np.testing.assert_allclose(got.fillna(0), want.fillna(0), rtol=1e-6, atol=1e-9)
+    # a boundary is the earlier stage's end: y isn't clamped yet, and the
+    # forcing a * t reads that stage's clock
+    i = list(local).index(2.0)
+    assert np.isfinite(got["y"].iloc[i])
+    assert got["u"].iloc[i] == pytest.approx(0.1)
+
+    sens = _conditions.sensitivities(
+        m, scenario, local + start, ["r"], _stage_runner()
+    ).unwrap_or_err()
+    np.testing.assert_allclose(sens.simulated.index, local + start, rtol=1e-12)
+    np.testing.assert_allclose(sens.simulated["x"], want["x"], rtol=1e-6, atol=1e-9)
+    h = 1e-4
+    sides = []
+    for sign in (1, -1):
+        m.update_parameter("r", 0.25 + sign * h)
+        res = _conditions.simulate(m, scenario, local + start, _stage_runner())
+        sides.append(res.unwrap_or_err().get_combined()["x"].to_numpy())
+    np.testing.assert_allclose(
+        sens.derivatives["r"]["x"],
+        (sides[0] - sides[1]) / (2 * h),
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+
+def test_condition_of_stages_at_few_times() -> None:
+    """A stage without requested times still runs, and the order doesn't matter."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    scenario = _sl_scenarios(_timed_chains())["chain"]
+    runner = _stage_runner()
+    m = _forced_isomer()
+    every = _conditions.simulate(m, scenario, None, runner).unwrap_or_err()
+    for times in ([4.0], [4.0, 1.0]):
+        at = np.array(times)
+        got = _conditions.simulate(m, scenario, at, runner).unwrap_or_err()
+        x = got.get_combined()["x"]
+        np.testing.assert_array_equal(x.index, sorted(times))
+        np.testing.assert_allclose(
+            x, every.get_combined()["x"].loc[sorted(times)], rtol=1e-6
+        )
+        sens = _conditions.sensitivities(m, scenario, at, ["r"], runner)
+        np.testing.assert_array_equal(
+            sens.unwrap_or_err().derivatives["r"].index, sorted(times)
+        )
+
+
+@pytest.mark.parametrize("bad", [-0.1, 4.1, float("nan")])
+def test_condition_of_stages_rejects_times_outside(bad: float) -> None:
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    scenario = _sl_scenarios(_timed_chains())["chain"]
+    m = _forced_isomer()
+    times = np.array([0.5, bad])
+    with pytest.raises(ValueError, match="outside its stages"):
+        _conditions.simulate(m, scenario, times, _stage_runner())
+    with pytest.raises(ValueError, match="outside its stages"):
+        _conditions.sensitivities(m, scenario, times, ["r"], _stage_runner())
+    assert m.get_parameter_values() == {"r": 0.25, "k": 0.5, "a": 0.4}
+
+
+def test_condition_of_stages_at_times_with_a_moving_boundary() -> None:
+    """A stage end that moves with a parameter, at fixed output times after it."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    two_k = {
+        "type": "Mul",
+        "children": [
+            {"type": "Num", "value": 2},
+            {"type": "Name", "value": "param.k"},
+        ],
+    }
+    raw = {
+        "chain": {
+            "stages": [
+                {
+                    "simulate": {
+                        "kind": "protocol",
+                        "steps": [{"duration": two_k, "set": {"r": 0.3}}],
+                    }
+                },
+                {"simulate": _tc(0.0, 2.0)},
+            ]
+        }
+    }
+    scenario = _sl_scenarios(raw)["chain"]
+    m = _forced_isomer()
+    # without the forcing: the carrier's moving offset is exact for autonomous models
+    m.update_parameter("a", 0.0)
+    times = np.array([0.6, 1.7, 2.4])
+    sens = _conditions.sensitivities(
+        m, scenario, times, ["k"], _stage_runner()
+    ).unwrap_or_err()
+    h = 1e-4
+    sides = []
+    for sign in (1, -1):
+        m.update_parameter("k", 0.5 + sign * h)
+        res = _conditions.simulate(m, scenario, times, _stage_runner())
+        sides.append(res.unwrap_or_err().get_combined()["x"].to_numpy())
+    np.testing.assert_allclose(
+        sens.derivatives["k"]["x"],
+        (sides[0] - sides[1]) / (2 * h),
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+
 def test_condition_from_child_reads_its_own_clock() -> None:
     """A `from` child's derived values read time on its own clock (ADR 0016), shifted."""
     from mxlpy.analysis import _conditions  # noqa: PLC0415
