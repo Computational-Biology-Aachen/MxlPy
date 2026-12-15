@@ -170,6 +170,26 @@ jobs:
         with:
           packages-dir: dist/
 
+  # Rebuilds the release history (API surface per tag) on
+  # cpbl.rwth-aachen.de/mxl-perf/ via mxl-perf's history.yml. The token is a
+  # cpbl-droid fine-grained PAT scoped to mxl-perf (Contents: read & write).
+  notify-mxl-perf:
+    runs-on: ubuntu-latest
+    needs:
+      - pypi-publish
+    if: >-
+      !cancelled() &&
+      github.event_name == 'release' &&
+      needs.pypi-publish.result == 'success'
+    steps:
+      - name: Dispatch mxl-perf history rebuild
+        env:
+          GH_TOKEN: ${{ secrets.MXL_PERF_DISPATCH_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh api repos/Computational-Biology-Aachen/mxl-perf/dispatches \
+            -f event_type=mxlpy-release -f "client_payload[tag]=$TAG"
+
   notify-slack:
     runs-on: ubuntu-latest
     needs:
