@@ -1,0 +1,261 @@
+{
+ "name": "scenario_from_values",
+ "description": "A `from` child (a parameter set, an expression, a bolus): its node continues the parent's (values: one call, the child a child node starting at the parent's end offset; forward: one call per node of the chain, the parent's unrecorded).",
+ "mode": "values",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "a * time - (k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "a": 0.4
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "parent": {
+   "parameters": {
+    "k": 0.6
+   },
+   "simulate": {
+    "kind": "timeCourse",
+    "tEval": [
+     0.0,
+     0.5,
+     1.5
+    ]
+   }
+  },
+  "child": {
+   "from": "parent",
+   "parameters": {
+    "a": 0.8,
+    "r": {
+     "type": "Mul",
+     "children": [
+      {
+       "type": "Num",
+       "value": 2.0
+      },
+      {
+       "type": "Name",
+       "value": "param.r"
+      }
+     ]
+    }
+   },
+   "initial": {
+    "y": 1.0
+   },
+   "simulate": {
+    "kind": "timeCourse",
+    "tEval": [
+     0.0,
+     1.0,
+     2.0
+    ]
+   }
+  }
+ },
+ "run": null,
+ "wrt": [],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 0,
+    "theta": [],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       0.0,
+       4.0
+      ],
+      "p": [
+       0.25,
+       0.6,
+       0.4
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "parent",
+      "parent": -1,
+      "model": 0,
+      "flags": 1,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         1.5,
+         0.0,
+         0.5,
+         1.5
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.5
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 2,
+        "scenario": "parent",
+        "times": [
+         0.0,
+         0.5,
+         1.5
+        ]
+       }
+      ]
+     },
+     {
+      "scenario": "child",
+      "parent": 0,
+      "model": 0,
+      "flags": 1,
+      "ops": [
+       {
+        "kind": "set",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         0,
+         -1,
+         1,
+         0,
+         0,
+         1,
+         2,
+         1,
+         0,
+         0,
+         0
+        ],
+        "dargs": [
+         0.8,
+         1.0
+        ],
+        "names": {
+         "pre_parameters": [
+          "r"
+         ],
+         "parameters": [
+          "a"
+         ],
+         "variables": [
+          "y"
+         ]
+        },
+        "values": {
+         "parameters": {
+          "a": 0.8,
+          "r": {
+           "type": "Mul",
+           "children": [
+            {
+             "type": "Num",
+             "value": 2.0
+            },
+            {
+             "type": "Name",
+             "value": "param.r"
+            }
+           ]
+          }
+         },
+         "variables": {
+          "y": 1.0
+         }
+        }
+       },
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         2.0,
+         0.0,
+         1.0,
+         2.0
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         2.0
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 6,
+        "scenario": "child",
+        "times": [
+         1.5,
+         2.5,
+         3.5
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

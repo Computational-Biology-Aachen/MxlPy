@@ -1,0 +1,228 @@
+{
+ "name": "scenario_parameters_forward",
+ "description": "Parameter-only edits: the root's `parameters` / `initial` (a number and an expression) run on the host (the root's start, its S and dp/d\u03b8 seeds); a stage chain without structure edits lowers no SWITCH.",
+ "mode": "forward",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "a * time - (k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "a": 0.4
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "edited": {
+   "parameters": {
+    "k": 0.6,
+    "r": {
+     "type": "Mul",
+     "children": [
+      {
+       "type": "Num",
+       "value": 2.0
+      },
+      {
+       "type": "Name",
+       "value": "param.k"
+      }
+     ]
+    }
+   },
+   "initial": {
+    "x": 3.0
+   },
+   "stages": [
+    {
+     "simulate": {
+      "kind": "timeCourse",
+      "tEval": [
+       0.0,
+       1.0
+      ]
+     }
+    },
+    {
+     "simulate": {
+      "kind": "timeCourse",
+      "tEval": [
+       0.0,
+       0.5,
+       1.0
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "run": "edited",
+ "wrt": [
+  "k",
+  "a"
+ ],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 2,
+    "theta": [
+     "k",
+     "a"
+    ],
+    "directions": [
+     [
+      "k",
+      "a",
+      "r"
+     ]
+    ],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       0.0,
+       3.0
+      ],
+      "p": [
+       1.0,
+       0.6,
+       0.4
+      ],
+      "x_sens": [
+       [
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        0.0
+       ]
+      ],
+      "p_sens": [
+       [
+        2.0,
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        0.0,
+        1.0
+       ]
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "edited",
+      "parent": -1,
+      "model": 0,
+      "flags": 3,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         2
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         1.0
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.0
+        ]
+       },
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         0.5,
+         1.0
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.0
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 2,
+        "scenario": "edited",
+        "times": [
+         0.0,
+         1.0
+        ]
+       },
+       {
+        "op": 5,
+        "scenario": "edited",
+        "times": [
+         1.5,
+         2.0
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

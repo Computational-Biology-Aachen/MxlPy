@@ -11,6 +11,9 @@ node statuses with its own tolerance `|a - b| <= rtol * |b| + atol`.
 Expected values are closed forms here. The C executor (mxl-solvers, mxlpy-native), the
 Python executor (MxlPy) and mxlweb-core (wasm and per-op) all run them.
 
+`scenario_lowering/` is the exception: its expected values are the wires MxlPy's `Lowering`
+makes of mxl-schemas scenarios (MxlPy #303), which mxlweb-core's lowering must equal.
+
     uv run python scripts/op_tree_vectors.py [OUT_DIR]
 """
 
@@ -21,7 +24,7 @@ import json
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 ALL_SOLVERS = [
     0,
@@ -1977,6 +1980,655 @@ def _fit_joint() -> dict[str, Any]:
 FITS = [_fit_joint]
 
 
+# Scenario lowering (MxlPy #303) ###############################################
+#
+# A scenario vector is the wire MxlPy's `Lowering` makes of mxl-schemas scenarios
+# (`analysis.execute` for `values`, `_conditions.sensitivities` for `forward`,
+# `scenario_pullback` for `adjoint`), captured at its C calls. Input: `definitions` (every
+# structure the scenarios reach, in the order MxlPy first compiles them: the base model's
+# `edits` are [], the others the mxl-schemas edits that make them from it; variable and
+# parameter order is the index space of every iarg), `scenarios` (by name), `run` (the
+# scenario whose lowering is captured; all of them for `values` / `adjoint`), `wrt` and
+# `mode`. Expected: per C call its models (indices into `definitions`), `n_wrt`, `theta`
+# (what the n_wrt directions are), forward `directions` per model, the roots (`model`,
+# `offset`, `x`, `p`, `x_sens` / `p_sens` = S / dp/dθ seeds, n_wrt rows) and the nodes:
+# parent, start model, flags (1 RECORD, 2 CHECKPOINT), the ops (kind, op flags (1 TAPE),
+# model at the op, literal iargs / dargs of the op itself, `tau` = dτ_start, dτ_end / dθ
+# of a moving boundary, readable `names` of the indices) and `outputs`: per EMIT /
+# EMIT_STATE of a recorded node, the output times a host keeps (stage-chain semantics:
+# own clock from 0, times shifted by the previous stages' ends, a later stage's first
+# row dropped; children start at their parent's end offset). Floats compare with rel tol
+# 1e-12, everything else exactly.
+
+SL_RTOL = 1e-12
+
+
+def _sl_flux(k: float, x: float, r: float, y: float) -> float:
+    return k * x - r * y
+
+
+def _sl_forcing(a: float, t: float) -> float:
+    return a * t
+
+
+def _sl_inflow(u: float, k: float, x: float) -> float:
+    return u - k * x
+
+
+SL_BASES: dict[str, dict[str, Any]] = {
+    # the isomer pair with a time-dependent input on x: a stage's clock is its own
+    "forced_isomer": {
+        "variables": {
+            "y": {"rhs": "k * x - r * y", "initial": 0.0},
+            "x": {"rhs": "a * time - (k * x - r * y)", "initial": 4.0},
+        },
+        "parameters": {"r": 0.25, "k": 0.5, "a": 0.4},
+    },
+    "inflow": {
+        "variables": {"x": {"rhs": "u - k * x", "initial": 4.0}},
+        "parameters": {"k": 0.5, "u": 0.0},
+    },
+}
+
+
+def _sl_model(base: str) -> Any:
+    from mxlpy import Model  # noqa: PLC0415
+
+    d = SL_BASES[base]
+    m = Model()
+    m.add_parameters(dict(d["parameters"]))
+    m.add_variables({k: v["initial"] for k, v in d["variables"].items()})
+    if base == "forced_isomer":
+        m.add_reaction(
+            "v", _sl_flux, args=["k", "x", "r", "y"], stoichiometry={"x": -1, "y": 1}
+        )
+        m.add_reaction("u", _sl_forcing, args=["a", "time"], stoichiometry={"x": 1})
+    else:
+        m.add_reaction("v", _sl_inflow, args=["u", "k", "x"], stoichiometry={"x": 1})
+    return m
+
+
+class _SlCapture:
+    """Every `Lowering` and `call_tree` call while active (the real calls still run)."""
+
+    def __init__(self) -> None:
+        self.lowerings: list[Any] = []
+        self.calls: list[dict[str, Any]] = []
+
+    def __enter__(self) -> Self:
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+
+        self._saved = nt.Lowering, nt.call_tree
+        lowerings, calls = self.lowerings, self.calls
+        base, call_tree = self._saved
+
+        class Recording(base):  # type: ignore[misc, valid-type]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                lowerings.append(self)
+
+        def call(backend: str, models: Any, wire: Any, roots: Any, **kw: Any) -> Any:
+            calls.append({"models": list(models), "wire": wire, "roots": list(roots)})
+            calls[-1] |= kw
+            return call_tree(backend, models, wire, roots, **kw)
+
+        nt.Lowering, nt.call_tree = Recording, call  # type: ignore[misc]
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+
+        nt.Lowering, nt.call_tree = self._saved  # type: ignore[misc]
+
+    def lowering_of(self, wire: Any) -> Any:
+        [low] = [x for x in self.lowerings if x.wire is wire]
+        return low
+
+
+class _SlWriter:
+    """Serialises captured calls; `definitions` grow by structure, first use first."""
+
+    def __init__(self, base: str) -> None:
+        self.base = base
+        self.definitions: list[dict[str, Any]] = []
+        self.index: dict[tuple[str, ...], int] = {}
+
+    def model(self, mo: Any) -> int:
+        """The index of `mo`'s structure in `definitions`."""
+        if (i := self.index.get(mo.structure)) is None:
+            rhs = SL_BASES[self.base]["variables"]
+            self.definitions.append(
+                {
+                    "edits": [json.loads(e) for e in mo.structure],
+                    "definition": {
+                        "variables": {
+                            k: {"rhs": rhs[k]["rhs"], "initial": mo.defaults_x[k]}
+                            for k in mo.var_names
+                        },
+                        "parameters": {k: mo.defaults_p[k] for k in mo.low.par_names},
+                    },
+                }
+            )
+            i = self.index[mo.structure] = len(self.definitions) - 1
+        return i
+
+    def call(
+        self,
+        lowering: Any,
+        *,
+        roots: list[Any],
+        n_wrt: int,
+        theta: list[str],
+        root_p: list[Any] | None = None,
+        root_sens: list[tuple[Any, Any]] | None = None,
+        directions: list[list[str]] | None = None,
+        taped: bool = False,
+        from_call: int | None = None,
+    ) -> dict[str, Any]:
+        """One C call: its models, roots and nodes.
+
+        `from_call`: the call whose end state the roots are (their x, p and
+        seeds are then integration results, not lowering).
+        """
+        w = lowering.wire
+        models = lowering.models
+        defs = [self.model(mo) for mo in models]
+        starts = [k for k, p in enumerate(w.parent) if p < 0]
+        out_roots = []
+        for b, (cp, k) in enumerate(zip(roots, starts, strict=True)):
+            mo = models[w.node_model[k]]
+            p = (
+                [cp.parameters[n] for n in mo.low.par_names]
+                if root_p is None
+                else root_p[b]
+            )
+            root: dict[str, Any] = {
+                "model": defs[w.node_model[k]],
+                "offset": float(cp.offset),
+                "from_call": from_call,
+                "x": [float(cp.variables[n]) for n in mo.var_names],
+                "p": [float(v) for v in p],
+            }
+            if root_sens is not None:
+                s, dp = root_sens[b]
+                root["x_sens"] = None if s is None else _sl_rows(s)
+                root["p_sens"] = _sl_rows(dp)
+            out_roots.append(root)
+        call: dict[str, Any] = {
+            "models": defs,
+            "n_wrt": n_wrt,
+            "theta": theta,
+        }
+        if directions is not None:
+            call["directions"] = directions
+        call["roots"] = out_roots
+        call["nodes"] = self._nodes(lowering, defs, roots, n_wrt, taped=taped)
+        return call
+
+    def _nodes(
+        self,
+        lowering: Any,
+        defs: list[int],
+        roots: list[Any],
+        n_wrt: int,
+        *,
+        taped: bool,
+    ) -> list[dict[str, Any]]:
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+
+        w = lowering.wire
+        op_model, _ = w.models_of()
+        taus = [t for t in w.op_tau if t >= 0]
+        infos = {info.k: info for info in lowering.nodes}
+        offsets: dict[int, float] = {}
+        seen: set[str] = set()
+        nodes = []
+        root_at = 0
+        for k, parent in enumerate(w.parent):
+            info = infos[k]
+            by_op = dict(info.ops)
+            if parent < 0:
+                offset = float(roots[root_at].offset)
+                root_at += 1
+            else:
+                offset = offsets[parent]
+            ops = []
+            outputs: list[dict[str, Any]] = []
+            pending: list[float] = []
+            record = bool(w.flags[k] & nt.OT_NODE_RECORD)
+            for o in range(w.op_start[k], w.op_start[k] + w.op_count[k]):
+                code = w.op_code[o]
+                last = o + 1 == len(w.op_code)
+                ia = w.iargs[w.op_iarg[o] : len(w.iargs) if last else w.op_iarg[o + 1]]
+                da_end = min([*taus, len(w.dargs)]) if last else w.op_darg[o + 1]
+                da = w.dargs[w.op_darg[o] : da_end]
+                mo = lowering.models[op_model[o]]
+                op: dict[str, Any] = {
+                    "kind": SL_KINDS[code],
+                    "flags": int(taped and code in (nt.OT_INTEGRATE, nt.OT_STEADY)),
+                    "model": defs[op_model[o]],
+                    "iargs": [int(i) for i in ia],
+                    "dargs": [float(d) for d in da],
+                }
+                if (t := w.op_tau[o]) >= 0:
+                    op["tau"] = {
+                        "start": [float(v) for v in w.dargs[t : t + n_wrt]],
+                        "end": [float(v) for v in w.dargs[t + n_wrt : t + 2 * n_wrt]],
+                    }
+                if code == nt.OT_SET:
+                    op["names"] = _sl_set_names(ia, mo)
+                    op["values"] = _sl_set_values(by_op[o], mo)
+                elif code == nt.OT_SWITCH:
+                    op["names"] = _sl_switch_names(ia, lowering.models, mo)
+                ops.append(op)
+                match code:
+                    case nt.OT_INTEGRATE:
+                        pending += [float(t) for t in da[1 : 1 + ia[0]]]
+                    case nt.OT_RESTART | nt.OT_DISCARD:
+                        pending = []
+                    case nt.OT_STEADY:
+                        msg = "steady states aren't in the scenario vectors"
+                        raise ValueError(msg)
+                    case nt.OT_EMIT_STATE if record:
+                        name = by_op[o].scenario
+                        outputs.append({"op": o, "scenario": name, "times": [offset]})
+                        seen.add(name)
+                    case nt.OT_EMIT:
+                        emit = by_op[o]
+                        times = list(emit.keep) if emit.keep is not None else pending
+                        times = [float(t) + offset for t in times]
+                        if not emit.first and emit.scenario in seen:
+                            times = times[1:]
+                        if record:
+                            outputs.append(
+                                {"op": o, "scenario": emit.scenario, "times": times}
+                            )
+                            seen.add(emit.scenario)
+                        offset += float(da[0])
+                        pending = []
+            offsets[k] = offset
+            nodes.append(
+                {
+                    "scenario": info.tree.scenario.name,
+                    "parent": parent,
+                    "model": defs[w.node_model[k]],
+                    "flags": int(w.flags[k]),
+                    "ops": ops,
+                    "outputs": outputs,
+                }
+            )
+        return nodes
+
+
+SL_KINDS = {0: "set", 1: "restart", 2: "integrate", 3: "steady", 4: "push", 5: "pop",
+            6: "emit", 7: "emit_state", 8: "discard", 9: "switch"}  # fmt: skip
+
+
+def _sl_rows(a: Any) -> list[list[float]]:
+    import numpy as np  # noqa: PLC0415
+
+    return [
+        [float(v) for v in row] for row in np.atleast_2d(np.asarray(a, dtype=float))
+    ]
+
+
+def _sl_set_names(ia: list[int], mo: Any) -> dict[str, list[str]]:
+    """op_tree.h's SET iargs by name: pre-function targets, constants, post targets."""
+    par, var = mo.low.par_names, mo.var_names
+    out: dict[str, list[str]] = {}
+    at = 2
+    for key, names in (
+        ("pre_parameters", par),
+        ("pre_variables", var),
+        ("parameters", par),
+        ("variables", var),
+        ("post_parameters", par),
+        ("post_variables", var),
+    ):
+        n = ia[at]
+        if n:
+            out[key] = [names[i] for i in ia[at + 1 : at + 1 + n]]
+        at += 1 + n
+    return out
+
+
+def _sl_set_values(op: Any, mo: Any) -> dict[str, dict[str, Any]]:
+    """The `SetValues` a SET lowers (numbers or mxl-schemas expressions), by name."""
+    return {
+        kind: {mo.ids.name(k): v for k, v in table.items()}
+        for kind, table in (("parameters", op.parameters), ("variables", op.variables))
+        if table
+    }
+
+
+def _sl_switch_names(ia: list[int], models: list[Any], source: Any) -> dict[str, Any]:
+    """A SWITCH's gather: each target name with the source name it comes from (None: added)."""
+    target = models[ia[0]]
+    n_y = len(target.var_names)
+    src_x, src_p = ia[1 : 1 + n_y], ia[1 + n_y :]
+    return {
+        "variables": {
+            k: None if i < 0 else source.var_names[i]
+            for k, i in zip(target.var_names, src_x, strict=True)
+        },
+        "parameters": {
+            k: None if i < 0 else source.low.par_names[i]
+            for k, i in zip(target.low.par_names, src_p, strict=True)
+        },
+    }
+
+
+def _sl_scenarios(raw: dict[str, Any]) -> Any:
+    from mxlpy.analysis._spec import from_dict  # noqa: PLC0415
+
+    [a] = from_dict(
+        {"kind": "analysis", "analyses": [{"id": "vector", "scenarios": raw}]}
+    )
+    return a.scenarios
+
+
+def _sl_values(base: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """`analysis.execute`'s C call of every scenario (values): one wire."""
+    from mxlpy.analysis import _ops  # noqa: PLC0415
+    from mxlpy.analysis._switch_times import bind_durations  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    m = _sl_model(base)
+    scenarios = _sl_scenarios(raw)
+    writer = _SlWriter(base)
+    executor = _ops.Executor(m, lambda _: Native)
+    with _SlCapture() as cap:
+        out = executor.execute(_ops.lower(bind_durations(scenarios, m)), set(scenarios))
+    [c] = cap.calls
+    call = writer.call(cap.lowering_of(c["wire"]), roots=c["roots"], n_wrt=0, theta=[])
+    # the outputs are the frames Executor.execute returns (all rows, shifted times)
+    got: dict[str, list[float]] = {}
+    for node in call["nodes"]:
+        for o in node["outputs"]:
+            got.setdefault(o["scenario"], []).extend(o["times"])
+    for name, df in out.items():
+        assert df is not None  # noqa: S101
+        want = [float(t) for t in df.index]
+        if got[name] != want:
+            msg = f"{name}: outputs {got[name]} != Executor.execute's {want}"
+            raise AssertionError(msg)
+    return {"definitions": writer.definitions, "calls": [call]}
+
+
+def _sl_forward(
+    base: str, raw: dict[str, Any], run: str, wrt: list[str]
+) -> dict[str, Any]:
+    """`_conditions.sensitivities` of scenario `run`: one C call per node of its chain."""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    m = _sl_model(base)
+    scenarios = _sl_scenarios(raw)
+    writer = _SlWriter(base)
+    with _SlCapture() as cap:
+        res = _conditions.sensitivities(
+            m, scenarios[run], None, wrt, SimpleNamespace(integrator=Native)
+        )
+    res.unwrap_or_err()
+    calls = []
+    for c in cap.calls:
+        low = cap.lowering_of(c["wire"])
+        sens = c["sens"]
+        calls.append(
+            writer.call(
+                low,
+                roots=c["roots"],
+                n_wrt=sens[0].n_wrt,
+                theta=list(wrt),
+                root_p=c["root_p"],
+                root_sens=c["root_sens"],
+                directions=[
+                    [mo.low.par_names[i] for i in s.dir_par]
+                    for mo, s in zip(low.models, sens, strict=True)
+                ],
+                from_call=len(calls) - 1 if calls else None,
+            )
+        )
+    if len(calls) != len(scenarios[run].chain()):
+        msg = (
+            f"{run}: {len(calls)} C calls for a chain of {len(scenarios[run].chain())}"
+        )
+        raise AssertionError(msg)
+    return {"definitions": writer.definitions, "calls": calls}
+
+
+def _sl_adjoint(base: str, raw: dict[str, Any], wrt: list[str]) -> dict[str, Any]:
+    """`scenario_pullback`'s taped C call of every scenario (discrete adjoint)."""
+    import numpy as np  # noqa: PLC0415
+
+    from mxlpy.adjoint_sensitivities import scenario_pullback  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    m = _sl_model(base)
+    scenarios = _sl_scenarios(raw)
+    writer = _SlWriter(base)
+    pb = scenario_pullback(
+        m,
+        scenarios,
+        dict.fromkeys(scenarios),
+        wrt,
+        integrator=Native,
+        method="discrete_adjoint",
+    ).unwrap_or_err()
+    tree = pb._native  # noqa: SLF001
+    if tree is None:
+        msg = "the adjoint didn't run in C"
+        raise AssertionError(msg)
+    n_wrt = len(tree.roots) * len(tree.names)
+    seeds = np.asarray(tree._root_seeds()).reshape(-1)  # noqa: SLF001
+    root_sens = []
+    at = 0
+    for r in tree.roots:
+        n_p = len(tree.models[r.model].low.par_names)
+        root_sens.append((None, seeds[at : at + n_wrt * n_p].reshape(n_wrt, n_p)))
+        at += n_wrt * n_p
+    call = writer.call(
+        tree.lowering,
+        roots=[r.start for r in tree.roots],
+        n_wrt=n_wrt,
+        theta=[f"{b}:{k}" for b in range(len(tree.roots)) for k in tree.names],
+        root_p=tree._root_p(),  # noqa: SLF001
+        root_sens=root_sens,
+        taped=True,
+    )
+    return {"definitions": writer.definitions, "calls": [call]}
+
+
+def _sl_vector(
+    name: str,
+    description: str,
+    base: str,
+    raw: dict[str, Any],
+    mode: str,
+    *,
+    wrt: list[str] = (),  # type: ignore[assignment]
+    run: str | None = None,
+) -> dict[str, Any]:
+    from mxlpy.analysis._native_tree import solver_settings  # noqa: PLC0415
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    settings = solver_settings(Native)
+    match mode:
+        case "values":
+            got = _sl_values(base, raw)
+        case "forward":
+            assert run is not None  # noqa: S101
+            got = _sl_forward(base, raw, run, list(wrt))
+        case _:
+            got = _sl_adjoint(base, raw, list(wrt))
+    return {
+        "name": name,
+        "description": description,
+        "mode": mode,
+        "rtol": SL_RTOL,
+        "solver": {
+            "solver": settings.solver,
+            "rtol": settings.rtol,
+            "atol": settings.atol,
+        },
+        "definitions": got["definitions"],
+        "scenarios": raw,
+        "run": run,
+        "wrt": list(wrt),
+        "expected": {"calls": got["calls"]},
+    }
+
+
+def _tc(*t: float) -> dict[str, Any]:
+    return {"kind": "timeCourse", "tEval": list(t)}
+
+
+def _param(k: str) -> dict[str, Any]:
+    return {"type": "Name", "value": f"param.{k}"}
+
+
+def _times(factor: float, k: str) -> dict[str, Any]:
+    return {"type": "Mul", "children": [{"type": "Num", "value": factor}, _param(k)]}
+
+
+SL_STAGES = {
+    "chain": {
+        "parameters": {"k": 0.6},
+        "stages": [
+            {"simulate": _tc(0.0, 0.5, 1.0)},
+            {"edits": [{"clampVariable": "y", "to": 0.5}], "simulate": _tc(0.0, 1.0)},
+            {
+                "edits": [{"addParameter": "m", "value": 3.0}],
+                "simulate": _tc(0.0, 0.5, 2.0),
+            },
+        ],
+    }
+}
+
+
+def _sl_stages(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_stages_{mode}",
+        "A stage chain on a model whose right-hand side reads time: each stage a SWITCH,"
+        " RESTART (its own clock from 0), its run and EMIT shifting the output times by"
+        " its end. The second stage clamps y (drops a variable, adds a parameter), the"
+        " third adds the variable back and the parameter m. Every stage is recorded; a"
+        " later stage's first row (on the earlier stage's end) is dropped.",
+        "forced_isomer",
+        SL_STAGES,
+        mode,
+        wrt=["k", "r"] if mode != "values" else [],
+        run="chain" if mode == "forward" else None,
+    )
+
+
+def _sl_parameters() -> dict[str, Any]:
+    return _sl_vector(
+        "scenario_parameters_forward",
+        "Parameter-only edits: the root's `parameters` / `initial` (a number and an"
+        " expression) run on the host (the root's start, its S and dp/dθ seeds); a"
+        " stage chain without structure edits lowers no SWITCH.",
+        "forced_isomer",
+        {
+            "edited": {
+                "parameters": {"k": 0.6, "r": _times(2.0, "k")},
+                "initial": {"x": 3.0},
+                "stages": [
+                    {"simulate": _tc(0.0, 1.0)},
+                    {"simulate": _tc(0.0, 0.5, 1.0)},
+                ],
+            }
+        },
+        "forward",
+        wrt=["k", "a"],
+        run="edited",
+    )
+
+
+SL_FROM = {
+    "parent": {"parameters": {"k": 0.6}, "simulate": _tc(0.0, 0.5, 1.5)},
+    "child": {
+        "from": "parent",
+        "parameters": {"a": 0.8, "r": _times(2.0, "r")},
+        "initial": {"y": 1.0},
+        "simulate": _tc(0.0, 1.0, 2.0),
+    },
+}
+
+
+def _sl_from(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_from_{mode}",
+        "A `from` child (a parameter set, an expression, a bolus): its node continues"
+        " the parent's (values: one call, the child a child node starting at the parent's"
+        " end offset; forward: one call per node of the chain, the parent's unrecorded).",
+        "forced_isomer",
+        SL_FROM,
+        mode,
+        wrt=["k", "a"] if mode == "forward" else [],
+        run="child" if mode == "forward" else None,
+    )
+
+
+def _sl_pre() -> dict[str, Any]:
+    return _sl_vector(
+        "scenario_pre_values",
+        "A `pre` run: PUSH, its `set`, RESTART, the run, DISCARD, POP before the recorded"
+        " run; it doesn't move the output offset.",
+        "forced_isomer",
+        {
+            "acclimated": {
+                "parameters": {"k": 0.6},
+                "pre": [{"kind": "timeCourse", "tEval": [0.0, 3.0], "set": {"a": 0.0}}],
+                "simulate": _tc(0.0, 1.0, 2.0),
+            }
+        },
+        "values",
+    )
+
+
+SL_DURATION = {
+    "pulse": {
+        "simulate": {
+            "kind": "protocol",
+            "steps": [
+                {"duration": _times(2.0, "k"), "set": {"u": 1.0}},
+                {"duration": 1.0, "set": {"u": 0.0}},
+            ],
+            "tEval": [0.0, 0.5, 1.5, 2.0],
+        }
+    }
+}
+
+
+def _sl_duration(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_duration_{mode}",
+        "An expression step duration τ = 2 k (= 1 at k = 0.5): the first INTEGRATE's end"
+        " and the second's start and end move, rows dτ / dθ in the op's `tau`.",
+        "inflow",
+        SL_DURATION,
+        mode,
+        wrt=["k", "u"],
+        run="pulse" if mode == "forward" else None,
+    )
+
+
+SCENARIO_LOWERING = [
+    lambda: _sl_stages("values"),
+    lambda: _sl_stages("forward"),
+    lambda: _sl_stages("adjoint"),
+    _sl_parameters,
+    lambda: _sl_from("values"),
+    lambda: _sl_from("forward"),
+    _sl_pre,
+    lambda: _sl_duration("forward"),
+    lambda: _sl_duration("adjoint"),
+]
+
+
 def main() -> None:
     """Write every vector into OUT_DIR."""
     default = Path(__file__).resolve().parents[3] / "misc/mxl-solvers/tests/conformance"
@@ -2001,9 +2653,15 @@ def main() -> None:
     for make in FITS:
         v = make()
         (out / "fit" / f"{v['name']}.json").write_text(json.dumps(v, indent=1) + "\n")
+    (out / "scenario_lowering").mkdir(exist_ok=True)
+    for make in SCENARIO_LOWERING:
+        v = make()
+        (out / "scenario_lowering" / f"{v['name']}.json").write_text(
+            json.dumps(v, indent=1) + "\n"
+        )
     print(  # noqa: T201
         f"wrote {len(VECTORS)} + {len(LOWERING)} + {len(ADJOINTS)} + {len(FITS)}"
-        f" vectors to {out}"
+        f" + {len(SCENARIO_LOWERING)} vectors to {out}"
     )
 
 

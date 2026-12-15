@@ -1,0 +1,210 @@
+{
+ "name": "scenario_pre_values",
+ "description": "A `pre` run: PUSH, its `set`, RESTART, the run, DISCARD, POP before the recorded run; it doesn't move the output offset.",
+ "mode": "values",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "a * time - (k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "a": 0.4
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "acclimated": {
+   "parameters": {
+    "k": 0.6
+   },
+   "pre": [
+    {
+     "kind": "timeCourse",
+     "tEval": [
+      0.0,
+      3.0
+     ],
+     "set": {
+      "a": 0.0
+     }
+    }
+   ],
+   "simulate": {
+    "kind": "timeCourse",
+    "tEval": [
+     0.0,
+     1.0,
+     2.0
+    ]
+   }
+  }
+ },
+ "run": null,
+ "wrt": [],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 0,
+    "theta": [],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       0.0,
+       4.0
+      ],
+      "p": [
+       0.25,
+       0.6,
+       0.4
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "acclimated",
+      "parent": -1,
+      "model": 0,
+      "flags": 1,
+      "ops": [
+       {
+        "kind": "push",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "set",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         -1,
+         -1,
+         0,
+         0,
+         1,
+         2,
+         0,
+         0,
+         0
+        ],
+        "dargs": [
+         0.0
+        ],
+        "names": {
+         "parameters": [
+          "a"
+         ]
+        },
+        "values": {
+         "parameters": {
+          "a": 0.0
+         }
+        }
+       },
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         2
+        ],
+        "dargs": [
+         3.0,
+         0.0,
+         3.0
+        ]
+       },
+       {
+        "kind": "discard",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "pop",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         2.0,
+         0.0,
+         1.0,
+         2.0
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         2.0
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 8,
+        "scenario": "acclimated",
+        "times": [
+         0.0,
+         1.0,
+         2.0
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}
