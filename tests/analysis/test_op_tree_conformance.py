@@ -21,7 +21,7 @@ import json
 import sys
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -42,6 +42,9 @@ from mxlpy.integrators._native.compiled import (
     shared_plain,
 )
 from mxlpy.integrators.int_native import Native
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 VENDOR = Path(__file__).parent / "vendor"
 VECTORS = sorted((VENDOR / "conformance").glob("*.json"))
@@ -1344,3 +1347,66 @@ def test_condition_from_child_reads_its_own_clock() -> None:
 
 def _tc(*t: float) -> dict[str, Any]:
     return {"kind": "timeCourse", "tEval": list(t)}
+
+
+def _execute_and_simulate(
+    raw: dict[str, Any], name: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """`analysis.execute`'s frame of scenario `name` and `_conditions.simulate`'s."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": raw}]}
+    )
+    want = analysis.execute(
+        _forced_isomer(), a, integrator=partial(Native, rtol=1e-10, atol=1e-10)
+    ).scenarios[name]
+    assert want is not None
+    sim = _conditions.simulate(
+        _forced_isomer(), a.scenarios[name], None, _stage_runner()
+    )
+    return want, sim.unwrap_or_err().get_combined()
+
+
+def test_condition_of_stages_has_a_later_stage_s_columns() -> None:
+    """A column only a later stage computes is in `simulate`'s frame, as in `analysis.execute`."""
+    raw = {
+        "chain": {
+            "stages": [
+                {
+                    "edits": [{"clampVariable": "y", "to": 0.5}],
+                    "simulate": _tc(0.0, 1.0),
+                },
+                {"simulate": _tc(0.0, 0.5, 1.0)},
+            ]
+        }
+    }
+    want, got = _execute_and_simulate(raw, "chain")
+    assert "y" in want.columns
+    assert list(got.columns) == list(want.columns)
+    np.testing.assert_array_equal(got.index, [0.0, 1.0, 1.5, 2.0])
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    np.testing.assert_allclose(got.fillna(0), want.fillna(0), rtol=1e-6, atol=1e-9)
+    assert np.isnan(got.loc[1.0, "y"])
+    assert np.isfinite(got.loc[2.0, "y"])
+
+
+def test_condition_of_a_protocol_keeps_only_its_output_times() -> None:
+    """A protocol with `tEval` returns its rows only, not its steps' ends (`Emit.keep`)."""
+    protocol = {
+        "kind": "protocol",
+        "tEval": [0.0, 0.3, 1.0],
+        "steps": [
+            {"duration": 0.5, "set": {"a": 0.4}},
+            {"duration": 0.5, "set": {"a": 0.8}},
+        ],
+    }
+    for raw in (
+        {"run": {"simulate": protocol}},
+        {"run": {"stages": [{"simulate": _tc(0.0, 1.0)}, {"simulate": protocol}]}},
+    ):
+        want, got = _execute_and_simulate(raw, "run")
+        assert 0.5 not in got.index
+        assert list(got.columns) == list(want.columns)
+        np.testing.assert_array_equal(got.index, want.index)
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-9)

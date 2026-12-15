@@ -26,7 +26,7 @@ import math
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
@@ -49,6 +49,7 @@ from mxlpy.analysis._switch_times import bind_durations, duration_number
 from mxlpy.forward_sensitivities._core import (
     ForwardSensitivities,
     _output_names,
+    _select_times,
     _setup,
 )
 from mxlpy.integrators import DefaultIntegrator
@@ -57,6 +58,8 @@ from mxlpy.types import Result
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
+
+    from numpy.typing import NDArray
 
     from mxlpy.analysis._ops import Checkpoint, DerivativeCarrier, DerivativeMode, Op
     from mxlpy.analysis._spec import Value
@@ -495,24 +498,48 @@ def _execute_on_executor(
 
 @dataclass
 class _EveryRun(NoDerivatives):
-    """`NoDerivatives` keeping every recorded run (each stage of a chain), in order."""
+    """`NoDerivatives` keeping every recorded run (each stage of a chain), in order.
 
-    runs: list[tuple[Simulation, float]] = field(default_factory=list, repr=False)
+    Each with its output offset and the times it keeps (`Emit.keep`).
+    """
+
+    runs: list[tuple[Simulation, float, tuple[float, ...] | None]] = field(
+        default_factory=list, repr=False
+    )
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
-        """Keep the run's `Simulation` and its output offset."""
+        """Keep the run's `Simulation`, its output offset and kept times."""
         super().emit(cp, op)
         if self.recording:
             assert self.result is not None  # noqa: S101
-            self.runs.append(self.result)
+            self.runs.append((*self.result, op.keep))
 
 
-def _on_output_clock(sim: Simulation, offset: float, *, steady: bool) -> Simulation:
-    """One run's `Simulation` on the output clock, on its own model copy.
+def _kept(
+    variables: list[pd.DataFrame], keep: tuple[float, ...] | None
+) -> list[NDArray[np.bool_]]:
+    """Per segment, the rows a run keeps (all, without `keep`), as `Executor._output`.
+
+    A kept time recorded twice (a step's end and the next step's start)
+    keeps its first row, the step's end.
+    """
+    time = np.concatenate([v.index.to_numpy(dtype=float) for v in variables])
+    mask = np.ones(len(time), dtype=bool)
+    if keep is not None:
+        mask &= ~pd.Index(time).duplicated(keep="first")
+        mask &= _select_times(time, np.asarray(keep, dtype=float))
+    return np.split(mask, np.cumsum([len(v) for v in variables])[:-1])
+
+
+def _on_output_clock(
+    sim: Simulation, offset: float, keep: tuple[float, ...] | None, *, steady: bool
+) -> Simulation:
+    """One run's `Simulation` at its kept times on the output clock, on its own model copy.
 
     Its outputs are computed on the run's own clock (from 0, as the run
-    integrated; they may read time) and then shifted with its variables. On a
-    copy, as computing them sets each segment's parameters in the model, which
+    integrated; they may read time), then the rows it keeps (`keep`, as
+    `Executor._output`) selected and shifted with its variables. On a copy,
+    as computing them sets each segment's parameters in the model, which
     mustn't be the fit's working model.
     """
     own = Simulation(
@@ -522,74 +549,126 @@ def _on_output_clock(sim: Simulation, offset: float, *, steady: bool) -> Simulat
         args_fn=sim.args_fn,
     )
     args = own._compute_args()  # noqa: SLF001
+    masks = (
+        [np.ones(len(v), dtype=bool) for v in own.raw_variables]
+        if steady
+        else _kept(own.raw_variables, keep)
+    )
 
-    def shifted(df: pd.DataFrame) -> pd.DataFrame:
-        df = df.copy()
+    def shifted(df: pd.DataFrame, mask: NDArray[np.bool_]) -> pd.DataFrame:
+        df = df.loc[mask].copy()
         if steady:
             df.index = pd.Index([0.0] * len(df), dtype=float)
         df.index = df.index + offset
         return df
 
+    rows = [
+        (shifted(v, m), shifted(a, m), p)
+        for v, a, p, m in zip(
+            own.raw_variables, args, own.raw_parameters, masks, strict=True
+        )
+        if m.any()
+    ]
     return Simulation(
         model=own.model,
-        raw_variables=[shifted(df) for df in own.raw_variables],
-        raw_parameters=own.raw_parameters,
-        raw_args=[shifted(df) for df in args],
+        raw_variables=[v for v, _, _ in rows],
+        raw_parameters=[p for _, _, p in rows],
+        raw_args=[a for _, a, _ in rows],
         args_fn=sim.args_fn,
     )
 
 
-def _computed_names(model: Any) -> set[str]:
-    """The columns `model` computes that aren't parameters."""
-    return set(
-        model.get_arg_names(
-            include_time=False,
-            include_variables=True,
-            include_parameters=False,
-            include_derived_parameters=False,
-            include_derived_variables=True,
-            include_reactions=True,
-            include_surrogate_variables=True,
-            include_surrogate_fluxes=True,
-            include_readouts=True,
-            include_terms=True,
+@dataclass(kw_only=True, slots=True)
+class _StageChain(Simulation):
+    """A chain's stages as one `Simulation`, each segment with its stage's model.
+
+    Stages may differ in structure (edits), so each segment's columns are
+    those its own stage's model computes, and the concatenated results have
+    the union of them, NaN where a stage doesn't compute a column as such
+    (e.g. a variable it clamps to a parameter) — as `analysis.execute`
+    concatenates the stages' frames. `model` is the first stage's.
+    """
+
+    segment_models: list[Any] = field(default_factory=list, repr=False)
+
+    def _select_data(
+        self,
+        dependent: list[pd.DataFrame],
+        *,
+        include_variables: bool = False,
+        include_parameters: bool = False,
+        include_derived_parameters: bool = False,
+        include_derived_variables: bool = False,
+        include_reactions: bool = False,
+        include_surrogate_variables: bool = False,
+        include_surrogate_fluxes: bool = False,
+        include_readouts: bool = False,
+        include_terms: bool = False,
+    ) -> list[pd.DataFrame]:
+        return [
+            i.loc[
+                :,
+                m.get_arg_names(
+                    include_time=False,
+                    include_variables=include_variables,
+                    include_parameters=include_parameters,
+                    include_derived_parameters=include_derived_parameters,
+                    include_derived_variables=include_derived_variables,
+                    include_reactions=include_reactions,
+                    include_surrogate_variables=include_surrogate_variables,
+                    include_surrogate_fluxes=include_surrogate_fluxes,
+                    include_readouts=include_readouts,
+                    include_terms=include_terms,
+                ),
+            ]
+            for i, m in zip(dependent, self.segment_models, strict=True)
+        ]
+
+    def get_combined(self, *, include_terms: bool = False) -> pd.DataFrame:
+        """Each segment's variables and fluxes (and terms), concatenated."""
+        parts = [
+            self.get_variables(concatenated=False),
+            self.get_fluxes(concatenated=False),
+        ]
+        if include_terms and self.model.get_term_names():
+            parts.append(
+                cast(
+                    list[pd.DataFrame], self.get_term_contributions(concatenated=False)
+                )
+            )
+        return pd.concat(
+            [pd.concat(segment, axis=1) for segment in zip(*parts, strict=True)]
         )
-    )
 
 
 def _stage_chain(runs: list[Simulation]) -> Simulation:
     """A chain's stages as one `Simulation`, as `analysis.execute` concatenates them.
 
     A later stage's first row (at the earlier stage's end) is dropped: the
-    earlier stage's end row wins. Stages may differ in structure (edits): the
-    model is the first stage's, so are the columns; a column a stage doesn't
-    compute as such (e.g. a variable it clamps to a parameter) is NaN there.
+    earlier stage's end row wins. Columns are those of `_StageChain`.
     """
     if len(runs) == 1:
         return runs[0]
-    outputs = _computed_names(runs[0].model)
     variables: list[pd.DataFrame] = []
     args: list[pd.DataFrame] = []
     parameters: list[dict[str, float]] = []
+    models: list[Any] = []
     for i, run in enumerate(runs):
-        missing = sorted(outputs - _computed_names(run.model))
         for j, (v, a, p) in enumerate(
             zip(run.raw_variables, run.raw_args, run.raw_parameters, strict=True)
         ):
             first = 1 if i > 0 and j == 0 else 0
             if len(v) > first:
                 variables.append(v.iloc[first:])
-                args.append(
-                    a.iloc[first:].drop(columns=[k for k in missing if k in a.columns])
-                )
+                args.append(a.iloc[first:])
                 parameters.append(p)
-    var_names = list(dict.fromkeys(k for v in variables for k in v.columns))
-    arg_names = list(dict.fromkeys(k for a in args for k in a.columns))
-    return Simulation(
+                models.append(run.model)
+    return _StageChain(
         model=runs[0].model,
-        raw_variables=[v.reindex(columns=var_names) for v in variables],
+        raw_variables=variables,
         raw_parameters=parameters,
-        raw_args=[a.reindex(columns=arg_names) for a in args],
+        raw_args=args,
+        segment_models=models,
     )
 
 
@@ -696,8 +775,8 @@ def simulate(
     return Result(
         _stage_chain(
             [
-                _on_output_clock(sim, offset, steady=steady)
-                for sim, offset in carrier.runs
+                _on_output_clock(sim, offset, keep, steady=steady)
+                for sim, offset, keep in carrier.runs
             ]
         )
     )

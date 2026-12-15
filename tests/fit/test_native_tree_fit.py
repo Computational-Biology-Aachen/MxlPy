@@ -426,7 +426,7 @@ def test_relative_noise_is_a_host_experiment_with_two_blocks(
     got = _fit(conditions, NATIVE, loss_fn=loss)
     [tree] = spy.fits
     [host] = tree.hosts
-    assert host.rows == 2 * 5 * 2  # 5 times x 2 columns, two blocks each
+    assert host.rows == 4 * 2 * 2  # 4 times x 2 columns, two blocks each
     want = _fit(conditions, SCIPY, loss_fn=loss)
     for k in sc.TRUE:
         assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
