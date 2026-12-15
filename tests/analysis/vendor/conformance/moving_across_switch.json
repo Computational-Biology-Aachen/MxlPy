@@ -1,0 +1,304 @@
+{
+ "name": "moving_across_switch",
+ "description": "A run of duration \u03c4 = 2 k, then a SWITCH (isomer adds y; n_y changes) and a run on its own clock whose output offset moves by \u03c4: its start and end carry d\u03c4, the shift before it uses the post-switch model's f.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k"
+ ],
+ "directions": [
+  "k"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "isomer",
+     "src_x": [
+      -1,
+      0
+     ],
+     "src_p": [
+      -1,
+      0,
+      1
+     ],
+     "defaults": [
+      0.0,
+      0.25
+     ],
+     "default_rows": [
+      [
+       0.0
+      ],
+      [
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      0.5,
+      1.0
+     ],
+     "tau": {
+      "start": {
+       "k": 2.0
+      },
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k"
+   ]
+  },
+  "isomer": {
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "-(k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "x0": 2.0
+    },
+    "fns": {
+     "r_from_k": {
+      "r": "k / 2"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "k"
+   ]
+  }
+ },
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 1.5576015661428098
+    },
+    "S": {
+     "k": {
+      "x": -0.7788007830714049
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "y": 0.0,
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "y": -1.2130613194252668,
+      "x": -1.213061319425267
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "y": 0.2528915200455,
+     "x": 0.9601697993797669
+    },
+    "S": {
+     "k": {
+      "y": -0.8930047196320112,
+      "x": -1.5331179192185227
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "y": 0.4267011504699245,
+     "x": 0.7863601689553423
+    },
+    "S": {
+     "k": {
+      "y": -0.759938065200026,
+      "x": -1.6661845736505079
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

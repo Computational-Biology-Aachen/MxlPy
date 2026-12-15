@@ -50,8 +50,10 @@ tests/analysis/test_op_tree_forward.py:
 |                    | `initialise` below a root; checkpoint names the compiled     |
 |                    | model doesn't have (several roots of a refused call are      |
 |                    | retried one call each)                                       |
-| `forward_eligible` | a moving step boundary (expression durations, Phase 3b), or  |
-|                    | one before the node                                          |
+| `run_forward`      | a moving step boundary whose row isn't a constant before the |
+|                    | call (`duration_gradient`): a duration over the state, over  |
+|                    | a parameter the node sets after its leading ops, or read     |
+|                    | after an `Edit`                                              |
 | `forward_eligible` | after the node's leading `Edit` / `SetValues`: `initialise`, |
 |                    | a run continuing the parent's clock, unbalanced `Push` / `Pop`|
 | `run_forward`      | a later `SetValues` of a parameter an initial assignment     |
@@ -77,7 +79,7 @@ import numpy as np
 import pandas as pd
 import sympy
 
-from mxlpy.analysis._model import Ids
+from mxlpy.analysis._model import Ids, value_gradient
 from mxlpy.analysis._ops import (
     Checkpoint,
     Discard,
@@ -297,15 +299,23 @@ class Wire:
     op_darg: list[int] = field(default_factory=list)
     iargs: list[int] = field(default_factory=list)
     dargs: list[float] = field(default_factory=list)
+    # -1, or an INTEGRATE's moving step boundary rows: offset into dargs
+    op_tau: list[int] = field(default_factory=list)
 
     def op(self, code: int, iargs: list[int] = (), dargs: list[float] = ()) -> int:  # type: ignore[assignment]
         """Append an op; its index."""
         self.op_code.append(code)
         self.op_iarg.append(len(self.iargs))
         self.op_darg.append(len(self.dargs))
+        self.op_tau.append(-1)
         self.iargs += list(iargs)
         self.dargs += [float(d) for d in dargs]
         return len(self.op_code) - 1
+
+    def set_tau(self, o: int, start: np.ndarray, end: np.ndarray) -> None:
+        """Op o's moving boundary: dτ_start / dθ, dτ_end / dθ (op_tree.h `op_tau`)."""
+        self.op_tau[o] = len(self.dargs)
+        self.dargs += [float(d) for d in (*start, *end)]
 
     def models_of(self) -> tuple[list[int], list[int]]:
         """The model at each op (a SWITCH: the one it leaves) and at each node's end.
@@ -406,6 +416,32 @@ class _NodeInfo:
     set_names: set[str] = field(default_factory=set)
     # why C refuses one of its SWITCHes (rows pending, a Push open), if it does
     bad_switch: str | None = None
+    # parameters any of its `SetValues` sets (`pre` runs included)
+    set_any: set[str] = field(default_factory=set)
+    # moving step boundaries (`Lowering.fill_tau`): per IntegrateTo, and the
+    # output-time offset's terms at the node's end (its children start there)
+    taus: list[_Tau] = field(default_factory=list)
+    origin_end: list[tuple[Value, int]] = field(default_factory=list)
+    # op index -> d (the run's clock at its end) / dθ of a moving end (`_replay`)
+    clock_rows: dict[int, np.ndarray | None] = field(default_factory=dict)
+
+
+@dataclass
+class _Tau:
+    """The terms of one IntegrateTo's moving boundaries, before `fill_tau`.
+
+    Each term is a duration expression (`IntegrateTo.start` / `end`) with the
+    model it is read in; `start` / `end` are on the output clock (the
+    node's output-offset terms first, as `ForwardCarrier._in_output_time`),
+    `local_end` on the run's clock. `seeded`: outside `pre` runs, so the
+    output offset the node starts with (`ForwardCarrier._origin`) adds too.
+    """
+
+    o: int
+    start: list[tuple[Value, int]]
+    end: list[tuple[Value, int]]
+    local_end: list[tuple[Value, int]]
+    seeded: bool
 
 
 class Lowering:
@@ -544,12 +580,16 @@ class Lowering:
         *,
         record: bool,
         grids: Mapping[int, list[float]] | None = None,
+        origin: list[tuple[Value, int]] | None = None,
     ) -> _NodeInfo:
         """Append a node with `ops`, starting in `model` (its parent's end model).
 
         `grids` (fit): the times each `IntegrateTo` (by index in `ops`)
         records, else its end. A SWITCH needs no rows pending and no `Push`
-        open (else C refuses the tree, `info.bad_switch`).
+        open (else C refuses the tree, `info.bad_switch`). `origin`: the
+        output-offset terms the node starts with (its parent's
+        `info.origin_end`). Forward and adjoint nodes collect their moving
+        step boundaries' terms (`info.taus`); `fill_tau` makes them rows.
         """
         w = self.wire
         k = len(w.parent)
@@ -565,6 +605,10 @@ class Lowering:
         # C's fit init does: a discarded `pre` run's model doesn't count)
         run, pending, depth = 0, False, 0
         run_models: set[int] = set()
+        # the output offset's and the run clock's terms (`ForwardCarrier`'s
+        # `_origin` / `_clock`, as expressions)
+        offset_terms = list(origin or [])
+        clock_terms: list[tuple[Value, int]] = []
         for i, op in enumerate(ops):
             at = len(w.op_code)
             match op:
@@ -585,6 +629,9 @@ class Lowering:
                     raise NativeUnsupported(msg)
                 case SetValues():
                     self._set(op, current)
+                    info.set_any |= {
+                        self.models[current].ids.name(k) for k in op.parameters
+                    }
                     m = self.models[current].m
                     if (
                         self.mode in ("forward", "adjoint")
@@ -601,14 +648,30 @@ class Lowering:
                     t, first, simulated = 0.0, True, False
                     run, pending = 0, False
                     run_models = set()
-                case IntegrateTo(start=start, end=end) if self.mode != "values" and (
+                    clock_terms = []
+                case IntegrateTo(start=start, end=end) if self.mode == "fit" and (
                     start is not None or end is not None
                 ):
+                    # the C fit moves θ with every t_end fixed: a host experiment
                     msg = "a moving step boundary"
                     raise NativeUnsupported(msg)
-                case IntegrateTo():
+                case IntegrateTo(start=start, end=end):
                     grid = self._grid(op, i, t, first=first, grids=grids)
-                    w.op(OT_INTEGRATE, [len(grid)], [float(op.t_end), *grid])
+                    o = w.op(OT_INTEGRATE, [len(grid)], [float(op.t_end), *grid])
+                    if self.mode in ("forward", "adjoint"):
+                        own_start = [] if start is None else [(start, current)]
+                        own_end = [] if end is None else [(end, current)]
+                        base = offset_terms if depth == 0 else []
+                        info.taus.append(
+                            _Tau(
+                                o,
+                                [*base, *own_start],
+                                [*base, *own_end],
+                                own_end,
+                                seeded=depth == 0,
+                            )
+                        )
+                        clock_terms = own_end
                     t, first, simulated = float(op.t_end), False, True
                     run, pending = run + len(grid), True
                     run_models.add(current)
@@ -634,6 +697,9 @@ class Lowering:
                         msg = "an Emit without a simulation"
                         raise NativeUnsupported(msg)
                     shift = float(keep[-1]) if keep is not None else t
+                    if keep is None and depth == 0:
+                        # the output offset moves on by the run's end
+                        offset_terms = [*offset_terms, *clock_terms]
                     e = w.op(OT_EMIT, [], [shift])
                     info.emits[e] = op
                     info.shifts[e] = shift
@@ -658,8 +724,46 @@ class Lowering:
                 info.ops.append((at, op))
         w.op_count.append(len(w.op_code) - w.op_start[-1])
         info.end = current
+        info.origin_end = offset_terms
         self.nodes.append(info)
         return info
+
+    def fill_tau(
+        self,
+        row_of: Callable[[Value, int, _NodeInfo], np.ndarray],
+        n_wrt: int,
+        seed: np.ndarray | None = None,
+    ) -> None:
+        """The moving step boundaries' rows d τ / dθ into the wire (`op_tau`).
+
+        `row_of(expr, model, info)`: d (a duration expression read in
+        `model`) / dθ, the n_wrt directions of the call; it raises
+        `NativeUnsupported` for a row that isn't a constant known before the
+        call. `seed`: the output offset's row the nodes start with (outside
+        `pre` runs). Each IntegrateTo's S -= f dτ_start, S += f dτ_end is
+        `ForwardCarrier.integrate`'s; `info.clock_rows` its run-clock end.
+        """
+
+        def total(terms: list[tuple[Value, int]], info: _NodeInfo) -> np.ndarray | None:
+            rows = [row_of(e, k, info) for e, k in terms]
+            return np.sum(rows, axis=0) if rows else None
+
+        for info in self.nodes:
+            for tau in info.taus:
+                start = total(tau.start, info)
+                end = total(tau.end, info)
+                if tau.seeded and seed is not None:
+                    start = seed if start is None else start + seed
+                    end = seed if end is None else end + seed
+                info.clock_rows[tau.o] = total(tau.local_end, info)
+                if start is None and end is None:
+                    continue
+                zero = np.zeros(n_wrt)
+                self.wire.set_tau(
+                    tau.o,
+                    zero if start is None else start,
+                    zero if end is None else end,
+                )
 
     def _grid(
         self,
@@ -853,7 +957,7 @@ def _tree_args(wire: Wire, handles: list[int]) -> list[Any]:
         ("i", len(wire.op_code)),
         ("ints", wire.op_code),
         ("null", None),
-        ("null", None),
+        ("ints", wire.op_tau) if any(o >= 0 for o in wire.op_tau) else ("null", None),
         ("ints", wire.op_iarg),
         ("ints", wire.op_darg),
         ("i", len(wire.iargs)),
@@ -1511,15 +1615,13 @@ def forward_eligible(executor: Executor, node: TreeNode) -> str | None:
     A `Native` integrator (Radau, LSODA, CVODE BDF / Adams) without analytic
     or reused Jacobians, and after the node's leading `Edit` / `SetValues`
     (which run in Python, with the initial values' chain): no `initialise`,
-    no moving step boundary (`start` / `end` expressions, Phase 3b),
     balanced `Push` / `Pop`, and every run starting with `Restart`. Later
-    `Edit`s are SWITCHes in C.
+    `Edit`s are SWITCHes in C. Moving step boundaries (`start` / `end`
+    expressions, Phase 3b) are op_tau rows (`run_forward`).
     """
     carrier = executor.carrier
     if not isinstance(carrier, ForwardCarrier) or carrier.mode != "forward":
         return "the C executor carries values or forward sensitivities"
-    if carrier._clock is not None:  # noqa: SLF001
-        return "a moving step end before the node"
     try:
         settings = solver_settings(executor.integrator(node.scenario))
     except NativeUnsupported as e:
@@ -1531,10 +1633,6 @@ def forward_eligible(executor: Executor, node: TreeNode) -> str | None:
         match op:
             case SetValues(initialise=True):
                 return "initialise after the node's first op"
-            case IntegrateTo(start=start, end=end) if (
-                start is not None or end is not None
-            ):
-                return "a moving step boundary (expression duration)"
             case IntegrateTo() | ToSteadyState() if not restarted:
                 return "a run continuing the parent's clock"
             case Restart():
@@ -1719,6 +1817,12 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
                     executor._sync(m, start.parameters)  # noqa: SLF001
                     carrier.set_values(m, before, start, op)
         executor._sync(m, start.parameters)  # noqa: SLF001
+        # after the leading ops: their chain rows are the rows' constants
+        lowering.fill_tau(
+            _forward_tau_row(carrier, start, k0, m),
+            n_wrt,
+            carrier._origin,  # noqa: SLF001
+        )
         par_names = start_model.low.par_names
         p0 = values_of(m, par_names)
         s0 = carrier.s if carrier.s is not None else setup.s0
@@ -1752,6 +1856,59 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
         carrier._set_rows[name] = dp_end[:, names.index(name)].copy()  # noqa: SLF001
     carrier._t = clock  # noqa: SLF001
     return end
+
+
+def duration_gradient(
+    expr: Value,
+    cp: Checkpoint,
+    ids: Ids,
+    *,
+    model: int,
+    expected: int,
+    fixed: set[str],
+    known: set[str] | None = None,
+) -> dict[str, float]:
+    """D (a duration) / d parameters, if its τ row is a constant before the call.
+
+    The gate of `Lowering.fill_tau`'s rows (forward and adjoint): read in the
+    `expected` structure (the node's or root's start), at `cp`'s values, of
+    parameters none of `fixed` (set by the node or path) and all of `known`
+    (the call's directions). Else `NativeUnsupported`: the node runs in
+    Python, whose carriers evaluate the row at the op.
+    """
+    if model != expected:
+        msg = "a moving step boundary read after an Edit"
+        raise NativeUnsupported(msg)
+    dp, dx = value_gradient(expr, cp.parameters, cp.variables, ids)
+    if any(g != 0 for g in dx.values()):
+        msg = "a moving step boundary that depends on the state"
+        raise NativeUnsupported(msg)
+    if set_ := sorted(set(dp) & fixed):
+        msg = f"a moving step boundary over parameters the scenario sets {set_}"
+        raise NativeUnsupported(msg)
+    if known is not None and (unknown := sorted(set(dp) - known)):
+        msg = f"a moving step boundary over parameters without a direction {unknown}"
+        raise NativeUnsupported(msg)
+    return dp
+
+
+def _forward_tau_row(
+    carrier: ForwardCarrier, start: Checkpoint, k0: int, model: Any
+) -> Callable[[Value, int, _NodeInfo], np.ndarray]:
+    """`Lowering.fill_tau`'s rows: `ForwardCarrier._row` at the node's start.
+
+    Gated by `duration_gradient` (the node's sets after its leading ops): the
+    row is then the carrier's at that op, its chain rows unchanged until it.
+    """
+    names = carrier.setup.var_names
+    zero_s = np.zeros((len(names), len(carrier.wrt)))
+    ids = Ids.of(model)
+
+    def row_of(expr: Value, k: int, info: _NodeInfo) -> np.ndarray:
+        duration_gradient(expr, start, ids, model=k, expected=k0, fixed=info.set_any)
+        return carrier._row(expr, start, zero_s, ids)  # noqa: SLF001
+
+    return row_of
 
 
 def _carrier_state(carrier: ForwardCarrier) -> dict[str, Any]:
@@ -1823,6 +1980,8 @@ def _replay(
             case IntegrateTo() | ToSteadyState():
                 if isinstance(op, IntegrateTo):
                     t = float(op.t_end)
+                    # a moving end on the run's clock, for `emit`'s output offset
+                    carrier._clock = info.clock_rows.get(at)  # noqa: SLF001
                 if (got := by_op.get(at)) is None or not carrier.recording:
                     continue
                 k = int(rows.model[got[0]])

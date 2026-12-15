@@ -1,0 +1,182 @@
+{
+ "name": "moving_left_limit",
+ "description": "Rows exactly on a moving step boundary: the ending op's row is the left limit (recorded before its end shift), the next op's row at the same time the right limit (after its start shift). A finite difference is one-sided here.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k"
+ ],
+ "directions": [
+  "k"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "k": 2.0
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.5,
+     "grid": [
+      1.0,
+      1.5
+     ],
+     "tau": {
+      "start": {
+       "k": 2.0
+      },
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": 2.4261226388505337
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 0.4462603202968597
+    },
+    "S": {
+     "k": {
+      "x": 0.8925206405937192
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

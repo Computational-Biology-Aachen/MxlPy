@@ -413,8 +413,8 @@ def test_c_tree_adjoint_survives_a_later_taped_run() -> None:
     pd.testing.assert_series_equal(pb(cot).unwrap_or_err().gradient, first)
 
 
-def test_moving_boundaries_run_op_by_op() -> None:
-    """Expression durations aren't lowered to C's τ rows yet: the per-op path runs."""
+def test_moving_boundaries_run_in_c() -> None:
+    """Expression durations are C's τ rows (MxlPy #302; C vs per-op: test_switch_times)."""
     from mxlpy.adjoint_sensitivities._native_tree import (  # noqa: PLC0415
         adjoint_eligible,
     )
@@ -423,9 +423,7 @@ def test_moving_boundaries_run_op_by_op() -> None:
 
     node = TreeNode(Scenario(name="s"), [IntegrateTo(1.0, end=_name("kf"))])
     ex = Executor(_model(), lambda _: NATIVE)
-    assert (
-        adjoint_eligible(ex, [node]) == "a moving step boundary (expression duration)"
-    )
+    assert adjoint_eligible(ex, [node]) is None
 
 
 def test_c_tree_adjoint_recomputes_under_a_small_tape_limit() -> None:

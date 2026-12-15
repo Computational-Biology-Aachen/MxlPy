@@ -19,8 +19,8 @@ in-force parameter cotangents by name, as `_tree._tree_pullback` carries them.
 The per-op Python path (`_tree`) stays the reference and the fallback, for
 trees this module raises `NativeUnsupported` on: no `Native` integrator,
 events, `return_rhs`, models Native can't lower, moving step boundaries
-(expression durations: their τ rows aren't lowered yet), `initialise` below a
-root, a SET of a parameter an initial assignment reads, and any node failing
+whose τ rows aren't constants before the call (`_tau_row`), `initialise`
+below a root, a SET of a parameter an initial assignment reads, and any node failing
 in the taped forward (including a single op's tape over `max_tape_bytes`).
 
 Taped runs share one tape slot per solver library (op_tree_host.c keeps one
@@ -65,10 +65,10 @@ def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
 
     One `Native` integrator (Radau, LSODA, CVODE BDF / Adams) for every
     scenario, no events, no `return_rhs`, models Native lowers without arrays
-    or data in every structure, and no moving step boundary.
+    or data in every structure. Moving step boundaries are op_tau rows
+    (`_tau_row`).
     """
     from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
-    from mxlpy.analysis._ops import IntegrateTo  # noqa: PLC0415
 
     settings = set()
     stack = list(roots)
@@ -80,11 +80,6 @@ def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
             return str(e)
         if n.scenario.return_rhs:
             return "the scenario returns its right-hand side"
-        if any(
-            isinstance(op, IntegrateTo) and (op.start is not None or op.end is not None)
-            for op in n.ops
-        ):
-            return "a moving step boundary (expression duration)"
         stack += n.children
     if len(settings) != 1:
         return "the scenarios use different integrators"
@@ -603,14 +598,44 @@ def native_tree(
     )
     starts: list[_Root] = []
     reported_k: dict[int, str] = {}
+    # parameters set on the path to each node (its own ops included)
+    set_on_path: dict[int, set[str]] = {}
 
-    def add(node: TreeNode, ops: list[Any], parent: int, model_k: int) -> None:
-        info = lowering.node(node, ops, parent, model_k, record=True)
+    def add(
+        node: TreeNode,
+        ops: list[Any],
+        parent: int,
+        model_k: int,
+        origin: list[Any] | None = None,
+    ) -> None:
+        info = lowering.node(node, ops, parent, model_k, record=True, origin=origin)
         info.root = len(starts) - 1
+        set_on_path[info.k] = set_on_path.get(parent, set()) | info.set_any
         if (name := reported.get(id(node.scenario))) is not None:
             reported_k[info.k] = name
         for child in node.children:
-            add(child, list(child.ops), info.k, info.end)
+            add(child, list(child.ops), info.k, info.end, info.origin_end)
+
+    def tau_row(expr: Any, model_k: int, info: Any) -> np.ndarray:
+        """D (a duration) / dθ in the root's block (`AdjointRecorder._shift`).
+
+        By the root's (post-lead) parameter values, gated by
+        `duration_gradient` (the sets on the node's path).
+        """
+        root = starts[info.root]
+        dp = nt.duration_gradient(
+            expr,
+            root.start,
+            table.models[model_k].ids,
+            model=model_k,
+            expected=root.model,
+            fixed=set_on_path[info.k],
+            known=set(index),
+        )
+        row = np.zeros(n_wrt)
+        for k, g in dp.items():
+            row[info.root * len(names) + index[k]] += g
+        return row
 
     restore = dict(model.get_parameter_values())
     try:
@@ -645,6 +670,7 @@ def native_tree(
                 raise NativeUnsupported(msg)
             starts.append(_Root(cp, lead, k))
             add(root, ops, -1, k)
+        lowering.fill_tau(tau_row, n_wrt)
     except KeyError as e:
         raise NativeUnsupported(str(e)) from e
     finally:

@@ -180,12 +180,6 @@ def _forward_executor(integrator: Any = None) -> _ops.Executor:
     ("node", "reason"),
     [
         (_run(Restart(), SetValues(initialise=True), *RUN[1:]), "initialise"),
-        (
-            _run(
-                Restart(), IntegrateTo(1.0, end={"type": "Num", "value": 1}), Emit("a")
-            ),
-            "moving step boundary",
-        ),
         (_run(IntegrateTo(1.0), Emit("a")), "continuing the parent's clock"),
         (_run(Pop(), *RUN), "Pop of a parent's Push"),
         (_run(Push(), *RUN), "Push without Pop"),
@@ -205,11 +199,14 @@ def test_forward_eligible_needs_native() -> None:
     assert _native_tree.forward_eligible(ex, _run(*RUN)) is None
 
 
-def test_forward_eligible_moving_end_before_the_node() -> None:
+def test_forward_eligible_takes_moving_step_boundaries() -> None:
+    # expression durations are op_tau rows (MxlPy #302), a moving end before
+    # the node only its output offset
     ex = _forward_executor()
     assert isinstance(ex.carrier, ForwardCarrier)
     ex.carrier._clock = np.zeros(1)
-    assert "moving step end" in str(_native_tree.forward_eligible(ex, _run(*RUN)))
+    moving = IntegrateTo(1.0, steps=2, end={"type": "Name", "value": "param.k"})
+    assert _native_tree.forward_eligible(ex, _run(Restart(), moving, Emit("a"))) is None
 
 
 def test_forward_eligible_needs_a_forward_carrier() -> None:
@@ -229,6 +226,16 @@ def test_forward_eligible_needs_a_forward_carrier() -> None:
         ((Restart(), IntegrateTo(2.0, t_eval=(0.0, 1.0)), Emit("a")), "end before"),
         ((Restart(), IntegrateTo(1.0, t_eval=(0.5, 0.2, 1.0)), Emit("a")), "order"),
         ((Restart(), SetValues({"nope": 1.0}), *RUN[1:]), "nope"),
+        # a duration over a parameter the node sets: its row isn't known before
+        (
+            (
+                Restart(),
+                SetValues({"s": 2.0}),
+                IntegrateTo(1.0, steps=2, end={"type": "Name", "value": "param.s"}),
+                Emit("a"),
+            ),
+            "moving step boundary over parameters the scenario sets",
+        ),
     ],
 )
 def test_run_forward_raises_for_python(ops: tuple[Any, ...], reason: str) -> None:

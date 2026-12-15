@@ -586,12 +586,15 @@ def _iso(x1: Any, y1: Any, k: Any, r: Any, tau: float) -> tuple[Any, Any]:
     return x, total - x
 
 
-def _with_s(fn: Any, wrt: list[str]) -> list[dict[str, Any]]:
-    """`_row`s of `fn(θ)` (node, t, values) with S by the complex step."""
-    base = fn(dict(THETA))
+def _with_s(
+    fn: Any, wrt: list[str], at: dict[str, float] | None = None
+) -> list[dict[str, Any]]:
+    """`_row`s of `fn(θ)` (node, t, values) with S by the complex step (at `at`, else THETA)."""
+    at = at if at is not None else THETA
+    base = fn(dict(at))
     steps = []
     for w in wrt:
-        theta: dict[str, Any] = dict(THETA)
+        theta: dict[str, Any] = dict(at)
         theta[w] = theta[w] + 1j * H
         steps.append(fn(theta))
     out = []
@@ -851,6 +854,296 @@ def _switch_bad_tree(case: str) -> dict[str, Any]:
     )
 
 
+# Moving step boundaries (MxlPy #302) ##########################################
+#
+# An expression duration τ(θ) moves a step's end and every later boundary of the run on
+# the output clock. The op keeps its nominal t_end / grid; its `tau` holds dτ_start / dθ
+# and dτ_end / dθ: S -= f(x_start) dτ_start before the op (its grid rows carry it) and
+# S += f(x_end) dτ_end after its rows (a row on the end is the left limit). Expected rows
+# are the closed forms at fixed output times, each row on the formula of the op that
+# records it, with τ(θ) inside, S by the complex step. Here τ = 2 k (= 1 at k = 0.5).
+
+DTAU = {"k": 2.0}
+
+
+def _moving_end_parameter_step() -> dict[str, Any]:
+    k2 = 2.0
+
+    def fn(th: dict[str, Any]) -> Rows:
+        k, x0 = th["k"], th["x0"]
+        tau = 2 * k
+        x1 = x0 * cmath.exp(-k * tau)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.0, 0.5, 1.0)]
+        rows += [(0, t, {"x": x1 * cmath.exp(-k2 * (t - tau))}) for t in (1.5, 2.0)]
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _tau(_integrate(1.0, [0.0, 0.5, 1.0]), {}, DTAU),
+        _set(params={"k": k2}),
+        _tau(_integrate(2.0, [1.5, 2.0]), DTAU, DTAU),
+        _emit(),
+    ]
+    return _vector(
+        "moving_end_parameter_step",
+        "A step of duration τ = 2 k, then a constant level of k for 1: the first op's end"
+        " and the second op's start and end move by dτ/dk (S -= f dτ_start before an op,"
+        " S += f dτ_end after its rows), so S jumps by (f⁻ - f⁺) dτ at the step.",
+        "decay",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["k", "x0"]), "checkpoints": []},
+        wrt=["k", "x0"],
+    )
+
+
+def _moving_left_limit() -> dict[str, Any]:
+    k2 = 2.0
+
+    def fn(th: dict[str, Any]) -> Rows:
+        k = th["k"]
+        tau = 2 * k
+        x1 = 2.0 * cmath.exp(-k * tau)
+        return [
+            (0, 1.0, {"x": 2.0 * cmath.exp(-k * 1.0)}),
+            (0, 1.0, {"x": x1 * cmath.exp(-k2 * (1.0 - tau))}),
+            (0, 1.5, {"x": x1 * cmath.exp(-k2 * (1.5 - tau))}),
+        ]
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _tau(_integrate(1.0, [1.0]), {}, DTAU),
+        _set(params={"k": k2}),
+        _tau(_integrate(1.5, [1.0, 1.5]), DTAU, DTAU),
+        _emit(),
+    ]
+    return _vector(
+        "moving_left_limit",
+        "Rows exactly on a moving step boundary: the ending op's row is the left limit"
+        " (recorded before its end shift), the next op's row at the same time the right"
+        " limit (after its start shift). A finite difference is one-sided here.",
+        "decay",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["k"]), "checkpoints": []},
+        wrt=["k"],
+    )
+
+
+def _moving_across_switch() -> dict[str, Any]:
+    wrt = ["k"]
+
+    def fn(th: dict[str, Any]) -> Rows:
+        k, x0, r = th["k"], th["x0"], THETA["r"]
+        tau = 2 * k
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.5, 1.0)]
+        x1 = x0 * cmath.exp(-k * tau)
+        for t in (1.0, 1.5, 2.0):
+            x, y = _iso(x1, 0.0, k, r, t - tau)
+            rows.append((0, t, {"y": y, "x": x}))
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _tau(_integrate(1.0, [0.5, 1.0]), {}, DTAU),
+        _emit(),
+        _switch("decay", "isomer", wrt),
+        RESTART,
+        _tau(_integrate(1.0, [0.0, 0.5, 1.0]), DTAU, DTAU),
+        _emit(),
+    ]
+    return _vector(
+        "moving_across_switch",
+        "A run of duration τ = 2 k, then a SWITCH (isomer adds y; n_y changes) and a run on"
+        " its own clock whose output offset moves by τ: its start and end carry dτ, the"
+        " shift before it uses the post-switch model's f.",
+        "decay",
+        [_node(-1, ops, model="decay")],
+        {"status": ["ok"], "rows": _with_s(fn, wrt), "checkpoints": []},
+        wrt=wrt,
+        models={"decay": wrt, "isomer": wrt},
+    )
+
+
+def _moving_cumulative() -> dict[str, Any]:
+    # τ1 = 2 k (= 1), τ2 = 4 k² (= 1, dτ2/dk = 8 k = 4): every later boundary moves
+    def fn(th: dict[str, Any]) -> Rows:
+        k, x0 = th["k"], th["x0"]
+        t1, t2 = 2 * k, 4 * k * k
+        x1 = x0 * cmath.exp(-k * t1)
+        x2 = x1 * cmath.exp(-2.0 * t2)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.5, 1.0)]
+        rows += [(0, t, {"x": x1 * cmath.exp(-2.0 * (t - t1))}) for t in (1.5, 2.0)]
+        rows += [(0, t, {"x": x2 * cmath.exp(-(t - t1 - t2))}) for t in (2.5, 3.0)]
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _tau(_integrate(1.0, [0.5, 1.0]), {}, {"k": 2.0}),
+        _set(params={"k": 2.0}),
+        _tau(_integrate(2.0, [1.5, 2.0]), {"k": 2.0}, {"k": 6.0}),
+        _set(params={"k": 1.0}),
+        _tau(_integrate(3.0, [2.5, 3.0]), {"k": 6.0}, {"k": 6.0}),
+        _emit(),
+    ]
+    return _vector(
+        "moving_cumulative",
+        "Cumulative durations τ1 = 2 k and τ2 = 4 k²: the second boundary moves by"
+        " dτ1 + dτ2, the last op of fixed duration by the same at both ends.",
+        "decay",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["k", "x0"]), "checkpoints": []},
+        wrt=["k", "x0"],
+    )
+
+
+def _moving_from_branch() -> dict[str, Any]:
+    def end(th: dict[str, Any]) -> Any:
+        k = th["k"]
+        return 2.0 * cmath.exp(-k * 2 * k)
+
+    def fn(th: dict[str, Any]) -> Rows:
+        k = th["k"]
+        tau, x1 = 2 * k, end(th)
+        rows: Rows = [(0, 1.0, {"x": 2.0 * cmath.exp(-k * 1.0)})]
+        rows += [
+            (1, 1.0 + c, {"x": x1 * cmath.exp(-2.0 * (1.0 + c - tau))})
+            for c in (0.0, 0.5, 1.0)
+        ]
+        return rows
+
+    nodes = [
+        _node(
+            -1,
+            [INIT_DECAY, RESTART, _tau(_integrate(1.0, [1.0]), {}, DTAU), _emit()],
+            checkpoint=True,
+        ),
+        _node(
+            0,
+            [
+                _set(params={"k": 2.0}),
+                RESTART,
+                _tau(_integrate(1.0, [0.0, 0.5, 1.0]), DTAU, DTAU),
+                _emit(),
+            ],
+        ),
+    ]
+    h = 1e-30
+    s_end = end({"k": 0.5 + 1j * h}).imag / h
+    cp = {
+        "node": 0,
+        "x": {"x": end({"k": 0.5}).real},
+        "S": {"k": {"x": s_end}},
+        "p": {"k": 0.5, "x0": 2.0, "a": 0.0},
+        "offset": 1.0,
+    }
+    return _vector(
+        "moving_from_branch",
+        "A `from` continuation of a prefix that ends at τ = 2 k: the prefix's checkpoint"
+        " carries the end shift; the child's output offset moves by τ, so its run (no"
+        " expression of its own) starts and ends with dτ.",
+        "decay",
+        nodes,
+        {"status": ["ok", "ok"], "rows": _with_s(fn, ["k"]), "checkpoints": [cp]},
+        wrt=["k"],
+    )
+
+
+def _moving_pre_run() -> dict[str, Any]:
+    def fn(th: dict[str, Any]) -> Rows:
+        k, x0 = th["k"], th["x0"]
+        x_pre = x0 * cmath.exp(-3.0 * 2 * k)
+        return [(0, t, {"x": x_pre * cmath.exp(-k * t)}) for t in (0.0, 1.0)]
+
+    ops = [
+        INIT_DECAY,
+        PUSH,
+        _set(params={"k": 3.0}),
+        RESTART,
+        _tau(_integrate(1.0, []), {}, DTAU),
+        DISCARD,
+        POP,
+        RESTART,
+        _integrate(1.0, [0.0, 1.0]),
+        _emit(),
+    ]
+    return _vector(
+        "moving_pre_run",
+        "A `pre` run of duration τ = 2 k (off the output clock): its end shift (with the"
+        " pushed level's f) reaches the main run's S, which has no boundary of its own.",
+        "decay",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["k", "x0"]), "checkpoints": []},
+        wrt=["k", "x0"],
+    )
+
+
+def _moving_then_steady() -> dict[str, Any]:
+    kr, tot = 0.5, 1.5  # A0 + B0
+    at = {"kf": 1.0}
+
+    def fn(th: dict[str, Any]) -> Rows:
+        kf = th["kf"]
+        a_ss = tot * kr / (kf + kr)
+
+        def a(t: float) -> Any:
+            return a_ss + (1.0 - a_ss) * cmath.exp(-(kf + kr) * t)
+
+        rows: Rows = [(0, t, {"A": a(t), "B": tot - a(t)}) for t in (1.0, 2.0)]
+        rows.append((0, 2.0, {"A": a_ss, "B": tot - a_ss}))
+        return rows
+
+    ops = [
+        _set(post="init", post_variables=["A", "B"]),
+        RESTART,
+        _tau(_integrate(2.0, [1.0, 2.0]), {}, {"kf": 2.0}),
+        _steady(),
+        _emit(),
+    ]
+    return _vector(
+        "moving_then_steady",
+        "A steady state after a run of duration τ = 2 kf: the end shift f dτ keeps the"
+        " conserved total (Σ f = 0), so the steady state's S is the fixed-boundary one.",
+        "conserved",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["kf"], at), "checkpoints": []},
+        wrt=["kf"],
+        rtol=1e-5,
+        atol=1e-7,
+    )
+
+
+def _moving_zero_length() -> dict[str, Any]:
+    def fn(th: dict[str, Any]) -> Rows:
+        k, x0 = th["k"], th["x0"]
+        tau = 2 * k
+        x1 = x0 * cmath.exp(-k * tau)
+        rows: Rows = [(0, t, {"x": x0 * cmath.exp(-k * t)}) for t in (0.5, 1.0, 1.0)]
+        rows += [(0, t, {"x": x1 * cmath.exp(-2.0 * (t - tau))}) for t in (1.5, 2.0)]
+        return rows
+
+    ops = [
+        INIT_DECAY,
+        RESTART,
+        _tau(_integrate(1.0, [0.5, 1.0]), {}, DTAU),
+        _tau(_integrate(1.0, [1.0]), DTAU, DTAU),
+        _set(params={"k": 2.0}),
+        _tau(_integrate(2.0, [1.5, 2.0]), DTAU, DTAU),
+        _emit(),
+    ]
+    return _vector(
+        "moving_zero_length",
+        "A zero-length step at a moving time (start = end = τ): its shifts cancel, its row"
+        " is the carried state after the start shift, i.e. the previous op's left limit.",
+        "decay",
+        [_node(-1, ops)],
+        {"status": ["ok"], "rows": _with_s(fn, ["k", "x0"]), "checkpoints": []},
+        wrt=["k", "x0"],
+    )
+
+
 VECTORS = [
     _decay_values,
     _decay_sensitivities,
@@ -872,6 +1165,14 @@ VECTORS = [
     _switch_failures,
     lambda: _switch_bad_tree("rows_pending"),
     lambda: _switch_bad_tree("push_open"),
+    _moving_end_parameter_step,
+    _moving_left_limit,
+    _moving_across_switch,
+    _moving_cumulative,
+    _moving_from_branch,
+    _moving_pre_run,
+    _moving_then_steady,
+    _moving_zero_length,
 ]
 
 

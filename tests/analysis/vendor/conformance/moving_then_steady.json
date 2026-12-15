@@ -1,0 +1,172 @@
+{
+ "name": "moving_then_steady",
+ "description": "A steady state after a run of duration \u03c4 = 2 kf: the end shift f d\u03c4 keeps the conserved total (\u03a3 f = 0), so the steady state's S is the fixed-boundary one.",
+ "model": "conserved",
+ "definition": {
+  "variables": {
+   "A": {
+    "rhs": "-(kf * A - kr * B)",
+    "initial": 1.0
+   },
+   "B": {
+    "rhs": "kf * A - kr * B",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "kf": 1.0,
+   "kr": 0.5,
+   "A0": 1.0,
+   "B0": 0.5
+  },
+  "fns": {
+   "init": {
+    "A": "A0",
+    "B": "B0"
+   }
+  },
+  "link": [
+   [
+    1.0,
+    1.0
+   ]
+  ]
+ },
+ "wrt": [
+  "kf"
+ ],
+ "directions": [
+  "kf"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-05,
+ "atol": 1e-07,
+ "roots": [
+  {
+   "x": {
+    "A": 1.0,
+    "B": 0.0
+   },
+   "p": {
+    "kf": 1.0,
+    "kr": 0.5,
+    "A0": 1.0,
+    "B0": 0.5
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "A",
+      "B"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      1.0,
+      2.0
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "kf": 2.0
+      }
+     }
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-10,
+     "t_max": 100.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "A": 0.611565080074215,
+     "B": 0.888434919925785
+    },
+    "S": {
+     "kf": {
+      "A": -0.37052169335807167,
+      "B": 0.37052169335807167
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "A": 0.5248935341839319,
+     "B": 0.9751064658160681
+    },
+    "S": {
+     "kf": {
+      "A": -0.36652471224524263,
+      "B": 0.36652471224524263
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "A": 0.5,
+     "B": 1.0
+    },
+    "S": {
+     "kf": {
+      "A": -0.33333333333333337,
+      "B": 0.33333333333333337
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

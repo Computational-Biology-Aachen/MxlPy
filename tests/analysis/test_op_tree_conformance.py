@@ -300,7 +300,14 @@ def _wire(
                 target = index[op["model"]]
                 iargs, dargs = _switch(op, vec, model, models[target], index)
                 current = target
-            w.op(OPS[kind], iargs, dargs)
+            o = w.op(OPS[kind], iargs, dargs)
+            if "tau" in op:
+                # a moving step boundary: dτ_start / dθ, dτ_end / dθ by wrt name
+                w.set_tau(
+                    o,
+                    np.array([op["tau"]["start"].get(k, 0.0) for k in vec["wrt"]]),
+                    np.array([op["tau"]["end"].get(k, 0.0) for k in vec["wrt"]]),
+                )
     return w
 
 
@@ -732,16 +739,8 @@ def _taped_wire(
 ) -> tuple[nt.Wire, list[int], list[int]]:
     """The vector's wire, OT_FLAG_TAPE on every INTEGRATE / STEADY, and its op_tau."""
     w = _wire(vec, models, index)
-    wrt = vec["wrt"]
     flags = [1 if c in (OPS["integrate"], OPS["steady"]) else 0 for c in w.op_code]
-    tau = [-1] * len(w.op_code)
-    ops = [op for node in vec["nodes"] for op in node["ops"]]
-    for o, op in enumerate(ops):
-        if "tau" in op:
-            tau[o] = len(w.dargs)
-            w.dargs += [op["tau"]["start"].get(k, 0.0) for k in wrt]
-            w.dargs += [op["tau"]["end"].get(k, 0.0) for k in wrt]
-    return w, flags, tau
+    return w, flags, list(w.op_tau)
 
 
 @pytest.mark.parametrize(("path", "solver", "backend"), ADJOINT_CASES)

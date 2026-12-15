@@ -1,0 +1,225 @@
+{
+ "name": "moving_end_parameter_step",
+ "description": "A step of duration \u03c4 = 2 k, then a constant level of k for 1: the first op's end and the second op's start and end move by d\u03c4/dk (S -= f d\u03c4_start before an op, S += f d\u03c4_end after its rows), so S jumps by (f\u207b - f\u207a) d\u03c4 at the step.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k",
+  "x0"
+ ],
+ "directions": [
+  "k",
+  "x0"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      0.5,
+      1.0
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "k": 2.0
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      1.5,
+      2.0
+     ],
+     "tau": {
+      "start": {
+       "k": 2.0
+      },
+      "end": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 2.0
+    },
+    "S": {
+     "k": {
+      "x": 0.0
+     },
+     "x0": {
+      "x": 1.0
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 1.5576015661428098
+    },
+    "S": {
+     "k": {
+      "x": -0.7788007830714049
+     },
+     "x0": {
+      "x": 0.7788007830714049
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "x0": {
+      "x": 0.6065306597126334
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 0.4462603202968597
+    },
+    "S": {
+     "k": {
+      "x": 0.8925206405937192
+     },
+     "x0": {
+      "x": 0.22313016014842987
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.1641699972477976
+    },
+    "S": {
+     "k": {
+      "x": 0.3283399944955952
+     },
+     "x0": {
+      "x": 0.0820849986238988
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

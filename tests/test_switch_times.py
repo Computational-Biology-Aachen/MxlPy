@@ -209,6 +209,67 @@ def test_forward_sensitivities_of_switch_times(case: str) -> None:
         assert float(np.abs(got - fd).max() / np.abs(fd).max()) < 1e-5, k
 
 
+def _forward(case: str, monkeypatch: pytest.MonkeyPatch, *, c: bool) -> Any:
+    """Forward sensitivities of `case` with Native; `c`: every node in C, else Python."""
+    from mxlpy.analysis import _native_tree  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import NativeUnsupported  # noqa: PLC0415
+
+    names, times = CASES[case]
+    [name] = names
+    ran: list[str] = []
+    original = _native_tree.run_forward
+
+    def spy(executor: Any, node: Any, cp: Any) -> Any:
+        if not c:
+            msg = "the Python reference"
+            raise NativeUnsupported(msg)
+        end = original(executor, node, cp)
+        ran.append(node.scenario.name)
+        return end
+
+    monkeypatch.setattr(_native_tree, "run_forward", spy)
+    runner = KineticRunner(integrator=NATIVE)  # type: ignore[arg-type]
+    sens = _conditions.sensitivities(
+        _model(), _scenarios()[name], np.asarray(times[name]), WRT, runner
+    ).unwrap_or_err()
+    if c:
+        assert name in ran
+    return sens
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_forward_switch_times_in_c_equal_python(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C's op_tau rows (MxlPy #302) shift S as `ForwardCarrier` does."""
+    c = _forward(case, monkeypatch, c=True)
+    py = _forward(case, monkeypatch, c=False)
+    for k in WRT:
+        a = c.derivatives[k][["x", "y"]].to_numpy(dtype=float)
+        b = py.derivatives[k][["x", "y"]].to_numpy(dtype=float)
+        # max |S_C - S_Python| / max |S_Python|
+        assert float(np.abs(a - b).max() / np.abs(b).max()) < 1e-7, k
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_c_tree_adjoint_of_switch_times_equals_the_per_op_path(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The taped C tree with op_tau rows and the per-op discrete adjoint agree."""
+    from mxlpy.adjoint_sensitivities import _tree  # noqa: PLC0415
+
+    c, _ = _pullbacks(case, NATIVE, "discrete_adjoint")
+    assert c._native is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(_tree, "_native_pullback", lambda *_, **__: None)
+        py, _ = _pullbacks(case, NATIVE, "discrete_adjoint")
+    assert py._native is None
+    cot = _cotangents(c.simulated)
+    got, want = c(cot).unwrap_or_err(), py(cot).unwrap_or_err()
+    # max |g_C - g_per-op| / max |g_per-op| over k_in, k_out, t1
+    assert _rel(got.gradient, want.gradient) < 1e-7
+
+
 def test_bind_durations_keeps_scenarios_without_expressions() -> None:
     sc = _scenarios()
     bound = bind_durations(sc, _model())
