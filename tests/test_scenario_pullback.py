@@ -235,6 +235,18 @@ def test_output_times_retime_a_leaf_not_its_prefix() -> None:
     np.testing.assert_allclose(pb.simulated["bolus"].index, [3.0, 4.0, 5.0])
 
 
+def test_output_times_of_a_stage_chain_raise() -> None:
+    """They would be ignored: a chain records at its stages' own time points."""
+    chain = analysis.Scenario(
+        name="chain",
+        stages=({"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},),
+    )
+    with pytest.raises(ValueError, match="a chain of `stages`"):
+        adjoint_sensitivities.scenario_pullback(
+            _model(), {"chain": chain}, {"chain": [0.5]}, WRT, integrator=SCIPY
+        )
+
+
 def test_invalid_cotangents_raise() -> None:
     pb, _ = _pullbacks(["light", "settled"], SCIPY, "adjoint", 1e-5)
     with pytest.raises(ValueError, match="Unknown scenarios"):

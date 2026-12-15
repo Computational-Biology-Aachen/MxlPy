@@ -782,6 +782,12 @@ def _retimed_scenarios(
     out = {}
     for name, s in scenarios.items():
         times = output_times.get(name)
+        if times is not None and s.stages is not None:
+            msg = (
+                f"Scenario {name!r}: output times of a chain of `stages` aren't"
+                " supported here, each stage records its own time points"
+            )
+            raise ValueError(msg)
         out[name] = s if times is None else _retimed(s, np.asarray(times, dtype=float))
     return out
 
@@ -998,7 +1004,7 @@ def scenario_pullback(
         Scenarios by name; `from` prefixes not listed run too, unreported
     output_times
         Output times per scenario (None: the scenario's own recorded times,
-        or its steady state)
+        or its steady state); None only for a chain of `stages`
     wrt
         Parameters and variables (for their initial values) to differentiate
         w.r.t.
