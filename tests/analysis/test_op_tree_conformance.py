@@ -868,3 +868,395 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
             got = float(lam[at + i])
             assert _close(got, want[name], rtol, atol), f"λ {name}"
         at += len(mo.var_names)
+
+
+# Scenario lowering (MxlPy #303) ###########################################
+
+
+def _sl_flux(k: float, x: float, r: float, y: float) -> float:
+    return k * x - r * y
+
+
+def _sl_forcing(a: float, t: float) -> float:
+    return a * t
+
+
+def _sl_inflow(u: float, k: float, x: float) -> float:
+    return u - k * x
+
+
+def _forced_isomer() -> Model:
+    """The isomer pair with a time-dependent input on x (a stage's clock is its own)."""
+    m = Model()
+    m.add_parameters({"r": 0.25, "k": 0.5, "a": 0.4})
+    m.add_variables({"y": 0.0, "x": 4.0})
+    m.add_reaction(
+        "v", _sl_flux, args=["k", "x", "r", "y"], stoichiometry={"x": -1, "y": 1}
+    )
+    m.add_reaction("u", _sl_forcing, args=["a", "time"], stoichiometry={"x": 1})
+    return m
+
+
+def _inflow() -> Model:
+    m = Model()
+    m.add_parameters({"k": 0.5, "u": 0.0})
+    m.add_variables({"x": 4.0})
+    m.add_reaction("v", _sl_inflow, args=["u", "k", "x"], stoichiometry={"x": 1})
+    return m
+
+
+# each base model with the `definition` a vector carries for it
+SCENARIO_MODELS = {
+    "forced_isomer": (
+        _forced_isomer,
+        {
+            "variables": {
+                "y": {"rhs": "k * x - r * y", "initial": 0.0},
+                "x": {"rhs": "a * time - (k * x - r * y)", "initial": 4.0},
+            },
+            "parameters": {"r": 0.25, "k": 0.5, "a": 0.4},
+        },
+    ),
+    "inflow": (
+        _inflow,
+        {
+            "variables": {"x": {"rhs": "u - k * x", "initial": 4.0}},
+            "parameters": {"k": 0.5, "u": 0.0},
+        },
+    ),
+}
+SCENARIO_LOWERING = sorted(
+    (VENDOR / "conformance" / "scenario_lowering").glob("*.json")
+)
+
+
+class _Captured:
+    """Every `Lowering` made and `call_tree` call while patched in (they still run)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.lowerings: list[nt.Lowering] = []
+        self.calls: list[dict[str, Any]] = []
+        lowerings, calls = self.lowerings, self.calls
+        call_tree = nt.call_tree
+
+        class Recording(nt.Lowering):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                lowerings.append(self)
+
+        def call(backend: str, models: Any, wire: Any, roots: Any, **kw: Any) -> Any:
+            calls.append({"wire": wire, "roots": list(roots), **kw})
+            return call_tree(backend, models, wire, roots, **kw)
+
+        monkeypatch.setattr(nt, "Lowering", Recording)
+        monkeypatch.setattr(nt, "call_tree", call)
+
+    def lowering_of(self, wire: nt.Wire) -> nt.Lowering:
+        [low] = [x for x in self.lowerings if x.wire is wire]
+        return low
+
+
+def _sl_scenarios(raw: dict[str, Any]) -> dict[str, analysis.Scenario]:
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "vector", "scenarios": raw}]}
+    )
+    return a.scenarios
+
+
+def _sl_base(vec: dict[str, Any]) -> Model:
+    root = vec["definitions"][0]
+    assert root["edits"] == []
+    [make] = [f for f, d in SCENARIO_MODELS.values() if d == root["definition"]]
+    return make()
+
+
+def _sl_rows(a: Any) -> list[list[float]]:
+    return np.atleast_2d(np.asarray(a, dtype=float)).tolist()
+
+
+def _sl_outputs(
+    low: nt.Lowering, k: int, offset: float, seen: set[str]
+) -> tuple[list[dict[str, Any]], float]:
+    """Node k's kept rows per EMIT / EMIT_STATE on the output clock, and its end offset.
+
+    An EMIT keeps its run's grid (at the `Emit`'s `keep`, if given) shifted by
+    the node's offset, without its first row when the scenario was already
+    output (a later stage); the offset moves on by the EMIT's shift.
+    """
+    w = low.wire
+    [info] = [n for n in low.nodes if n.k == k]
+    record = bool(w.flags[k] & nt.OT_NODE_RECORD)
+    outputs: list[dict[str, Any]] = []
+    pending: list[float] = []
+    for o in range(w.op_start[k], w.op_start[k] + w.op_count[k]):
+        code = w.op_code[o]
+        ia, da = w.iargs[w.op_iarg[o] :], w.dargs[w.op_darg[o] :]
+        if code == nt.OT_INTEGRATE:
+            pending += [float(t) for t in da[1 : 1 + ia[0]]]
+        elif code in {nt.OT_RESTART, nt.OT_DISCARD}:
+            pending = []
+        elif code == nt.OT_EMIT_STATE and record:
+            name = info.states[o].scenario
+            outputs.append({"op": o, "scenario": name, "times": [offset]})
+            seen.add(name)
+        elif code == nt.OT_EMIT:
+            emit = info.emits[o]
+            times = [
+                float(t) + offset
+                for t in (emit.keep if emit.keep is not None else pending)
+            ]
+            if not emit.first and emit.scenario in seen:
+                times = times[1:]
+            if record:
+                outputs.append({"op": o, "scenario": emit.scenario, "times": times})
+                seen.add(emit.scenario)
+            offset += float(da[0])
+            pending = []
+    return outputs, offset
+
+
+def _sl_close(got: Any, want: Any, *, rtol: float, atol: float = 0.0) -> None:
+    if want is None:
+        assert got is None
+        return
+    np.testing.assert_allclose(np.asarray(got, dtype=float), want, rtol=rtol, atol=atol)
+
+
+def _sl_check_call(
+    vec: dict[str, Any],
+    want: dict[str, Any],
+    low: nt.Lowering,
+    *,
+    roots: list[Checkpoint],
+    n_wrt: int,
+    theta: list[str],
+    root_p: list[Any] | None,
+    root_sens: list[tuple[Any, Any]] | None,
+    directions: list[list[str]] | None,
+    taped: bool,
+    seen: set[str],
+) -> None:
+    """One C call's wire, roots and kept rows against the vector's `want`."""
+    rtol = vec["rtol"]
+    defs = vec["definitions"]
+    by_edits = {json.dumps(d["edits"], sort_keys=True): i for i, d in enumerate(defs)}
+    # models by the edit list that produced them, with the definition's names
+    index = [
+        by_edits[json.dumps([json.loads(e) for e in mo.structure], sort_keys=True)]
+        for mo in low.models
+    ]
+    assert index == want["models"]
+    for mo, i in zip(low.models, index, strict=True):
+        d = defs[i]["definition"]
+        assert {k: mo.defaults_x[k] for k in mo.var_names} == {
+            k: v["initial"] for k, v in d["variables"].items()
+        }
+        assert list(mo.var_names) == list(d["variables"])
+        assert {k: mo.defaults_p[k] for k in mo.low.par_names} == d["parameters"]
+        assert list(mo.low.par_names) == list(d["parameters"])
+    assert n_wrt == want["n_wrt"]
+    assert theta == want["theta"]
+    assert directions == want.get("directions")
+
+    w = low.wire
+    starts = [k for k, p in enumerate(w.parent) if p < 0]
+    assert len(roots) == len(starts) == len(want["roots"])
+    for b, (cp, k, r) in enumerate(zip(roots, starts, want["roots"], strict=True)):
+        mo = low.models[w.node_model[k]]
+        assert index[w.node_model[k]] == r["model"]
+        # a later call's roots are an integration's end: solver tolerance
+        tol = {"rtol": rtol} if r["from_call"] is None else {"rtol": 1e-7, "atol": 1e-9}
+        assert cp.offset == pytest.approx(r["offset"], rel=tol["rtol"])
+        _sl_close([cp.variables[n] for n in mo.var_names], r["x"], **tol)
+        p = (
+            [cp.parameters[n] for n in mo.low.par_names]
+            if root_p is None
+            else root_p[b]
+        )
+        _sl_close(p, r["p"], **tol)
+        if root_sens is not None:
+            s, dp = root_sens[b]
+            _sl_close(None if s is None else _sl_rows(s), r["x_sens"], **tol)
+            _sl_close(_sl_rows(dp), r["p_sens"], **tol)
+
+    op_model, _ = w.models_of()
+    taus = [t for t in w.op_tau if t >= 0]
+    offsets: dict[int, float] = {}
+    root_at = 0
+    assert len(w.parent) == len(want["nodes"])
+    for k, node in enumerate(want["nodes"]):
+        [info] = [n for n in low.nodes if n.k == k]
+        assert info.tree.scenario.name == node["scenario"]
+        assert w.parent[k] == node["parent"]
+        assert index[w.node_model[k]] == node["model"]
+        assert w.flags[k] == node["flags"]
+        assert w.op_count[k] == len(node["ops"])
+        for j, op in enumerate(node["ops"]):
+            o = w.op_start[k] + j
+            last = o + 1 == len(w.op_code)
+            code = w.op_code[o]
+            assert code == OPS[op["kind"]], f"node {k} op {j}"
+            assert index[op_model[o]] == op["model"], f"node {k} op {j}"
+            flags = int(taped and code in {nt.OT_INTEGRATE, nt.OT_STEADY})
+            assert flags == op["flags"]
+            ia = w.iargs[w.op_iarg[o] : len(w.iargs) if last else w.op_iarg[o + 1]]
+            assert list(ia) == op["iargs"], f"node {k} op {j}"
+            end = min([*taus, len(w.dargs)]) if last else w.op_darg[o + 1]
+            _sl_close(w.dargs[w.op_darg[o] : end], op["dargs"], rtol=rtol)
+            if (t := w.op_tau[o]) >= 0:
+                _sl_close(w.dargs[t : t + n_wrt], op["tau"]["start"], rtol=rtol)
+                _sl_close(
+                    w.dargs[t + n_wrt : t + 2 * n_wrt], op["tau"]["end"], rtol=rtol
+                )
+            else:
+                assert "tau" not in op
+        if w.parent[k] < 0:
+            offset = float(roots[root_at].offset)
+            root_at += 1
+        else:
+            offset = offsets[w.parent[k]]
+        outputs, offsets[k] = _sl_outputs(low, k, offset, seen)
+        assert [(x["op"], x["scenario"]) for x in outputs] == [
+            (x["op"], x["scenario"]) for x in node["outputs"]
+        ]
+        for got, x in zip(outputs, node["outputs"], strict=True):
+            _sl_close(got["times"], x["times"], rtol=rtol)
+
+
+def _sl_times(want: dict[str, Any]) -> dict[str, list[float]]:
+    """Every scenario's output times: its recorded nodes' kept rows, in order."""
+    times: dict[str, list[float]] = {}
+    for node in want["nodes"]:
+        for x in node["outputs"]:
+            times.setdefault(x["scenario"], []).extend(x["times"])
+    return times
+
+
+@pytest.mark.parametrize(
+    "path", SCENARIO_LOWERING, ids=[p.stem for p in SCENARIO_LOWERING]
+)
+def test_scenario_lowering_vectors(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mxl-schemas scenarios lower to the vector's wires, with its rows kept per stage.
+
+    The scenarios run as the vector's `mode` does in MxlPy (`analysis.execute`'s
+    one C call, `_conditions.sensitivities`' call per node of `run`'s chain,
+    `scenario_pullback`'s taped call); each C call's models (mapped to
+    `definitions` by the edit list that produced them), ops, roots and the rows
+    each node keeps per EMIT must equal the vector's, and the concatenated kept
+    rows the output times MxlPy returns.
+    """
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from mxlpy.adjoint_sensitivities import scenario_pullback  # noqa: PLC0415
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    vec = json.loads(path.read_text())
+    m = _sl_base(vec)
+    scenarios = _sl_scenarios(vec["scenarios"])
+    wrt = list(vec["wrt"])
+    calls = vec["expected"]["calls"]
+    settings = nt.solver_settings(Native)
+    assert vec["solver"] == {
+        "solver": settings.solver,
+        "rtol": settings.rtol,
+        "atol": settings.atol,
+    }
+    seen: set[str] = set()
+    match vec["mode"]:
+        case "values":
+            cap = _Captured(monkeypatch)
+            executor = _ops.Executor(m, lambda _: Native)
+            out = executor.execute(
+                _ops.lower(bind_durations(scenarios, m)), set(scenarios)
+            )
+            [c] = cap.calls
+            assert len(calls) == 1
+            _sl_check_call(
+                vec,
+                calls[0],
+                cap.lowering_of(c["wire"]),
+                roots=c["roots"],
+                n_wrt=0,
+                theta=[],
+                root_p=None,
+                root_sens=None,
+                directions=None,
+                taped=False,
+                seen=seen,
+            )
+            frames = {name: df.index for name, df in out.items() if df is not None}
+        case "forward":
+            cap = _Captured(monkeypatch)
+            run = vec["run"]
+            _conditions.sensitivities(
+                m, scenarios[run], None, wrt, SimpleNamespace(integrator=Native)
+            ).unwrap_or_err()
+            assert len(cap.calls) == len(calls) == len(scenarios[run].chain())
+            for c, want in zip(cap.calls, calls, strict=True):
+                low = cap.lowering_of(c["wire"])
+                sens = c["sens"]
+                _sl_check_call(
+                    vec,
+                    want,
+                    low,
+                    roots=c["roots"],
+                    n_wrt=sens[0].n_wrt,
+                    theta=wrt,
+                    root_p=c["root_p"],
+                    root_sens=c["root_sens"],
+                    directions=[
+                        [mo.low.par_names[i] for i in s.dir_par]
+                        for mo, s in zip(low.models, sens, strict=True)
+                    ],
+                    taped=False,
+                    seen=seen,
+                )
+            frames = {}
+        case "adjoint":
+            pb = scenario_pullback(
+                m,
+                scenarios,
+                dict.fromkeys(scenarios),
+                wrt,
+                integrator=Native,
+                method="discrete_adjoint",
+            ).unwrap_or_err()
+            tree = pb._native
+            assert tree is not None
+            n_wrt = len(tree.roots) * len(tree.names)
+            seeds = np.asarray(tree._root_seeds()).reshape(-1)
+            root_sens: list[tuple[Any, Any]] = []
+            at = 0
+            for r in tree.roots:
+                n_p = len(tree.models[r.model].low.par_names)
+                root_sens.append(
+                    (None, seeds[at : at + n_wrt * n_p].reshape(n_wrt, n_p))
+                )
+                at += n_wrt * n_p
+            assert len(calls) == 1
+            _sl_check_call(
+                vec,
+                calls[0],
+                tree.lowering,
+                roots=[r.start for r in tree.roots],
+                n_wrt=n_wrt,
+                theta=[f"{b}:{k}" for b in range(len(tree.roots)) for k in tree.names],
+                root_p=tree._root_p(),
+                root_sens=root_sens,
+                directions=None,
+                taped=True,
+                seen=seen,
+            )
+            frames = {name: df.index for name, df in pb.simulated.items()}
+        case mode:
+            pytest.fail(f"unknown mode {mode!r}")
+    # the rows MxlPy returns are the kept rows, all stages concatenated
+    for name, times in _sl_times(
+        calls[-1] if vec["mode"] == "forward" else calls[0]
+    ).items():
+        if name in frames:
+            np.testing.assert_allclose(
+                frames[name].to_numpy(dtype=float), times, rtol=1e-12
+            )
