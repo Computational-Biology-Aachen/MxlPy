@@ -29,7 +29,8 @@ class Free:
     `Free` in a protocol's index a step duration (switch times, #288 Phase
     3b): with one there, the index holds every step's duration (fixed ones
     as numbers / Timedeltas, in seconds) instead of its end, and the steps
-    end at their cumulative sums. Free durations need a lower bound >= 0.
+    end at their cumulative sums. Free durations need a lower bound >= 0, and
+    >= `min_spacing` in a `Candidate` that sets one.
     `design.optimise` optimises them; `information` / `batch` raise on
     candidates that still contain one.
 
@@ -109,11 +110,15 @@ def _free_locations(setting: Setting) -> list[tuple[str, _Location, Free]]:
             if isinstance(v, Free)
         )
     if setting.protocol is not None:
+        # a step is at least a candidate's min_spacing long (its switch times
+        # are sampling times too), and never negative
+        least = getattr(setting, "min_spacing", None) or 0.0
         for i, d in enumerate(setting.protocol.index):
             if isinstance(d, Free):
-                if d.bounds[0] < 0:
+                if d.bounds[0] < least:
                     msg = (
-                        f"A free step duration needs a lower bound >= 0, not {d.bounds}"
+                        f"A free step duration needs a lower bound >= {least}"
+                        f" (0, or the candidate's min_spacing), not {d.bounds}"
                     )
                     raise ValueError(msg)
                 out.append((f"durations.{i}", ("durations", i), d))

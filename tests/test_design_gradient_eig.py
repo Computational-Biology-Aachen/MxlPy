@@ -396,6 +396,24 @@ def test_pce_gradient_of_a_free_step_duration_matches_finite_differences() -> No
     assert abs(g[0] - fd) / abs(fd) < 1e-4, (g, fd)
 
 
+def test_free_step_durations_keep_the_candidates_min_spacing() -> None:
+    def candidate(lower: float) -> design.Candidate:
+        return design.Candidate(
+            name="c",
+            observables=["x"],
+            times=design.Free([1.0, 2.0], (0.0, 3.0)),
+            min_spacing=0.5,
+            protocol=pd.DataFrame(
+                {"kin": [0.8]},
+                index=pd.Index([design.Free(1.0, bounds=(lower, 2.0))], name="Time"),
+            ),
+        )
+
+    with pytest.raises(ValueError, match=r"lower bound >= 0\.5"):
+        candidate(0.1)
+    candidate(0.5)
+
+
 def test_free_step_durations_need_a_lower_bound_of_zero() -> None:
     with pytest.raises(ValueError, match="lower bound >= 0"):
         design.Candidate(
