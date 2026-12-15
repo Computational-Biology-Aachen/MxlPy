@@ -355,7 +355,7 @@ def _forward_grid(op: IntegrateTo, t: float) -> list[float]:
     if op.t_eval is not None:
         times = [float(v) for v in op.t_eval]
     elif op.steps is not None:
-        times = [float(v) for v in np.linspace(t, float(op.t_end), op.steps)]
+        times = [float(v) for v in np.linspace(t, float(op.t_end), op.steps + 1)]
     else:
         times = [float(op.t_end)]
     if not times or times[0] != t:

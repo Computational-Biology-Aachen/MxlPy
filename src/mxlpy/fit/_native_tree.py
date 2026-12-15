@@ -221,7 +221,7 @@ def _step_grid(op: IntegrateTo, t: float) -> list[float]:
     if op.t_eval is not None:
         grid = [float(v) for v in op.t_eval]
     elif op.steps is not None:
-        grid = [float(v) for v in np.linspace(t, end, op.steps)]
+        grid = [float(v) for v in np.linspace(t, end, op.steps + 1)]
     else:
         grid = [end]
     if grid and (grid[0] < t or any(b < a for a, b in itertools.pairwise(grid))):

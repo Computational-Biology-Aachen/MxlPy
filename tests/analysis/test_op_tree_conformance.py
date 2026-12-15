@@ -995,7 +995,11 @@ def _sl_outputs(
         code = w.op_code[o]
         ia, da = w.iargs[w.op_iarg[o] :], w.dargs[w.op_darg[o] :]
         if code == nt.OT_INTEGRATE:
-            pending += [float(t) for t in da[1 : 1 + ia[0]]]
+            # an op recording its start (forward / adjoint grids) repeats the
+            # previous op's end: hosts keep that row once
+            for t in da[1 : 1 + ia[0]]:
+                if not pending or float(t) != pending[-1]:
+                    pending.append(float(t))
         elif code in {nt.OT_RESTART, nt.OT_DISCARD}:
             pending = []
         elif code == nt.OT_EMIT_STATE and record:

@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 128ed7e3a1e4c777f42994b4af3c265e0b693b0d.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at eccb507135d99c0a499b6251b7e2efbf01b5d3cf.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 06b23df60b76bf70df44857ac54490076273df69a014e053c8a2050581d0ad5a  conformance/assigned_parameter.json
 20403e4e9b4c715e1ae486174b98694b46a7b13f7fd68ca671fe3a4f28a1425a  conformance/conserved_steady_state_ift.json
@@ -52,3 +52,5 @@ c8fc97333dd4287f999e35f0032a22beb0a094d045aa55dc86bfb629df2ecfbb  conformance/sc
 77d8fe1df642e3537a7d8746867b11b8f8dd72af9b58bc5f67f30a88cb15182c  conformance/scenario_lowering/scenario_stages_adjoint.json
 cc80d67f976ff4e8e23a60403ffa9b1a44be1ae04cb1544ecc120936434b4524  conformance/scenario_lowering/scenario_stages_forward.json
 8d8170fcdd84cc54270080674a9e64fc4a8d1f2a8e641b6806c11fc0d87ef148  conformance/scenario_lowering/scenario_stages_values.json
+2e0cc05a8feac3f36e65bfae183f85d784acb72240889f5d321b7f3fce74ff02  conformance/scenario_lowering/scenario_steps_adjoint.json
+88c5274ecbf14efeccd01ff056ac9b2483057c410fab116b845a678b289f3d59  conformance/scenario_lowering/scenario_steps_forward.json

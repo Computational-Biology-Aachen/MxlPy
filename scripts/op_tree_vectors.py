@@ -2223,7 +2223,11 @@ class _SlWriter:
                 ops.append(op)
                 match code:
                     case nt.OT_INTEGRATE:
-                        pending += [float(t) for t in da[1 : 1 + ia[0]]]
+                        # an op recording its start (forward / adjoint grids)
+                        # repeats the previous op's end: hosts keep that row once
+                        for t in da[1 : 1 + ia[0]]:
+                            if not pending or float(t) != pending[-1]:
+                                pending.append(float(t))
                     case nt.OT_RESTART | nt.OT_DISCARD:
                         pending = []
                     case nt.OT_STEADY:
@@ -2616,6 +2620,34 @@ def _sl_duration(mode: str) -> dict[str, Any]:
     )
 
 
+SL_STEPS = {
+    "pulse": {
+        "simulate": {
+            "kind": "protocol",
+            "pointsPerStep": 4,
+            "steps": [
+                {"duration": 1.0, "set": {"u": 1.0}},
+                {"duration": 0.5, "set": {"u": 0.0}, "points": 2},
+            ],
+        }
+    }
+}
+
+
+def _sl_steps(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_steps_{mode}",
+        "A protocol without `tEval`: each step records `points` (default `pointsPerStep`)"
+        " + 1 evenly spaced times from its start to its end, as the values path does"
+        " (`Simulator.simulate(t_end, steps=points)`); a later step skips its start.",
+        "inflow",
+        SL_STEPS,
+        mode,
+        wrt=["k", "u"],
+        run="pulse" if mode == "forward" else None,
+    )
+
+
 SCENARIO_LOWERING = [
     lambda: _sl_stages("values"),
     lambda: _sl_stages("forward"),
@@ -2626,6 +2658,8 @@ SCENARIO_LOWERING = [
     _sl_pre,
     lambda: _sl_duration("forward"),
     lambda: _sl_duration("adjoint"),
+    lambda: _sl_steps("forward"),
+    lambda: _sl_steps("adjoint"),
 ]
 
 

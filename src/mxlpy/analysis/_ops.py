@@ -822,7 +822,7 @@ class ForwardCarrier:
             if op.t_eval is not None:
                 times = np.asarray(op.t_eval, dtype=float)
             elif op.steps is not None:
-                times = np.linspace(self._t, op.t_end, op.steps)
+                times = np.linspace(self._t, op.t_end, op.steps + 1)
             else:
                 times = np.array([op.t_end])
             out = _resume(
@@ -1227,7 +1227,7 @@ class AdjointRecorder:
             if op.t_eval is not None:
                 points = np.asarray(op.t_eval, dtype=float)
             elif op.steps is not None:
-                points = np.linspace(start, op.t_end, op.steps)
+                points = np.linspace(start, op.t_end, op.steps + 1)
             else:
                 points = np.array([op.t_end])
             # The start point too, as `Simulator` results (and so `Emit`'s

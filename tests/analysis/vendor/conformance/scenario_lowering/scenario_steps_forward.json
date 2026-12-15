@@ -1,0 +1,237 @@
+{
+ "name": "scenario_steps_forward",
+ "description": "A protocol without `tEval`: each step records `points` (default `pointsPerStep`) + 1 evenly spaced times from its start to its end, as the values path does (`Simulator.simulate(t_end, steps=points)`); a later step skips its start.",
+ "mode": "forward",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "u - k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "u": 0.0
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "pulse": {
+   "simulate": {
+    "kind": "protocol",
+    "pointsPerStep": 4,
+    "steps": [
+     {
+      "duration": 1.0,
+      "set": {
+       "u": 1.0
+      }
+     },
+     {
+      "duration": 0.5,
+      "set": {
+       "u": 0.0
+      },
+      "points": 2
+     }
+    ]
+   }
+  }
+ },
+ "run": "pulse",
+ "wrt": [
+  "k",
+  "u"
+ ],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 2,
+    "theta": [
+     "k",
+     "u"
+    ],
+    "directions": [
+     [
+      "k",
+      "u"
+     ]
+    ],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       4.0
+      ],
+      "p": [
+       0.5,
+       0.0
+      ],
+      "x_sens": [
+       [
+        0.0
+       ],
+       [
+        0.0
+       ]
+      ],
+      "p_sens": [
+       [
+        1.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0
+       ]
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "pulse",
+      "parent": -1,
+      "model": 0,
+      "flags": 3,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "set",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         -1,
+         -1,
+         0,
+         0,
+         1,
+         1,
+         0,
+         0,
+         0
+        ],
+        "dargs": [
+         1.0
+        ],
+        "names": {
+         "parameters": [
+          "u"
+         ]
+        },
+        "values": {
+         "parameters": {
+          "u": 1.0
+         }
+        }
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         5
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         0.25,
+         0.5,
+         0.75,
+         1.0
+        ]
+       },
+       {
+        "kind": "set",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         -1,
+         -1,
+         0,
+         0,
+         1,
+         1,
+         0,
+         0,
+         0
+        ],
+        "dargs": [
+         0.0
+        ],
+        "names": {
+         "parameters": [
+          "u"
+         ]
+        },
+        "values": {
+         "parameters": {
+          "u": 0.0
+         }
+        }
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         1.5,
+         1.0,
+         1.25,
+         1.5
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.5
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 5,
+        "scenario": "pulse",
+        "times": [
+         0.0,
+         0.25,
+         0.5,
+         0.75,
+         1.0,
+         1.25,
+         1.5
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}
