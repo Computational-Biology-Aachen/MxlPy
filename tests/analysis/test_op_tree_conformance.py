@@ -27,7 +27,7 @@ import numpy as np
 import pytest
 import sympy
 
-from mxlpy import Model, analysis
+from mxlpy import Model, analysis, fit
 from mxlpy.analysis import _native_tree as nt
 from mxlpy.analysis import _ops
 from mxlpy.analysis._integrator import Fallbacks, default_integrator
@@ -1135,9 +1135,7 @@ def _sl_times(want: dict[str, Any]) -> dict[str, list[float]]:
 @pytest.mark.parametrize(
     "path", SCENARIO_LOWERING, ids=[p.stem for p in SCENARIO_LOWERING]
 )
-def test_scenario_lowering_vectors(
-    path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_scenario_lowering_vectors(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """mxl-schemas scenarios lower to the vector's wires, with its rows kept per stage.
 
     The scenarios run as the vector's `mode` does in MxlPy (`analysis.execute`'s
@@ -1187,10 +1185,17 @@ def test_scenario_lowering_vectors(
                 seen=seen,
             )
             frames = {name: df.index for name, df in out.items() if df is not None}
+            for name, index in frames.items():
+                sim = _conditions.simulate(
+                    m, scenarios[name], None, SimpleNamespace(integrator=Native)
+                ).unwrap_or_err()
+                np.testing.assert_array_equal(
+                    sim.get_combined().index, index, err_msg=name
+                )
         case "forward":
             cap = _Captured(monkeypatch)
             run = vec["run"]
-            _conditions.sensitivities(
+            res = _conditions.sensitivities(
                 m, scenarios[run], None, wrt, SimpleNamespace(integrator=Native)
             ).unwrap_or_err()
             assert len(cap.calls) == len(calls) == len(scenarios[run].chain())
@@ -1213,7 +1218,7 @@ def test_scenario_lowering_vectors(
                     taped=False,
                     seen=seen,
                 )
-            frames = {}
+            frames = {run: res.simulated.index}
         case "adjoint":
             pb = scenario_pullback(
                 m,
@@ -1260,3 +1265,82 @@ def test_scenario_lowering_vectors(
             np.testing.assert_allclose(
                 frames[name].to_numpy(dtype=float), times, rtol=1e-12
             )
+
+
+def _stage_runner() -> Any:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    return SimpleNamespace(integrator=partial(Native, rtol=1e-10, atol=1e-10))
+
+
+def _stage_vector() -> dict[str, Any]:
+    path = VENDOR / "conformance" / "scenario_lowering" / "scenario_stages_values.json"
+    return json.loads(path.read_text())["scenarios"]
+
+
+def test_condition_of_stages_returns_every_stage() -> None:
+    """`_conditions.simulate` / `sensitivities` of a stage chain: all its rows (#303).
+
+    As `analysis.execute`: each stage on its own clock from 0 (the model reads
+    time), its rows shifted by the previous stages' ends, the earlier stage's
+    end row kept and the later stage's first dropped; a variable the middle
+    stage clamps is NaN there.
+    """
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    raw = _stage_vector()
+    scenarios = _sl_scenarios(raw)
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": raw}]}
+    )
+    m = _forced_isomer()
+    want = analysis.execute(
+        m, a, integrator=partial(Native, rtol=1e-10, atol=1e-10)
+    ).scenarios["chain"]
+    assert want is not None
+    np.testing.assert_array_equal(want.index, [0.0, 0.5, 1.0, 2.0, 2.5, 4.0])
+    sim = _conditions.simulate(m, scenarios["chain"], None, _stage_runner())
+    got = sim.unwrap_or_err().get_combined()
+    assert list(got.columns) == list(want.columns)
+    np.testing.assert_array_equal(got.index, want.index)
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    np.testing.assert_allclose(got.fillna(0), want.fillna(0), rtol=1e-6, atol=1e-9)
+    # the boundary row is the first stage's end (y free), the forcing a * t on
+    # each stage's own clock: 0.4 * 1 at the end of the second stage (t = 2)
+    assert got.loc[1.0, "y"] != 0.5
+    assert got.loc[2.0, "u"] == pytest.approx(0.4)
+    assert m.get_parameter_values() == {"r": 0.25, "k": 0.5, "a": 0.4}
+
+    sens = _conditions.sensitivities(
+        m, scenarios["chain"], None, ["r", "a"], _stage_runner()
+    ).unwrap_or_err()
+    np.testing.assert_array_equal(sens.simulated.index, want.index)
+    np.testing.assert_allclose(sens.simulated["x"], want["x"], rtol=1e-6, atol=1e-9)
+    for k, d in sens.derivatives.items():
+        assert list(d.index) == list(want.index), k
+        # the clamped variable has no derivative in the middle stage
+        assert np.isnan(d.loc[2.0, "y"]), k
+        assert np.isfinite(d.loc[2.5, "y"]), k
+    # fits don't take stage chains (their residuals would need these rows)
+    with pytest.raises(ValueError, match="a chain of `stages` can't be"):
+        fit.Condition(got.loc[:, ["x"]], scenario=scenarios["chain"])
+
+
+def test_condition_from_child_reads_its_own_clock() -> None:
+    """A `from` child's derived values read time on its own clock (ADR 0016), shifted."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    raw = {
+        "parent": {"simulate": _tc(0.0, 1.5)},
+        "child": {"from": "parent", "simulate": _tc(0.0, 1.0)},
+    }
+    sim = _conditions.simulate(
+        _forced_isomer(), _sl_scenarios(raw)["child"], None, _stage_runner()
+    )
+    got = sim.unwrap_or_err().get_combined()
+    np.testing.assert_array_equal(got.index, [1.5, 2.5])
+    np.testing.assert_allclose(got["u"], [0.0, 0.4])
+
+
+def _tc(*t: float) -> dict[str, Any]:
+    return {"kind": "timeCourse", "tEval": list(t)}

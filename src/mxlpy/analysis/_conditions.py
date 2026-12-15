@@ -25,7 +25,7 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -436,16 +436,15 @@ def _execute_on_executor(
     times: Array | None,
     runner: Any,
     carrier: DerivativeCarrier,
-) -> tuple[Simulation | None, DerivativeCarrier]:
+) -> DerivativeCarrier:
     """Run a condition's chain on `_ops.Executor` with a derivative carrier (#288 Phase 2a).
 
     The chain runs on the fit's model itself (`in_place`), root first, with
     its own recorded run at the data's times; the model's parameter values
     are restored afterwards. The state (and carried derivatives) after the
     prefix is cached (`_PREFIXES`, keyed with the carrier's mode). Returns
-    the recorded run's `Simulation` on the output clock for `NoDerivatives`
-    (None otherwise) and the carrier, which holds the derivatives.
-    Raises `ScenarioFailed` for a failed simulation.
+    the carrier, which holds the recorded runs. Raises `ScenarioFailed` for
+    a failed simulation.
     """
     integrator = getattr(runner, "integrator", None) or DefaultIntegrator
     executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
@@ -491,26 +490,122 @@ def _execute_on_executor(
     finally:
         current = model.get_parameter_values()
         model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
-    if not isinstance(carrier, NoDerivatives):
-        return None, carrier
-    assert carrier.result is not None  # noqa: S101
-    sim, offset = carrier.result
-    steady = retimed.simulate is not None and retimed.simulate["kind"] == "steadyState"
-    raw = []
-    for segment in sim.raw_variables:
-        df = segment.copy()
+    return carrier
+
+
+@dataclass
+class _EveryRun(NoDerivatives):
+    """`NoDerivatives` keeping every recorded run (each stage of a chain), in order."""
+
+    runs: list[tuple[Simulation, float]] = field(default_factory=list, repr=False)
+
+    def emit(self, cp: Checkpoint, op: Emit) -> None:
+        """Keep the run's `Simulation` and its output offset."""
+        super().emit(cp, op)
+        if self.recording:
+            assert self.result is not None  # noqa: S101
+            self.runs.append(self.result)
+
+
+def _on_output_clock(sim: Simulation, offset: float, *, steady: bool) -> Simulation:
+    """One run's `Simulation` on the output clock, on its own model copy.
+
+    Its outputs are computed on the run's own clock (from 0, as the run
+    integrated; they may read time) and then shifted with its variables. On a
+    copy, as computing them sets each segment's parameters in the model, which
+    mustn't be the fit's working model.
+    """
+    own = Simulation(
+        model=deepcopy(sim.model),
+        raw_variables=list(sim.raw_variables),
+        raw_parameters=list(sim.raw_parameters),
+        args_fn=sim.args_fn,
+    )
+    args = own._compute_args()  # noqa: SLF001
+
+    def shifted(df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
         if steady:
             df.index = pd.Index([0.0] * len(df), dtype=float)
         df.index = df.index + offset
-        raw.append(df)
-    # Its lazy evaluation sets each segment's parameters in its model, so it
-    # mustn't hold the fit's working model
+        return df
+
     return Simulation(
-        model=deepcopy(sim.model),
-        raw_variables=raw,
-        raw_parameters=list(sim.raw_parameters),
+        model=own.model,
+        raw_variables=[shifted(df) for df in own.raw_variables],
+        raw_parameters=own.raw_parameters,
+        raw_args=[shifted(df) for df in args],
         args_fn=sim.args_fn,
-    ), carrier
+    )
+
+
+def _computed_names(model: Any) -> set[str]:
+    """The columns `model` computes that aren't parameters."""
+    return set(
+        model.get_arg_names(
+            include_time=False,
+            include_variables=True,
+            include_parameters=False,
+            include_derived_parameters=False,
+            include_derived_variables=True,
+            include_reactions=True,
+            include_surrogate_variables=True,
+            include_surrogate_fluxes=True,
+            include_readouts=True,
+            include_terms=True,
+        )
+    )
+
+
+def _stage_chain(runs: list[Simulation]) -> Simulation:
+    """A chain's stages as one `Simulation`, as `analysis.execute` concatenates them.
+
+    A later stage's first row (at the earlier stage's end) is dropped: the
+    earlier stage's end row wins. Stages may differ in structure (edits): the
+    model is the first stage's, so are the columns; a column a stage doesn't
+    compute as such (e.g. a variable it clamps to a parameter) is NaN there.
+    """
+    if len(runs) == 1:
+        return runs[0]
+    outputs = _computed_names(runs[0].model)
+    variables: list[pd.DataFrame] = []
+    args: list[pd.DataFrame] = []
+    parameters: list[dict[str, float]] = []
+    for i, run in enumerate(runs):
+        missing = sorted(outputs - _computed_names(run.model))
+        for j, (v, a, p) in enumerate(
+            zip(run.raw_variables, run.raw_args, run.raw_parameters, strict=True)
+        ):
+            first = 1 if i > 0 and j == 0 else 0
+            if len(v) > first:
+                variables.append(v.iloc[first:])
+                args.append(
+                    a.iloc[first:].drop(columns=[k for k in missing if k in a.columns])
+                )
+                parameters.append(p)
+    var_names = list(dict.fromkeys(k for v in variables for k in v.columns))
+    arg_names = list(dict.fromkeys(k for a in args for k in a.columns))
+    return Simulation(
+        model=runs[0].model,
+        raw_variables=[v.reindex(columns=var_names) for v in variables],
+        raw_parameters=parameters,
+        raw_args=[a.reindex(columns=arg_names) for a in args],
+    )
+
+
+def _forward_chain(recorded: list[ForwardSensitivities]) -> ForwardSensitivities:
+    """A chain's stages' sensitivities as one, later stages' first rows dropped."""
+    if len(recorded) == 1:
+        return recorded[0]
+    first, *later = recorded
+    return ForwardSensitivities(
+        simulated=pd.concat([first.simulated, *(r.simulated.iloc[1:] for r in later)]),
+        derivatives={
+            k: pd.concat([d, *(r.derivatives[k].iloc[1:] for r in later)])
+            for k, d in first.derivatives.items()
+        },
+        method=first.method,
+    )
 
 
 def _failure(e: ScenarioFailed) -> Exception:
@@ -584,20 +679,28 @@ def simulate(
     """The condition's recorded run at the data's `times` (None: steady-state data).
 
     Times are output times of the analysis, counting on from the scenario's
-    `from` chain (mxl-schemas ADR 0016).
+    `from` chain (mxl-schemas ADR 0016). A chain of `stages` records every
+    stage at its own time points (`times` don't apply): each stage runs on its
+    own clock from 0, its rows shifted by the previous stages' ends, and a
+    later stage's first row is dropped (the earlier stage's end row wins), as
+    `analysis.execute` returns it.
     """
+    carrier = _EveryRun(**_runner_steady_state(runner))
     try:
-        sim, _ = _execute_on_executor(
-            model,
-            scenario,
-            times,
-            runner,
-            NoDerivatives(**_runner_steady_state(runner)),
-        )
+        _execute_on_executor(model, scenario, times, runner, carrier)
     except ScenarioFailed as e:
         return Result(_failure(e))
-    assert sim is not None  # noqa: S101
-    return Result(sim)
+    steady = (
+        scenario.simulate is not None and scenario.simulate["kind"] == "steadyState"
+    )
+    return Result(
+        _stage_chain(
+            [
+                _on_output_clock(sim, offset, steady=steady)
+                for sim, offset in carrier.runs
+            ]
+        )
+    )
 
 
 def sensitivities(
@@ -609,8 +712,9 @@ def sensitivities(
 ) -> Result[ForwardSensitivities]:
     """Values and forward sensitivities of the condition's recorded run.
 
-    Raises if they can't be carried (e.g. Native can't compile the augmented
-    system); fits then fall back to finite differences.
+    A chain of `stages` returns every stage, as `simulate` does. Raises if
+    they can't be carried (e.g. Native can't compile the augmented system);
+    fits then fall back to finite differences.
     """
     if getattr(model, "_events", None):
         msg = "the model has events"
@@ -628,4 +732,4 @@ def sensitivities(
         _execute_on_executor(model, scenario, times, runner, carrier)
     except ScenarioFailed as e:
         return Result(_failure(e))
-    return Result(carrier.recorded[-1])
+    return Result(_forward_chain(carrier.recorded))
