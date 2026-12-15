@@ -179,10 +179,13 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     coordinates; θ-grad += (∂e/∂θ)ᵀ λ_set (`analysis._model.value_gradient`),
     and set parameters pass their in-force cotangent on to the names their
     expressions read (#288 Phase 3a). `initialise=True` runs the initial
-    assignments, whose chain rule (d x0 / d wrt, `record.factors`) applies
-    here once, to every variable's cotangent: expressions read the state
-    before the op as the initial values (as `ForwardCarrier`), so nothing is
-    counted twice.
+    assignments at the new parameters: the untouched variables' cotangent
+    reaches the parameters through d x0 / d p first (`record.factors` for
+    the names not set, `record.set_factors` for the set ones, whose share
+    then passes on through their expressions like their in-force
+    cotangent). The cotangent the expressions put on the state before the op
+    reaches wrt through `record.factors`: they read it as the initial values
+    (as `ForwardCarrier`), so nothing is counted twice.
     """
     from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
 
@@ -194,6 +197,20 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     set_variables = {k for k in record.jacobian if k in record.after.variables}
     set_parameters = [k for k in record.jacobian if k not in record.after.variables]
     lam_out = {k: 0.0 if k in set_variables else v for k, v in lam.items()}
+    if op.initialise:
+        # x0 = x0(p_new): the untouched variables' cotangent onto p_new
+        assert record.factors is not None  # noqa: S101
+        untouched = pd.Series(lam_out, dtype=float)
+        for f in (
+            record.factors.drop(columns=set_parameters, errors="ignore"),
+            record.set_factors,
+        ):
+            if f is None or f.empty:
+                continue
+            mu = f.T @ untouched.reindex(f.index).fillna(0.0)
+            for k, v in mu.items():
+                theta[str(k)] = theta.get(str(k), 0.0) + float(v)
+        lam_out = dict.fromkeys(lam_out, 0.0)
     theta_out = {k: v for k, v in theta.items() if k not in set_parameters}
     for name, (dp, dx) in record.jacobian.items():
         weight = lam[name] if name in set_variables else theta.get(name, 0.0)

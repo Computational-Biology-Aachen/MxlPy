@@ -466,3 +466,118 @@ def test_dropping_a_c_tree_pullback_frees_its_tape() -> None:
     gc.collect()
     assert slot.owner is None
     assert slot.handles == []
+
+
+def _assigned(*, computed: bool) -> Model:
+    """x0 = k a + 0.1 (an initial assignment), with `computed` k2 = 2 k as well."""
+    from mxlpy.types import InitialAssignment  # noqa: PLC0415
+
+    m = Model()
+    m.add_parameters({"k": 1.0, "a": 0.7, "kd": 0.4})
+    if computed:
+        m.add_parameter("k2", InitialAssignment(fn=lambda k: 2 * k, args=["k"]))
+    else:
+        m.add_parameter("k2", 2.0)
+    m.add_variable("x", InitialAssignment(fn=lambda k, a: k * a + 0.1, args=["k", "a"]))
+    m.add_variable("y", 0.2)
+    m.add_reaction(
+        "v1", lambda kd, x: kd * x, args=["kd", "x"], stoichiometry={"x": -1, "y": 1}
+    )
+    m.add_reaction(
+        "v2", lambda k2, y: 0.1 * k2 * y, args=["k2", "y"], stoichiometry={"y": -1}
+    )
+    return m
+
+
+_TWO_A = {"type": "Mul", "children": [_name("param.a"), {"type": "Num", "value": 2}]}
+_RUN = {"kind": "timeCourse", "tEval": [0.0, 0.5, 1.0, 2.0]}
+_SETS: dict[str, dict[str, Any]] = {
+    # a root's SetValues initialises: x0 and k2 read the set k
+    "root-constant": {"s": {"parameters": {"k": 2.0}, "simulate": _RUN}},
+    "root-expression": {"s": {"parameters": {"k": _TWO_A}, "simulate": _RUN}},
+    # a `from` child's doesn't: only k2 reads it
+    "child-expression": {
+        "r": {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},
+        "s": {"from": "r", "parameters": {"k": _TWO_A}, "simulate": _RUN},
+    },
+}
+
+
+@pytest.mark.parametrize("computed", [False, True], ids=["plain", "computed"])
+@pytest.mark.parametrize("case", list(_SETS))
+@pytest.mark.parametrize(
+    ("integrator", "method", "displacement"),
+    [
+        (SCIPY, "adjoint", 1e-5),
+        (SCIPY, "forward", 1e-5),
+        (NATIVE, "discrete_adjoint", 1e-4),
+    ],
+    ids=["scipy-adjoint", "scipy-forward", "native-discrete"],
+)
+def test_set_parameter_read_by_initial_assignments(
+    integrator: Any,
+    method: str,
+    displacement: float,
+    case: str,
+    computed: bool,  # noqa: FBT001
+) -> None:
+    """A set parameter's initial assignments differentiate through its value.
+
+    A set k overrides θ_k (no direct term, also for k in wrt), and an
+    expression set k = 2a passes d x0 / dk and d k2 / dk on to a. Without
+    `computed` the native root runs in C (its root seeds come from the
+    Python VJP of the leading SetValues).
+    """
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": _SETS[case]}]}
+    )
+    chosen = {"s": a.scenarios["s"]}
+    wrt = ["k", "a", "kd"]
+
+    def pullback(method: str, **kwargs: Any) -> Any:
+        return adjoint_sensitivities.scenario_pullback(
+            _assigned(computed=computed),
+            chosen,
+            {"s": None},
+            wrt,
+            columns=["x", "y"],
+            integrator=integrator,
+            method=method,  # type: ignore[arg-type]
+            **kwargs,
+        ).unwrap_or_err()
+
+    pb = pullback(method)
+    fd = pullback("finite_difference", displacement=displacement)
+    if method == "discrete_adjoint" and not computed and case.startswith("root"):
+        assert pb._native is not None
+    cot = _cotangents(pb.simulated)
+    got = pb(cot).unwrap_or_err().gradient
+    want = fd(cot).unwrap_or_err().gradient
+    assert _rel(got, want) < 1e-5
+
+
+def test_scenario_pullback_recomputes_initial_assignments_of_set_parameters() -> None:
+    """k2 = 2 k follows a root's k = 2a, as in `analysis` (not the checkpoint's k2)."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+    from mxlpy.runners import default_runner  # noqa: PLC0415
+
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [{"id": "a", "scenarios": _SETS["root-expression"]}],
+        }
+    )
+    s = a.scenarios["s"]
+    times = np.array(_RUN["tEval"])
+    want = (
+        _conditions.simulate(
+            _assigned(computed=True), s, times, default_runner(_assigned(computed=True))
+        )
+        .unwrap_or_err()
+        .get_variables()[["x", "y"]]
+    )
+    pb = adjoint_sensitivities.scenario_pullback(
+        _assigned(computed=True), {"s": s}, {"s": None}, ["a"], columns=["x", "y"],
+        integrator=SCIPY,
+    ).unwrap_or_err()  # fmt: skip
+    np.testing.assert_allclose(np.asarray(pb.simulated["s"]), want, rtol=1e-6)

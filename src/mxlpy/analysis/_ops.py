@@ -415,6 +415,9 @@ class OpRecord:
     factors
         Of an `initialise`: d x0 / d wrt of the initial values at the new
         parameters (`_chain_factors`' s0)
+    set_factors
+        Of an `initialise` that sets parameters: d x0 / d (the set
+        parameters) at the new parameters, one column per set parameter
     shift
         Of an `IntegrateTo` whose start or end moves in output time
         (`_switch_times`): (dτ_start / d parameters, f(x_start),
@@ -431,6 +434,7 @@ class OpRecord:
         default_factory=dict
     )
     factors: pd.DataFrame | None = None
+    set_factors: pd.DataFrame | None = None
     shift: tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None = None
 
 
@@ -727,15 +731,21 @@ class ForwardCarrier:
         }
         chain: Array | None = None
         if op.initialise:
-            _, chain, s0 = _chain_factors(
+            names, chain, s0 = _chain_factors(
                 model, self.wrt, y0_from_model=True, displacement=1e-3
+            )
+            chain, s0 = self._through_set(
+                model, before, incoming, op, names=names, chain=chain, s0=s0
             )
             self._set_rows = {}
             s = s0
         elif op.parameters and self._moves_assignments(model, op):
             # initial assignments of parameters read the values set
-            _, chain, _ = _chain_factors(
+            names, chain, _ = _chain_factors(
                 model, self.wrt, y0_from_model=False, displacement=1e-3
+            )
+            chain, _ = self._through_set(
+                model, before, incoming, op, names=names, chain=chain
             )
         if chain is not None or rows:
             self._set_rows |= rows
@@ -759,6 +769,51 @@ class ForwardCarrier:
             for i, row in rows.items():
                 s[i] = row
         self.s = s
+
+    def _through_set(
+        self,
+        model: DynamicModel,
+        before: Checkpoint,
+        incoming: Array,
+        op: SetValues,
+        *,
+        names: list[str],
+        chain: Array,
+        s0: Array | None = None,
+    ) -> tuple[Array, Array | None]:
+        """Initial assignments (chain rows, S0) through the values `op` sets.
+
+        `_chain_factors` differentiates them w.r.t. wrt as if every
+        parameter kept its value; a set parameter p_k = e_k reads d e_k /
+        d wrt instead, so its direct column goes and d (·) / d p_k times its
+        row is added.
+        """
+        from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
+
+        set_names = _set_parameters(model, op)
+        if not set_names:
+            return chain, s0
+        ids = Ids.of(model)
+        by_name = {ids.name(k): v for k, v in op.parameters.items()}
+        rows = np.array(
+            [self._row(by_name[k], before, incoming, ids) for k in set_names]
+        )
+        names_k, chain_k, s0_k = _chain_factors(
+            model, set_names, y0_from_model=s0 is not None, displacement=1e-3
+        )
+        direct = [j for j, k in enumerate(self.wrt) if k in set_names]
+        chain = chain.copy()
+        index_k = {k: i for i, k in enumerate(names_k)}
+        for i, name in enumerate(names):
+            if name in set_names or name not in index_k:
+                continue  # set rows are the expressions' (`_set_rows`)
+            chain[i, direct] = 0.0
+            chain[i] += chain_k[index_k[name]] @ rows
+        if s0 is not None:
+            s0 = s0.copy()
+            s0[:, direct] = 0.0
+            s0 += s0_k @ rows
+        return chain, s0
 
     @staticmethod
     def _moves_assignments(model: DynamicModel, op: SetValues) -> bool:
@@ -1171,7 +1226,8 @@ class AdjointRecorder:
         """Record the op with ∂(set value)/∂(parameters, variables) per set name.
 
         With `initialise`, also the initial values' chain factors at the new
-        parameters (d x0 / d wrt, `_chain_factors`).
+        parameters (d x0 / d wrt, `_chain_factors`), and d x0 / d (the set
+        parameters), through which the initial values read the set values.
         """
         from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
 
@@ -1180,16 +1236,30 @@ class AdjointRecorder:
             ids.name(k): value_gradient(v, before.parameters, before.variables, ids)
             for k, v in [*op.parameters.items(), *op.variables.items()]
         }
-        factors = None
+        factors = set_factors = None
         if op.initialise:
+            set_names = _set_parameters(model, op)
+            extra = [k for k in set_names if k not in self.wrt]
             _, _, s0 = _chain_factors(
-                model, self.wrt, y0_from_model=True, displacement=self.displacement
+                model,
+                [*self.wrt, *extra],
+                y0_from_model=True,
+                displacement=self.displacement,
             )
-            factors = pd.DataFrame(
-                s0, index=model.get_variable_names(), columns=self.wrt
+            full = pd.DataFrame(
+                s0, index=model.get_variable_names(), columns=[*self.wrt, *extra]
             )
+            factors = full.loc[:, self.wrt]
+            set_factors = full.loc[:, set_names]
         self.records.append(
-            OpRecord(op, before, after, jacobian=jacobian, factors=factors)
+            OpRecord(
+                op,
+                before,
+                after,
+                jacobian=jacobian,
+                factors=factors,
+                set_factors=set_factors,
+            )
         )
 
     def integrate(
@@ -1338,17 +1408,29 @@ def _raw(m: DynamicModel) -> dict[str, Any]:
     return {k: p.value for k, p in m.get_raw_parameters().items()}
 
 
+def _set_parameters(model: DynamicModel, op: SetValues) -> list[str]:
+    """The free model parameters `op` sets, by name."""
+    ids = Ids.of(model)
+    free = model.get_parameter_values()
+    return [n for k in op.parameters if (n := ids.name(k)) in free]
+
+
 def _sync(m: DynamicModel, parameters: Mapping[str, float], *, free: bool) -> None:
     """Set `parameters` in `m` where they differ.
 
     With `free`, only against the free parameters' values
-    (`get_parameter_values`): an initial assignment is never replaced.
+    (`get_parameter_values`). An initial assignment is never replaced: a
+    checkpoint carries its value, which is stale once a parameter it reads
+    is set, and the model recomputes it anyway.
     """
-    current = dict(m.get_parameter_values()) if free else _raw(m)
+    raw = _raw(m)
+    current = dict(m.get_parameter_values()) if free else raw
     if changed := {
         k: np.float64(v)
         for k, v in parameters.items()
-        if (k in current or free) and current.get(k) != v
+        if (k in current or free)
+        and isinstance(raw.get(k, 0.0), (int, float))
+        and current.get(k) != v
     }:
         m.update_parameters(changed)
 
