@@ -5,7 +5,8 @@
 Conditions with `from` chains run as one op-tree fit in C (`mxn_fit_init_tree`,
 each shared prefix once per evaluation); a condition the executor can't run
 is a host experiment of the same session, its residuals from the Python
-executor. Both reach the optimum the scipy backend finds.
+executor; a moving switch time is one re-lowered at every θ and run on the
+C executor. Both reach the optimum the scipy backend finds.
 """
 
 from __future__ import annotations
@@ -162,7 +163,7 @@ def test_single_scenario_condition_fits_in_the_compiled_tree(
         assert abs(got[k] - v) / v < 1e-6
 
 
-def test_moving_switch_time_is_a_host_experiment(
+def test_moving_switch_time_runs_on_the_native_host(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     spy = _Spy(monkeypatch)
@@ -172,14 +173,191 @@ def test_moving_switch_time_is_a_host_experiment(
     with caplog.at_level(logging.INFO, logger="mxlpy.fit._native_tree"):
         got = _fit(conditions, NATIVE)
     [tree] = spy.fits
-    assert [p.reason for p in tree.hosts] == [
-        "a step duration is an expression (moving switch times)"
-    ]
-    assert "Fit condition moving is evaluated in Python" in caplog.text
+    assert [(p.reason, p.native) for p in tree.hosts] == [(native_tree.MOVING, True)]
+    assert "Fit condition moving is evaluated re-lowered at every θ" in caplog.text
     want = _fit(conditions, SCIPY)
     for k, v in sc.TRUE.items():
         assert abs(got[k] - v) / v < 1e-6
         assert abs(got[k] - want[k]) / v < 1e-6
+
+
+###############################################################################
+# A fitted switch time (moving step boundaries, re-lowered at every θ)
+###############################################################################
+
+SWITCH_TRUE = {"k_in": 1.0, "k_out": 0.5, "t_sw": 1.2}
+SWITCH_TIMES = [0.5, 1.0, 1.5, 2.0, 2.5]
+
+
+def _switch_model() -> Any:
+    m = sc._model()
+    m.add_parameter("t_sw", SWITCH_TRUE["t_sw"])
+    return m
+
+
+def _switch_scenario(*, scaled_k_in: bool = False) -> dict[str, Any]:
+    """Light (s_in = 2) for `t_sw`, then dim light (s_in = 0.5) for 2.
+
+    `scaled_k_in`: the second step also sets the fitted k_in (to 1.5 k_in).
+    """
+    second: dict[str, Any] = {"s_in": 0.5}
+    if scaled_k_in:
+        second["k_in"] = {
+            "type": "Mul",
+            "children": [
+                {"type": "Name", "value": "param.k_in"},
+                {"type": "Num", "value": 1.5},
+            ],
+        }
+    return {
+        "switch": {
+            "from": "dark",
+            "simulate": {
+                "kind": "protocol",
+                "steps": [
+                    {
+                        "duration": {"type": "Name", "value": "param.t_sw"},
+                        "set": {"s_in": 2.0},
+                    },
+                    {"duration": 2, "set": second},
+                ],
+            },
+        }
+    }
+
+
+def _switch_conditions(**kwargs: Any) -> dict[str, fit.Condition]:
+    scenarios = sc._scenarios(**_switch_scenario(**kwargs))
+    m = _switch_model()
+    out = {}
+    for name, t in [("light", sc.TIMES), ("switch", SWITCH_TIMES)]:
+        res = ac.simulate(m, scenarios[name], np.asarray(t), default_runner(m))
+        data = cast("pd.DataFrame", res.unwrap_or_err().get_variables()[["x", "y"]])
+        out[name] = fit.Condition(data, scenario=scenarios[name])
+    return out
+
+
+def _switch_fit(
+    conditions: dict[str, fit.Condition], minimizer: Any, t_sw: float
+) -> dict[str, float]:
+    start = {"k_in": 2.0, "k_out": 0.9, "t_sw": t_sw}
+    return _fit(conditions, minimizer, start=start, model=_switch_model())
+
+
+def _max_rel(got: dict[str, float], want: dict[str, float]) -> float:
+    """max over θ of |got - want| / |want|."""
+    return max(abs(got[k] - v) / abs(v) for k, v in want.items())
+
+
+def test_fitted_switch_time_crossing_an_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """From t_sw = 0.9 the boundary crosses the observation at 1.0 to 1.2."""
+    spy = _Spy(monkeypatch)
+    conditions = _switch_conditions()
+    got = _switch_fit(conditions, NATIVE, 0.9)
+    [tree] = spy.fits
+    assert [p.native for p in tree.hosts] == [True]
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+    want = _switch_fit(conditions, SCIPY, 0.9)
+    assert _max_rel(got, want) < 1e-6
+
+
+def test_fit_starting_on_an_observation_time_converges() -> None:
+    """t_sw = 1.0 puts the boundary on the observation at 1.0 (a kink)."""
+    got = _switch_fit(_switch_conditions(), NATIVE, 1.0)
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def test_moving_condition_that_also_sets_a_fitted_rate_constant() -> None:
+    """Every fitted name is bound at θ, also k_in the second step scales."""
+    got = _switch_fit(_switch_conditions(scaled_k_in=True), NATIVE, 0.9)
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def test_moving_jacobian_matches_central_differences() -> None:
+    """Forward sensitivities with the shift terms against central FD.
+
+    Near (not on) a crossing: t_sw = 0.98, the observation at 1.0 just
+    after the boundary; h keeps both sides of the difference there.
+    Max-abs relative error over the observations, per parameter.
+    """
+    m = _switch_model()
+    point = {"k_in": 1.3, "k_out": 0.6, "t_sw": 0.98}
+    m.update_parameters(point)
+    scenario = sc._scenarios(**_switch_scenario())["switch"]
+    times = np.asarray(SWITCH_TIMES)
+    sens = ac.sensitivities(m, scenario, times, list(point), default_runner(m))
+    derivatives = sens.unwrap_or_err().derivatives
+
+    def values(**updates: float) -> np.ndarray:
+        mm = _switch_model()
+        mm.update_parameters(point | updates)
+        res = ac.simulate(mm, scenario, times, default_runner(mm))
+        frame = res.unwrap_or_err().get_variables()[["x", "y"]]
+        return np.asarray(frame.loc[times], dtype=float)
+
+    for k, v in point.items():
+        h = 1e-6 * v
+        fd = (values(**{k: v + h}) - values(**{k: v - h})) / (2 * h)
+        got = np.asarray(derivatives[k].loc[times, ["x", "y"]], dtype=float)
+        assert np.abs(got - fd).max() / np.abs(fd).max() < 1e-4, k
+
+
+def test_host_exception_is_a_rejected_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An exception in the host callback fails that evaluation only."""
+    original = _native._host_rows
+    raised: list[int] = []
+
+    def host_rows(*args: Any, **kwargs: Any) -> Any:
+        evaluate = original(*args, **kwargs)
+        calls = [0]
+
+        def flaky(*a: Any, **kw: Any) -> Any:
+            calls[0] += 1
+            if calls[0] == 3:
+                raised.append(calls[0])
+                msg = "a host failure"
+                raise RuntimeError(msg)
+            return evaluate(*a, **kw)
+
+        return flaky
+
+    monkeypatch.setattr(_native, "_host_rows", host_rows)
+    got = _switch_fit(_switch_conditions(), NATIVE, 0.9)
+    assert raised == [3]
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def test_moving_duration_past_the_data_at_the_start_names_the_condition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """t_sw = 0.2 ends the run at 2.2, before the observation at 2.5."""
+    failures: list[str] = []
+    original = _native._run_tree
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return original(*args, **kwargs)
+        except _native._StartFailed as e:
+            failures.append(str(e))
+            raise
+
+    monkeypatch.setattr(_native, "_run_tree", run)
+    start = {"k_in": 2.0, "k_out": 0.9, "t_sw": 0.2}
+    got = _fit(
+        _switch_conditions(),
+        NATIVE,
+        start=start,
+        model=_switch_model(),
+        allow_failure=True,
+    )
+    assert got is None
+    want = (
+        "the model can't be simulated at the start values (switch): the data"
+        " times [2.5] are past the run's end"
+    )
+    assert failures == [want]
 
 
 def test_compiled_tree_equals_scipy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -197,13 +375,47 @@ def test_compiled_tree_equals_scipy(monkeypatch: pytest.MonkeyPatch) -> None:
         assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
 
 
-def test_only_host_conditions_fall_back_to_scipy(
+def test_only_python_host_conditions_fall_back_to_scipy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    want = _fit(_conditions([("light", sc.TIMES)]), SCIPY, postprocess_fn=lambda d: d)
     with caplog.at_level(logging.WARNING):
-        got = _fit(_conditions([("moving", [0.5, 1.0])], **_moving()), NATIVE)
+        got = _fit(
+            _conditions([("light", sc.TIMES)]), NATIVE, postprocess_fn=lambda d: d
+        )
     assert "no condition runs in the compiled tree" in caplog.text
-    assert np.isfinite(list(got.values())).all()
+    assert _max_rel(got, want) < 1e-6
+
+
+def test_moving_conditions_alone_fit_in_the_compiled_loop(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A tree without nodes: the native hosts are its only rows."""
+    spy = _Spy(monkeypatch)
+    conditions = _switch_conditions()
+    del conditions["light"]
+    with caplog.at_level(logging.WARNING):
+        got = _switch_fit(conditions, NATIVE, 0.9)
+    assert "scipy" not in caplog.text
+    [tree] = spy.fits
+    assert tree.wire.parent == []
+    assert [p.native for p in tree.hosts] == [True]
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def test_moving_condition_with_a_finite_difference_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner's finite differences: a Python host, not a native one."""
+    spy = _Spy(monkeypatch)
+    runner = KineticRunner(
+        integrator=partial(Native, **RUNNER_TOL), derivatives="finite_difference"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_runner", lambda: runner)
+    got = _switch_fit(_switch_conditions(), NATIVE, 0.9)
+    [tree] = spy.fits
+    assert [p.native for p in tree.hosts] == [False]
+    assert _max_rel(got, SWITCH_TRUE) < 1e-5
 
 
 _NEEDS = {

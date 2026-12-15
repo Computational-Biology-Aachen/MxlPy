@@ -793,9 +793,10 @@ def least_squares(
     slightly different points, the compiled loop exactly on the bound.
     Analysis-scenario conditions and joint fits run as op-tree fits
     (`_native_tree`): each `from` prefix once per evaluation, a condition the
-    executor can't run (no scenario, a moving switch time, ...) as a host
-    experiment evaluated in Python within the same compiled loop, logged at
-    INFO with its reason.
+    executor can't run (no scenario, an edit in a `from` chain, ...) as a host
+    experiment evaluated in Python within the same compiled loop, a moving
+    switch time as one re-lowered at every θ and run on the C executor,
+    logged at INFO with its reason.
     Fits the compiled loop can't express fall back to the scipy backend with a
     one-time warning: models that don't lower or use arrays, events, a
     `postprocess_fn`, fitted initial values or initial values depending on
@@ -989,8 +990,52 @@ def _common_settings(
     return only
 
 
+class _ExactJacobian(GradientResidual):
+    """A native host experiment's residual: its Jacobian never by finite differences.
+
+    A moving condition's Jacobian is its forward sensitivities with the exact
+    switch-time terms; where they fail, the evaluation fails (a rejected
+    step) instead of differencing across the moving boundaries.
+    """
+
+    def residuals(self, updates: dict[str, float]) -> Array:
+        """As `GradientResidual.residuals`; raises if the run ends before the data.
+
+        A trial θ that shortens the protocol past an observation fails (a
+        rejected step) instead of dropping that observation's residual, which
+        would reward the optimizer for shortening it.
+        """
+        pred = self._predict(updates)
+        # the prediction is aligned to the data's times: a time the run didn't
+        # reach is a row of NaN
+        if (
+            isinstance(pred, pd.DataFrame)
+            and not self._steady
+            and (missing := [float(t) for t in pred.index[pred.isna().all(axis=1)]])
+        ):
+            msg = f"the data times {missing} are past the run's end"
+            raise ValueError(msg)
+        return super().residuals(updates)
+
+    def _fall_back(self, reason: str) -> None:
+        # this evaluation fails; the next trial point tries forward again (a
+        # bad duration at one θ isn't a reason to give up on them)
+        raise RuntimeError(reason)
+
+    def _finite_difference(self, updates: dict[str, float]) -> Array:
+        del updates
+        msg = "forward sensitivities failed (a moving condition isn't differenced)"
+        raise RuntimeError(msg)
+
+
 def _on_native(
-    part: GradientResidual, backend: str, solver: int, rtol: float, atol: float
+    part: GradientResidual,
+    backend: str,
+    solver: int,
+    rtol: float,
+    atol: float,
+    *,
+    exact: bool = False,
 ) -> GradientResidual:
     """`part` with its runner on the tree's Native solver (one engine per fit).
 
@@ -1000,9 +1045,10 @@ def _on_native(
     """
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
+    kind = _ExactJacobian if exact else GradientResidual
     runner = part.settings.runner
     if not hasattr(runner, "integrator"):
-        return part
+        return kind(part.fn.func, part.settings) if exact else part
     method = {v: k for k, v in SOLVERS.items()}[solver]
     integrator = partial(
         Native,
@@ -1014,19 +1060,25 @@ def _on_native(
     try:
         runner = replace(cast(Any, runner), integrator=integrator)
     except TypeError:
-        return part
+        return kind(part.fn.func, part.settings) if exact else part
     settings = replace(part.settings, runner=runner)
-    return GradientResidual(part.fn.func, settings)
+    return kind(part.fn.func, settings)
 
 
 def _host_rows(
     residual: GradientResidual | _JointGradient,
     parts: list[tuple[GradientResidual, dict[str, str], float]],
-    hosts: list[int],
+    hosts: list[_tree.HostPart],
     settings: tuple[str, int, float, float],
 ) -> Any:
-    """`evaluate(part, updates, want_jac)` of the host experiments (parts `hosts`)."""
-    on_native = {i: _on_native(parts[i][0], *settings) for i in hosts}
+    """`evaluate(part, updates, want_jac)` of the host experiments `hosts`.
+
+    Each runs on the tree's Native solver; a native host (a moving condition)
+    with exact Jacobians only (`_ExactJacobian`).
+    """
+    on_native = {
+        h.index: _on_native(parts[h.index][0], *settings, exact=h.native) for h in hosts
+    }
 
     def evaluate(
         i: int,
@@ -1088,7 +1140,7 @@ def _run_tree(
         _host_rows(
             residual,
             parts,
-            [p.index for p in fit.hosts],
+            fit.hosts,
             (fit.backend, solver, rtol, atol),
         ),
     )
@@ -1119,6 +1171,8 @@ def _run_tree(
             if rc == _START_FAILED:
                 name = fit.failed_name(adapter.failed_experiment())
                 msg = f"the model can't be simulated at the start values ({name})"
+                if host.errors:
+                    msg += f": {host.errors[-1]}"
                 raise _StartFailed(msg)
             if rc != 0:
                 msg = f"the compiled fit couldn't start (code {rc})"

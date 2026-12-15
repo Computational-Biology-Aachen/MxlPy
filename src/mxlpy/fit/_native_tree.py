@@ -31,6 +31,15 @@ assignments (their chain factors run in Python), fitted initial values, a
 don't map one to one onto the recorded run, data of a target the run's
 model lacks, an edit that adds back a fitted parameter (C writes θ into the
 roots only, so its default would stay at θ's start) or a SWITCH C refuses.
+
+A moving condition is a native host (`HostPart.native`): its step ends and
+grid change with θ, so at every evaluation the host binds its durations
+(and every fitted name) at θ, re-partitions the data times into steps and
+runs it on the C executor's forward sensitivities (`run_forward`, exact
+dτ/dθ rows) from inside the callback. Its Jacobian is never by finite
+differences, and a trial θ whose run ends before an observation, or whose
+duration is negative or non-finite, fails the evaluation (a rejected step;
+at the start, the fit fails naming the condition).
 """
 
 from __future__ import annotations
@@ -81,11 +90,17 @@ _TARGET_STATE, _TARGET_DERIVED = 0, 1
 
 @dataclass
 class HostPart:
-    """A condition the host evaluates: residual rows of part `index` and why."""
+    """A condition the host evaluates: residual rows of part `index` and why.
+
+    `native`: a moving condition, re-lowered at every θ and run on the C
+    executor's forward sensitivities (`_conditions.sensitivities` ->
+    `run_forward`), its Jacobian never by finite differences.
+    """
 
     index: int
     rows: int
     reason: str
+    native: bool = False
 
 
 @dataclass
@@ -176,8 +191,12 @@ def _reason(residual: GradientResidual) -> str | None:
     ):
         return "the model has initial assignments"
     if moves(s.scenario):
-        return "a step duration is an expression (moving switch times)"
+        return MOVING
     return None
+
+
+MOVING = "a step duration is an expression (moving switch times)"
+"""`_reason` of a moving condition: a native host experiment (`HostPart.native`)."""
 
 
 def _model_for(
@@ -509,14 +528,24 @@ def build(
                 why = f"unknown name {e}"
         # with non-constant noise, two blocks per data point
         rows = int(np.asarray(residual.mask).sum()) * residual.n_blocks
-        fit.hosts.append(HostPart(i, rows, why))
+        # exact Jacobians only if the runner gives sensitivities (a runner
+        # asked for finite differences keeps them, as a Python host)
+        native = why == MOVING and residual._forward_problem() is None  # noqa: SLF001
+        fit.hosts.append(HostPart(i, rows, why, native=native))
         fit.host_names.append(_label(residual, i, labels))
     if not fit.wire.parent:
-        reasons = sorted({p.reason for p in fit.hosts})
-        msg = f"no condition runs in the compiled tree ({'; '.join(reasons)})"
-        raise NativeUnsupported(msg)
+        if not fit.hosts or not all(p.native for p in fit.hosts):
+            reasons = sorted({p.reason for p in fit.hosts})
+            msg = f"no condition runs in the compiled tree ({'; '.join(reasons)})"
+            raise NativeUnsupported(msg)
+        # moving conditions alone: a tree without nodes (C needs one model)
+        residual, source, _ = parts[fit.hosts[0].index]
+        executor = Executor(residual.settings.model, cast("Any", None), in_place=True)
+        mo = nt._compiled_model(executor, (), fit.backend)  # noqa: SLF001
+        _model_for(fit, mo, source, keys)
     for p, name in zip(fit.hosts, fit.host_names, strict=True):
-        _LOGGER.info("Fit condition %s is evaluated in Python: %s", name, p.reason)
+        where = "re-lowered at every θ (native host)" if p.native else "in Python"
+        _LOGGER.info("Fit condition %s is evaluated %s: %s", name, where, p.reason)
     _derived(fit)
     return fit
 
