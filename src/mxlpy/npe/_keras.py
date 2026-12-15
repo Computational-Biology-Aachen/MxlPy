@@ -177,7 +177,7 @@ class SteadyStateTrainer:
         )
 
         if len(self.losses) > 0:
-            losses.index += self.losses[-1].index[-1]
+            losses.index += self.losses[-1].index[-1] + 1
         self.losses.append(losses)
         return self
 
@@ -272,7 +272,7 @@ class TimeCourseTrainer:
         )
 
         if len(self.losses) > 0:
-            losses.index += self.losses[-1].index[-1]
+            losses.index += self.losses[-1].index[-1] + 1
         self.losses.append(losses)
         return self
 

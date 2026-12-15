@@ -587,7 +587,7 @@ class Trainer:
             loss_fn=self.loss_fn,
         )
         if len(self.losses) > 0:
-            losses.index += self.losses[-1].index[-1]
+            losses.index += self.losses[-1].index[-1] + 1
         self.losses.append(losses)
         return self
 
