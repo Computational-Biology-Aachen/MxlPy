@@ -1,0 +1,336 @@
+{
+ "name": "adjoint_switch",
+ "description": "Structure switches isomer -> decay -> isomer: kept slots' cotangents go back to their source index, y's added back at its default (0, no row), r's back at its fitted value (a unit default row: its cotangent lands in dr); per-row layouts change across a SWITCH.",
+ "model": "isomer",
+ "definition": {
+  "variables": {
+   "y": {
+    "rhs": "k * x - r * y",
+    "initial": 0.0
+   },
+   "x": {
+    "rhs": "-(k * x - r * y)",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "r": 0.25,
+   "k": 0.5,
+   "x0": 2.0
+  },
+  "fns": {
+   "r_from_k": {
+    "r": "k / 2"
+   }
+  },
+  "link": [
+   [
+    1.0,
+    1.0
+   ]
+  ]
+ },
+ "wrt": [
+  "k",
+  "r"
+ ],
+ "directions": [
+  "k",
+  "r"
+ ],
+ "solvers": [
+  0,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-05,
+ "atol": 1e-08,
+ "roots": [
+  {
+   "x": {
+    "y": 0.0,
+    "x": 4.0
+   },
+   "p": {
+    "r": 0.25,
+    "k": 0.5,
+    "x0": 2.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "isomer",
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "decay",
+     "src_x": [
+      1
+     ],
+     "src_p": [
+      1,
+      2,
+      -1
+     ],
+     "defaults": [
+      0.0
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "isomer",
+     "src_x": [
+      -1,
+      0
+     ],
+     "src_p": [
+      -1,
+      0,
+      1
+     ],
+     "defaults": [
+      0.0,
+      0.25
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       1.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "isomer": {
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "-(k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "x0": 2.0
+    },
+    "fns": {
+     "r_from_k": {
+      "r": "k / 2"
+     }
+    },
+    "link": [
+     [
+      1.0,
+      1.0
+     ]
+    ]
+   },
+   "directions": [
+    "r",
+    "k"
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  },
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k"
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  }
+ },
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 4.0,
+     "y": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 2.592977473976039,
+     "y": 1.4070225260239608
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 2.592977473976039
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 1.5727203379106849
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 1.5727203379106849,
+     "y": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 3.0,
+    "x": {
+     "x": 1.0195071022665976,
+     "y": 0.5532132356440873
+    }
+   }
+  ],
+  "checkpoints": [],
+  "gradient": {
+   "k": -1.6716142073141358,
+   "r": -0.03134945474875291
+  },
+  "root_lambda": [
+   {
+    "y": 2.2663119578569386,
+    "x": 2.1386806991259197
+   }
+  ]
+ },
+ "cotangents": [
+  {
+   "x": 1.0,
+   "y": 0.5
+  },
+  {
+   "x": -1.0,
+   "y": 2.0,
+   "kx": 1.0
+  },
+  {
+   "x": 0.5
+  },
+  {
+   "x": 1.0,
+   "kx": -2.0
+  },
+  {
+   "y": 1.0
+  },
+  {
+   "x": 2.0,
+   "y": -1.0,
+   "kx": 0.5
+  }
+ ]
+}

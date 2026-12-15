@@ -1,0 +1,190 @@
+{
+ "name": "adjoint_decay_rows",
+ "description": "Cotangents on every row of one time course (the last one is the final state), a derived value's (kx = k x) through derived_grad; \u03bb at the root.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k"
+ ],
+ "directions": [
+  "k"
+ ],
+ "solvers": [
+  0,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-05,
+ "atol": 1e-08,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.0,
+      0.5,
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k"
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  }
+ },
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 4.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 3.1152031322856195
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 2.4261226388505337
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 1.4715177646857693
+    }
+   }
+  ],
+  "checkpoints": [],
+  "gradient": {
+   "k": -8.487997788686972
+  },
+  "root_lambda": [
+   {
+    "x": 2.5594198102324492
+   }
+  ]
+ },
+ "cotangents": [
+  {
+   "x": 1.0
+  },
+  {
+   "x": -0.5
+  },
+  {
+   "x": 2.0
+  },
+  {
+   "x": 1.5,
+   "kx": 1.0
+  }
+ ]
+}

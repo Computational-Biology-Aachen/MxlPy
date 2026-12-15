@@ -1,0 +1,673 @@
+# Copyright 2026 Marvin van Aalst, Anna Matuszyńska
+
+"""Op-tree adjoints in mxl-solvers' C executor (#301, #288 Phase 2).
+
+`scenario_pullback` hands op trees of a `Native` integrator here: one taped
+call (`mxn_run_tree_taped`) runs every root with its `from` continuations,
+each op a fresh IVP recorded on the discrete-adjoint tape, and
+`mxn_tree_backward` pulls cotangents back through the whole tree, each shared
+prefix once. The ops below a root's leading `Edit` / `SetValues` lower as in
+`analysis._native_tree` (mode `adjoint`: the grid of `AdjointRecorder`, so
+`simulated` has the per-op Python path's rows); the leading ops run in
+Python, and so does their VJP (`_tree._op_vjp` on their records).
+
+θ of the C call: per root, one direction per compiled parameter name of the
+call's structures (root P seeds of the root's own parameters, SWITCH default
+rows of the names an `Edit` adds), so the backward pass returns each root's
+in-force parameter cotangents by name, as `_tree._tree_pullback` carries them.
+
+The per-op Python path (`_tree`) stays the reference and the fallback, for
+trees this module raises `NativeUnsupported` on: no `Native` integrator,
+events, `return_rhs`, models Native can't lower, moving step boundaries
+(expression durations: their τ rows aren't lowered yet), `initialise` below a
+root, a SET of a parameter an initial assignment reads, and any node failing
+in the taped forward (including a single op's tape over `max_tape_bytes`).
+
+Taped runs share one tape slot per solver library (op_tree_host.c keeps one
+live tape): a pullback whose tape was replaced by a later one re-runs its
+forward before its next backward.
+"""
+
+from __future__ import annotations
+
+import logging
+import weakref
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+
+from mxlpy.integrators._native.compiled import NativeUnsupported, cached
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
+    from mxlpy.analysis._native_tree import Lowering, Rows, _Model, _NodeInfo
+    from mxlpy.analysis._ops import Checkpoint, Executor, OpRecord, TreeNode
+    from mxlpy.integrators import IntegratorType
+    from mxlpy.types import DynamicModel
+
+    from ._tree import OpVjp
+
+__all__ = ["NativeTree", "adjoint_eligible", "native_tree"]
+
+_LOGGER = logging.getLogger(__name__)
+
+# op_tree.h
+_OT_OK = 0
+_OT_FLAG_TAPE = 1
+_OT_UNSUPPORTED = -103
+
+
+def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
+    """Why `roots` can't run their adjoint in the C executor, None if they can.
+
+    One `Native` integrator (Radau, LSODA, CVODE BDF / Adams) for every
+    scenario, no events, no `return_rhs`, models Native lowers without arrays
+    or data in every structure, and no moving step boundary.
+    """
+    from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+    from mxlpy.analysis._ops import IntegrateTo  # noqa: PLC0415
+
+    settings = set()
+    stack = list(roots)
+    while stack:
+        n = stack.pop()
+        try:
+            settings.add(nt.solver_settings(executor.integrator(n.scenario)))
+        except NativeUnsupported as e:
+            return str(e)
+        if n.scenario.return_rhs:
+            return "the scenario returns its right-hand side"
+        if any(
+            isinstance(op, IntegrateTo) and (op.start is not None or op.end is not None)
+            for op in n.ops
+        ):
+            return "a moving step boundary (expression duration)"
+        stack += n.children
+    if len(settings) != 1:
+        return "the scenarios use different integrators"
+    for root in roots:
+        for structure in sorted(nt._tree_structures(root)):  # noqa: SLF001
+            m = executor.model_for(structure)
+            if getattr(m, "_events", None):
+                return "the model has events"
+            try:
+                nt.lowered(m)
+            except NativeUnsupported as e:
+                return str(e)
+    return None
+
+
+###############################################################################
+# The tape slot
+###############################################################################
+
+
+@dataclass
+class _Slot:
+    """The live tape of one solver library and the model handles it was run with."""
+
+    # weak: a dropped pullback's finalizer frees its tape and handles
+    owner: weakref.ReferenceType[NativeTree] | None = None
+    handles: list[int] = field(default_factory=list)
+
+    def holds(self, tree: NativeTree) -> bool:
+        return self.owner is not None and self.owner() is tree
+
+
+_SLOTS: dict[str, _Slot] = {}
+
+
+def _release(call: Callable[[str, list[Any]], Any], slot: _Slot) -> None:
+    """Free the slot's tape and its handles (holding Native's lock)."""
+    call("mxn_tape_free", [])
+    call("mxn_tree_free", [])
+    for h in slot.handles:
+        call("mxn_model_remove", [("i", h)])
+    slot.owner, slot.handles = None, []
+
+
+def _finalize(backend: str, owner: weakref.ReferenceType[NativeTree]) -> None:
+    from mxlpy.analysis._native_tree import _library  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    with _LOCK:
+        slot = _SLOTS.get(backend)
+        if slot is not None and slot.owner is owner:
+            _release(_library(backend), slot)
+
+
+###############################################################################
+# The taped tree
+###############################################################################
+
+
+@dataclass
+class _Root:
+    """A root's start after its leading ops, and their records (Python VJPs)."""
+
+    start: Checkpoint
+    lead: list[OpRecord]
+    model: int
+
+
+@dataclass(eq=False)
+class NativeTree:
+    """A taped C run of an op tree: its rows and its backward pass.
+
+    `simulated` are the reported nodes' values, as `_tree._node_values` makes
+    them; calling `vjp(cotangents)` returns the summed adjoint at the roots'
+    start (`OpVjp`) or raises `_VjpFailed`.
+    """
+
+    backend: str
+    settings: Any
+    lowering: Lowering
+    roots: list[_Root]
+    names: list[str]
+    columns: list[str]
+    derived: list[list[str]]
+    adjoint_fns: list[Any]
+    reported: dict[int, str]
+    max_tape_bytes: float
+    rows: Rows | None = None
+    simulated: dict[str, pd.DataFrame | pd.Series] = field(default_factory=dict)
+    _points: dict[int, list[tuple[float, list[int]]]] = field(default_factory=dict)
+    _ref: weakref.ReferenceType[NativeTree] | None = field(default=None, repr=False)
+
+    @property
+    def models(self) -> list[_Model]:
+        return self.lowering.models
+
+    # Forward ##################################################################
+
+    def _root_p(self) -> list[np.ndarray]:
+        return [
+            np.array(
+                [r.start.parameters[k] for k in self.models[r.model].low.par_names],
+                dtype=float,
+            )
+            for r in self.roots
+        ]
+
+    def _root_seeds(self) -> np.ndarray:
+        """Root P seeds: d p / d θ, θ = (root, name) blocks."""
+        n_wrt = len(self.roots) * len(self.names)
+        index = {k: i for i, k in enumerate(self.names)}
+        out = []
+        for b, r in enumerate(self.roots):
+            par_names = self.models[r.model].low.par_names
+            seed = np.zeros((n_wrt, len(par_names)))
+            for j, k in enumerate(par_names):
+                seed[b * len(self.names) + index[k], j] = 1.0
+            out.append(seed.ravel())
+        return np.concatenate(out) if out else np.zeros(1)
+
+    def forward(self) -> Rows:
+        """Run the taped forward into the library's tape slot (holding Native's lock)."""
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+
+        call = nt._library(self.backend)  # noqa: SLF001
+        slot = _SLOTS.setdefault(self.backend, _Slot())
+        if slot.owner is not None:
+            _release(call, slot)
+        wire = self.lowering.wire
+        handles: list[int] = []
+        try:
+            for mo, derived, fns in zip(
+                self.models, self.derived, self.adjoint_fns, strict=True
+            ):
+                handles.append(
+                    nt._register(  # noqa: SLF001
+                        call,
+                        mo,
+                        None,
+                        derived=fns.adjoint.functions[2:4] if derived else None,
+                        n_derived=len(derived),
+                        taped=(fns.jacobian, fns.adjoint.functions[1]),
+                    )
+                )
+            args = nt._tree_args(wire, handles)  # noqa: SLF001
+            args[10] = (
+                "ints",
+                [
+                    _OT_FLAG_TAPE if c in (nt.OT_INTEGRATE, nt.OT_STEADY) else 0
+                    for c in wire.op_code
+                ],
+            )
+            root_x = np.array(
+                [
+                    r.start.variables[k]
+                    for r in self.roots
+                    for k in self.models[r.model].var_names
+                ],
+                dtype=float,
+            )
+            rc = int(
+                call(
+                    "mxn_run_tree_taped",
+                    [
+                        *args,
+                        ("doubles", root_x),
+                        ("doubles", np.concatenate(self._root_p() or [np.zeros(1)])),
+                        ("doubles", self._root_seeds()),
+                        ("doubles", np.array([r.start.offset for r in self.roots])),
+                        ("i", self.settings.solver),
+                        ("d", self.settings.rtol),
+                        ("d", self.settings.atol),
+                        ("i", self.settings.nmax),
+                        ("i", len(self.roots) * len(self.names)),
+                        ("d", self.max_tape_bytes),
+                    ],
+                )
+            )
+            if rc != 0:
+                msg = (
+                    f"the C executor refused the taped tree ({nt._STATUS.get(rc, rc)})"  # noqa: SLF001
+                )
+                raise NativeUnsupported(msg)  # noqa: TRY301
+            rows = nt.read_rows(call, self.models, wire, 0)
+        except BaseException:
+            call("mxn_tape_free", [])
+            call("mxn_tree_free", [])
+            for h in handles:
+                call("mxn_model_remove", [("i", h)])
+            raise
+        call("mxn_tree_free", [])
+        if self._ref is None:
+            self._ref = weakref.ref(self)
+            weakref.finalize(self, _finalize, self.backend, self._ref)
+        slot.owner, slot.handles = self._ref, handles
+        if bad := [
+            info.tree.scenario.name
+            for info in self.lowering.nodes
+            if int(rows.status[info.k]) != _OT_OK
+        ]:
+            _release(call, slot)
+            codes = {int(rows.status[i.k]) for i in self.lowering.nodes} - {_OT_OK}
+            why = ", ".join(str(nt._STATUS.get(c, c)) for c in sorted(codes))  # noqa: SLF001
+            msg = f"the taped forward failed in {bad} ({why})"
+            raise NativeUnsupported(msg)
+        return rows
+
+    # Rows -> values, cotangents ##############################################
+
+    def _outputs(self, info: _NodeInfo, offset: float) -> tuple[list[Any], float]:
+        """The node's outputs in op order: (op index, Emit/EmitState, run rows, offset)."""
+        assert self.rows is not None  # noqa: S101
+        node_rows = [r for r, k in enumerate(self.rows.node) if int(k) == info.k]
+        out: list[Any] = []
+        at = 0
+        for e in sorted([*info.emits, *info.states]):
+            if e in info.states:
+                out.append((e, info.states[e], [[node_rows[at]]], offset))
+                at += 1
+                continue
+            runs: list[list[int]] = []
+            while at < len(node_rows) and int(self.rows.op[node_rows[at]]) < e:
+                r = node_rows[at]
+                if not runs or int(self.rows.op[runs[-1][-1]]) != int(self.rows.op[r]):
+                    runs.append([])
+                runs[-1].append(r)
+                at += 1
+            out.append((e, info.emits[e], runs, offset))
+            offset += info.shifts[e]
+        return out, offset
+
+    def _frame(self, run: list[int]) -> pd.DataFrame:
+        """One op's rows with the requested columns (derived ones evaluated)."""
+        from mxlpy.simulation import Simulation  # noqa: PLC0415
+
+        assert self.rows is not None  # noqa: S101
+        mo = self.models[int(self.rows.model[run[0]])]
+        x = pd.DataFrame(
+            np.array([self.rows.x[r] for r in run]),
+            index=pd.Index(self.rows.t_local[run], dtype=float),
+            columns=mo.var_names,
+        )
+        if all(c in mo.var_names for c in self.columns):
+            return x.reindex(columns=self.columns)
+        params = dict(
+            zip(mo.low.par_names, map(float, self.rows.p[run[0]]), strict=True)
+        )
+        sim = Simulation(model=mo.m, raw_variables=[x], raw_parameters=[params])  # type: ignore[arg-type]
+        df = sim.get_combined()
+        return df.reindex(columns=[c for c in self.columns if c in df.columns])
+
+    def _emitted(self, runs: list[list[int]]) -> pd.DataFrame:
+        """An Emit's runs on the run clock, a time's first row kept (`_node_values`)."""
+        assert self.rows is not None  # noqa: S101
+        rows = [r for run in runs for r in run]
+        models = {int(self.rows.model[r]) for r in rows}
+        names = self.models[next(iter(models))].var_names if len(models) == 1 else []
+        if names and all(c in names for c in self.columns):
+            # variables only: no frames per op
+            idx = [names.index(c) for c in self.columns]
+            t = self.rows.t_local[rows]
+            _, first = np.unique(t, return_index=True)
+            keep = np.sort(first)
+            values = np.array([self.rows.x[rows[i]][idx] for i in keep])
+            return pd.DataFrame(
+                values.reshape(len(keep), len(idx)),
+                index=pd.Index(t[keep], dtype=float),
+                columns=self.columns,
+            )
+        df = pd.concat([self._frame(run) for run in runs])
+        return df.loc[~df.index.duplicated(keep="first")]
+
+    def collect(self) -> None:
+        """`simulated` of the reported nodes, and where each one's rows sit."""
+        from mxlpy.analysis._ops import Emit  # noqa: PLC0415
+
+        assert self.rows is not None  # noqa: S101
+        ends: dict[int, float] = {}
+        for info in self.lowering.nodes:
+            parent = self.lowering.wire.parent[info.k]
+            offset = self.roots[info.root].start.offset if parent < 0 else ends[parent]
+            outputs, ends[info.k] = self._outputs(info, offset)
+            points: list[tuple[float, list[int]]] = []
+            frames: list[pd.DataFrame] = []
+            for _, op, runs, at in outputs:
+                points.extend((at, run) for run in runs)
+                if (name := self.reported.get(info.k)) is None:
+                    continue
+                if not isinstance(op, Emit):
+                    r = runs[0][0]
+                    mo = self.models[int(self.rows.model[r])]
+                    row = pd.DataFrame(
+                        [
+                            dict(
+                                zip(
+                                    mo.var_names,
+                                    map(float, self.rows.x[r]),
+                                    strict=True,
+                                )
+                            )
+                        ],
+                        index=[at],
+                    )
+                    frames.append(
+                        row.reindex(columns=[c for c in self.columns if c in row])
+                    )
+                    continue
+                df = self._emitted(runs)
+                if op.keep is not None:
+                    times = df.index.to_numpy(dtype=float)
+                    df = df.iloc[[int(np.argmin(np.abs(times - k))) for k in op.keep]]
+                    df.index = pd.Index(op.keep, dtype=float)
+                df.index = df.index + at
+                frames.append(df if op.first or not frames else df.iloc[1:])
+            self._points[info.k] = points
+            if (name := self.reported.get(info.k)) is not None:
+                out = pd.concat(frames)
+                self.simulated[name] = (
+                    out.iloc[-1].rename(None)
+                    if info.tree.scenario.steady_state
+                    else out
+                )
+
+    def _cotangents(
+        self, cotangents: Mapping[str, pd.DataFrame | pd.Series]
+    ) -> np.ndarray:
+        """The rows' cotangents in the C layout (`_tree._leaf_cotangents`'s matching)."""
+        from ._tree import _close  # noqa: PLC0415
+
+        assert self.rows is not None  # noqa: S101
+        sizes = [
+            len(self.models[int(m)].var_names) + len(self.derived[int(m)])
+            for m in self.rows.model
+        ]
+        starts = np.concatenate([[0], np.cumsum(sizes)]).astype(int)
+        cot = np.zeros(max(int(starts[-1]), 1))
+        slots_of = [
+            {k: i for i, k in enumerate([*mo.var_names, *d])}
+            for mo, d in zip(self.models, self.derived, strict=True)
+        ]
+        for info in self.lowering.nodes:
+            name = self.reported.get(info.k)
+            if name is None or name not in cotangents:
+                continue
+            given = cotangents[name]
+            if isinstance(given, pd.Series):
+                given = given.to_frame().T
+                given.index = pd.Index([np.nan])
+            frame = given.astype(float).fillna(0.0)
+            values = frame.to_numpy(dtype=float)
+            times = frame.index.to_numpy(dtype=float)
+            left = np.ones(len(times), dtype=bool)
+            for offset, run in self._points[info.k]:
+                for r in run:
+                    t = float(self.rows.t_local[r]) + offset
+                    hit = left & (np.isnan(times) | _close(times, t))
+                    if not hit.any():
+                        continue
+                    left &= ~hit
+                    slots = slots_of[int(self.rows.model[r])]
+                    row = values[hit].sum(axis=0)
+                    for c, v in zip(frame.columns, row, strict=True):
+                        if v and (i := slots.get(c)) is not None:
+                            cot[starts[r] + i] += v
+            if left.any():
+                msg = f"Cotangent time points {list(times[left])} of {name!r} weren't simulated"
+                raise ValueError(msg)
+        return cot
+
+    # Backward #################################################################
+
+    def vjp(self, cotangents: Mapping[str, pd.DataFrame | pd.Series]) -> OpVjp:
+        """The adjoint at the roots' start: C's backward pass, then the leading ops'."""
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+        from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+        from ._tree import OpVjp, _op_vjp, _VjpFailed  # noqa: PLC0415
+
+        cot = self._cotangents(cotangents)
+        n_names = len(self.names)
+        grad = np.zeros(max(len(self.roots) * n_names, 1))
+        n_lam = sum(len(self.models[r.model].var_names) for r in self.roots)
+        lam = np.zeros(max(n_lam, 1))
+        with _LOCK:
+            call = nt._library(self.backend)  # noqa: SLF001
+            slot = _SLOTS.setdefault(self.backend, _Slot())
+            if not slot.holds(self):
+                try:
+                    self.forward()
+                except NativeUnsupported as e:
+                    raise _VjpFailed(RuntimeError(str(e))) from e
+            rc = int(
+                call(
+                    "mxn_tree_backward",
+                    [("doubles", cot), ("out", grad), ("out", lam)],
+                )
+            )
+            node = int(call("mxn_tape_failed_node", [])) if rc != 0 else -1
+        if rc == _OT_UNSUPPORTED:
+            msg = "Cotangents of a pure prefix only weight variables"
+            raise _VjpFailed(ValueError(msg))
+        if rc != 0:
+            msg = f"the taped backward pass failed ({nt._STATUS.get(rc, rc)}, node {node})"  # noqa: SLF001
+            raise _VjpFailed(RuntimeError(msg))
+        total: OpVjp | None = None
+        at = 0
+        for b, r in enumerate(self.roots):
+            var_names = self.models[r.model].var_names
+            carry = OpVjp(
+                pd.Series(lam[at : at + len(var_names)], index=var_names, dtype=float),
+                pd.Series(grad[b * n_names : (b + 1) * n_names], index=self.names),
+            )
+            at += len(var_names)
+            stack: list[pd.Series] = []
+            for record in reversed(r.lead):
+                carry = _op_vjp(record, None, carry, stack)
+            total = carry if total is None else total + carry
+        assert total is not None  # noqa: S101
+        return total
+
+
+def _derived_names(m: Any, var_names: list[str], columns: list[str]) -> list[str]:
+    known = set(m.ids)
+    return [c for c in columns if c not in var_names and c in known]
+
+
+def _adjoint_functions(mo: _Model, derived: list[str], backend: str) -> Any:
+    """The structure's Jacobian, adjoint over all its parameters and derived targets."""
+    from . import _discrete  # noqa: PLC0415
+
+    return cached(
+        mo.m,
+        ("op_tree_adjoint", backend, tuple(derived)),
+        lambda: _discrete._compile(mo.m, list(mo.low.par_names), derived, backend),  # noqa: SLF001
+    )
+
+
+def native_tree(
+    model: DynamicModel,
+    roots: list[TreeNode],
+    reported: Mapping[int, str],
+    wrt: list[str],
+    columns: list[str],
+    *,
+    integrator: IntegratorType,
+    displacement: float,
+    tolerance: float,
+    rel_norm: bool,
+    y0: dict[str, float] | None = None,
+) -> NativeTree:
+    """Run `roots` taped in the C executor; raises `NativeUnsupported` for the Python path.
+
+    `reported`: the requested name by id of the scenario; `y0`: initial
+    values in place of the model's (roots without `initialise`).
+    """
+    from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+    from mxlpy.analysis._ops import (  # noqa: PLC0415
+        AdjointRecorder,
+        Edit,
+        Executor,
+        NoDerivatives,
+        SetValues,
+    )
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    from . import _discrete  # noqa: PLC0415
+
+    executor = Executor(
+        model,
+        lambda _: integrator,
+        carrier=NoDerivatives(tolerance=tolerance, rel_norm=rel_norm),
+        # `model`'s parameter values are restored below
+        in_place=True,
+    )
+    if (why := adjoint_eligible(executor, roots)) is not None:
+        raise NativeUnsupported(why)
+    settings = nt.solver_settings(integrator)
+    table = nt._Table(executor, settings.backend)  # noqa: SLF001
+    for root in roots:
+        for structure in sorted(nt._tree_structures(root)):  # noqa: SLF001
+            table.get(structure)
+    names = sorted({k for mo in table.models for k in mo.low.par_names})
+    index = {k: i for i, k in enumerate(names)}
+    recorder = AdjointRecorder(
+        wrt=list(wrt),
+        columns=columns,
+        displacement=displacement,
+        tolerance=tolerance,
+        rel_norm=rel_norm,
+    )
+    block = [0]
+    n_wrt = len(roots) * len(names)
+
+    def switch_rows(
+        a: _Model,  # noqa: ARG001
+        b: _Model,  # noqa: ARG001
+        added_x: list[str],
+        added_p: list[str],
+    ) -> list[Any]:
+        rows = [np.zeros(n_wrt) for _ in added_x]
+        for k in added_p:
+            row = np.zeros(n_wrt)
+            row[block[0] * len(names) + index[k]] = 1.0
+            rows.append(row)
+        return rows
+
+    lowering = nt.Lowering(
+        table.models,
+        settings.backend,
+        resolve=table,
+        tolerance=tolerance,
+        rel_norm=rel_norm,
+        gradient=True,
+        mode="adjoint",
+        switch_rows=switch_rows,
+    )
+    starts: list[_Root] = []
+    reported_k: dict[int, str] = {}
+
+    def add(node: TreeNode, ops: list[Any], parent: int, model_k: int) -> None:
+        info = lowering.node(node, ops, parent, model_k, record=True)
+        info.root = len(starts) - 1
+        if (name := reported.get(id(node.scenario))) is not None:
+            reported_k[info.k] = name
+        for child in node.children:
+            add(child, list(child.ops), info.k, info.end)
+
+    restore = dict(model.get_parameter_values())
+    try:
+        for b, root in enumerate(roots):
+            block[0] = b
+            cp = executor.initial()
+            if y0 is not None:
+                cp = replace(cp, variables={**cp.variables, **y0})
+            ops = list(root.ops)
+            lead: list[OpRecord] = []
+            for _ in range(2):
+                match ops:
+                    case [Edit(structure=structure) as op, *_] if not lead:
+                        after = executor._edit(cp, structure)  # noqa: SLF001
+                        recorder.step(executor.model_for(structure), cp, after, op)
+                    case [SetValues() as op, *_]:
+                        after = executor._set(cp, op)  # noqa: SLF001
+                        m = executor.model_for(after.structure)
+                        executor._sync(m, after.parameters)  # noqa: SLF001
+                        recorder.set_values(m, cp, after, op)
+                    case _:
+                        break
+                lead.append(recorder.records[-1])
+                cp = after
+                ops.pop(0)
+            k = table.get(cp.structure)
+            mo = table.models[k]
+            if set(cp.variables) != set(mo.var_names) or not set(
+                mo.low.par_names
+            ) <= set(cp.parameters):
+                msg = "the checkpoint and the compiled model have other names"
+                raise NativeUnsupported(msg)
+            starts.append(_Root(cp, lead, k))
+            add(root, ops, -1, k)
+    except KeyError as e:
+        raise NativeUnsupported(str(e)) from e
+    finally:
+        current = model.get_parameter_values()
+        model.update_parameters({k: v for k, v in restore.items() if current[k] != v})
+    derived = [_derived_names(mo.m, mo.var_names, columns) for mo in table.models]
+    fns = [
+        _adjoint_functions(mo, d, settings.backend)
+        for mo, d in zip(table.models, derived, strict=True)
+    ]
+    tree = NativeTree(
+        backend=settings.backend,
+        settings=settings,
+        lowering=lowering,
+        roots=starts,
+        names=names,
+        columns=columns,
+        derived=derived,
+        adjoint_fns=fns,
+        reported=reported_k,
+        max_tape_bytes=_discrete._settings(integrator).max_tape_bytes,  # noqa: SLF001
+    )
+    with _LOCK:
+        tree.rows = tree.forward()
+    tree.collect()
+    return tree

@@ -231,11 +231,7 @@ def protocol_ops(protocol: pd.DataFrame, time_points: Array) -> list[Op]:
     t = 0 if it is a time point. Cells may be expressions (`Value` nodes,
     e.g. over fitted parameters, #288 Phase 3a); `Simulator` takes numbers
     only.
-    `Simulator.simulate_protocol_time_course` itself is unchanged. The Native
-    segmented discrete adjoint (`_discrete.forward(segments=...)`) stays a
-    recognised fast path for pure parameter-step protocols
-    (`adjoint_sensitivities._tree._native_fast_path`) until the Phase-1 C
-    executor.
+    `Simulator.simulate_protocol_time_course` itself is unchanged.
     """
     from mxlpy.simulator import _normalise_protocol_index  # noqa: PLC0415
 

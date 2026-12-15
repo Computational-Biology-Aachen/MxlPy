@@ -1,0 +1,179 @@
+{
+ "name": "adjoint_failure",
+ "description": "A node fails in the taped forward (a steady state that never comes): the backward pass returns its code and index, no partial gradient of the other root.",
+ "model": "growth",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "r",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "r": 1.0
+  },
+  "fns": {}
+ },
+ "wrt": [
+  "r"
+ ],
+ "directions": [
+  "r"
+ ],
+ "solvers": [
+  0,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-05,
+ "atol": 1e-08,
+ "roots": [
+  {
+   "x": {
+    "x": 0.0
+   },
+   "p": {
+    "r": 1.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  },
+  {
+   "x": {
+    "x": 0.0
+   },
+   "p": {
+    "r": 1.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-06,
+     "t_max": 100.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.0,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "growth": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "r",
+      "initial": 0.0
+     }
+    },
+    "parameters": {
+     "r": 1.0
+    },
+    "fns": {}
+   },
+   "directions": [
+    "r"
+   ],
+   "derived": {}
+  }
+ },
+ "expected": {
+  "status": [
+   "failed",
+   "skipped",
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 2,
+    "t": 0.0,
+    "x": {
+     "x": 0.0
+    }
+   },
+   {
+    "node": 2,
+    "t": 1.0,
+    "x": {
+     "x": 1.0
+    }
+   }
+  ],
+  "checkpoints": [],
+  "backward": {
+   "rc": "failed",
+   "node": 0
+  }
+ },
+ "cotangents": [
+  {
+   "x": 1.0
+  },
+  {
+   "x": 1.0
+  }
+ ]
+}

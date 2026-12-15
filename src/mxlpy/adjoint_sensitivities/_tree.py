@@ -27,13 +27,13 @@ executor (#278 / #280); the per-op VJPs map 1:1 onto its ops. No JAX executor.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pandas as pd
 
-from mxlpy.adjoint_sensitivities import _discrete
 from mxlpy.adjoint_sensitivities._core import (
     AdjointSensitivities,
     Pullback,
@@ -48,12 +48,15 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mxlpy.adjoint_sensitivities._core import _Method
+    from mxlpy.adjoint_sensitivities._native_tree import NativeTree
     from mxlpy.analysis._ops import OpRecord, TreeNode
     from mxlpy.analysis._spec import Scenario
     from mxlpy.integrators import IntegratorType
     from mxlpy.types import Array, ArrayLike, DerivativeMethod, DynamicModel
 
 __all__ = ["OpVjp", "ScenarioPullback", "scenario_pullback"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 ###############################################################################
@@ -539,6 +542,8 @@ class ScenarioPullback:
     _derivatives: dict[str, dict[str, pd.DataFrame | pd.Series]] = field(
         default_factory=dict, repr=False
     )
+    # the taped C run (`_native_tree`), in place of `_trees`
+    _native: NativeTree | None = field(default=None, repr=False)
 
     def __call__(
         self, cotangents: Mapping[str, pd.DataFrame | pd.Series]
@@ -566,7 +571,11 @@ class ScenarioPullback:
                 )
             )
         try:
-            vjps = [_tree_pullback(tree, cotangents) for tree in self._trees]
+            vjps = (
+                [self._native.vjp(cotangents)]
+                if self._native is not None
+                else [_tree_pullback(tree, cotangents) for tree in self._trees]
+            )
         except _VjpFailed as e:
             return Result(e.cause)
         total = vjps[0]
@@ -607,21 +616,48 @@ class ScenarioPullback:
         )
 
 
-def _native_fast_path(
-    model: DynamicModel, protocol: pd.DataFrame, integrator: IntegratorType
-) -> bool:
-    """Whether a protocol takes the Native segmented discrete adjoint.
+def _native_pullback(
+    model: DynamicModel,
+    roots: list[TreeNode],
+    reported: Mapping[int, str],
+    wrt: list[str],
+    columns: list[str],
+    *,
+    integrator: IntegratorType,
+    displacement: float,
+    tolerance: float = 1e-6,
+    rel_norm: bool = False,
+    y0: dict[str, float] | None = None,
+) -> ScenarioPullback | None:
+    """The tree's discrete adjoint in mxl-solvers' C executor, None for the per-op path.
 
-    Pure numeric parameter-step protocols (no state sets, no expressions)
-    with a Native integrator: `_discrete.forward(segments=...)`, one C call,
-    one tape. Deleted once the Phase-1 C executor runs the op tree.
+    `_native_tree.native_tree`: one taped C call; a tree it can't run
+    (logged at debug level) runs op by op in Python.
     """
-    parameters = set(model.get_parameter_names())
-    numeric = all(pd.api.types.is_numeric_dtype(dtype) for dtype in protocol.dtypes)
-    return (
-        _discrete.supports(integrator)
-        and numeric
-        and set(protocol.columns) <= parameters
+    from mxlpy.adjoint_sensitivities import _native_tree  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import NativeUnsupported  # noqa: PLC0415
+
+    try:
+        tree = _native_tree.native_tree(
+            model,
+            roots,
+            reported,
+            wrt,
+            columns,
+            integrator=integrator,
+            displacement=displacement,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+            y0=y0,
+        )
+    except NativeUnsupported as e:
+        _LOGGER.debug("The adjoint runs op by op in Python: %s", e)
+        return None
+    return ScenarioPullback(
+        simulated=tree.simulated,
+        wrt=list(wrt),
+        method="discrete_adjoint",
+        _native=tree,
     )
 
 
@@ -671,6 +707,19 @@ def _protocol_tree_pullback(
             Emit("protocol", tuple(float(t) for t in times)),
         ],
     )
+    if method == "discrete_adjoint" and (
+        native := _native_pullback(
+            model,
+            [node],
+            {id(node.scenario): "protocol"},
+            list(wrt),
+            columns,
+            integrator=integrator,
+            displacement=displacement,
+            y0=y0,
+        )
+    ):
+        return Result(native.leaf("protocol"))
     recorder = AdjointRecorder(
         wrt=list(wrt),
         method="continuous_adjoint" if method == "continuous_adjoint" else method,
@@ -1004,6 +1053,20 @@ def scenario_pullback(
 
     if first == "finite_difference":
         return finite_difference()
+    if first == "discrete_adjoint" and (
+        native := _native_pullback(
+            model,
+            roots,
+            reported,
+            wrt,
+            columns,
+            integrator=integrator,
+            displacement=displacement,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+        )
+    ):
+        return Result(native)
     per_op = {
         "discrete_adjoint": "discrete_adjoint"
         if method == "discrete_adjoint"

@@ -640,24 +640,18 @@ def _discrete_pullback(
     columns: list[str],
     wrt: list[str],
     *,
-    protocol: pd.DataFrame | None,
     y0: dict[str, float] | None,
     integrator: IntegratorType,
     displacement: float,
 ) -> Result[Pullback]:
-    """Discrete adjoint of `Native`'s solver, over a recorded forward solve."""
-    if protocol is not None:
-        _check_protocol(model, protocol)
+    """Discrete adjoint of `Native`'s solver, over a recorded forward solve.
+
+    Protocols don't come here: they run on the op tree (`_build`).
+    """
     var_names = model.get_variable_names()
     compiled_wrt, chain, s0 = _chain_factors(
         model, wrt, y0_from_model=y0 is None, displacement=displacement
     )
-    segments = None
-    if protocol is not None:
-        segments = [
-            (s.end, s.overrides)
-            for s in _segments(model, protocol, float(times[-1]), [], [])
-        ]
     res = _discrete.forward(
         model,
         times,
@@ -665,7 +659,6 @@ def _discrete_pullback(
         compiled_wrt,
         x0=_x0(model, y0),
         integrator=integrator,
-        segments=segments,
     )
     if isinstance(res, Exception):
         return Result(res)
@@ -699,14 +692,14 @@ def _continuous_pullback(
     columns: list[str],
     wrt: list[str],
     *,
-    protocol: pd.DataFrame | None,
     y0: dict[str, float] | None,
     integrator: IntegratorType,
     displacement: float,
 ) -> Result[Pullback]:
-    """Continuous adjoint, in compiled code for `Native` (Radau, LSODA)."""
-    if protocol is not None:
-        _check_protocol(model, protocol)
+    """Continuous adjoint, in compiled code for `Native` (Radau, LSODA).
+
+    Protocols don't come here: they run on the op tree (`_build`).
+    """
     compiled_wrt, chain, s0 = _chain_factors(
         model, wrt, y0_from_model=y0 is None, displacement=displacement
     )
@@ -723,7 +716,6 @@ def _continuous_pullback(
                 chain=chain,
                 s0=s0,
                 x0=x0,
-                protocol=protocol,
                 integrator=integrator,
             )
         except _native.NativeUnsupported as e:
@@ -737,7 +729,6 @@ def _continuous_pullback(
         chain=chain,
         s0=s0,
         x0=x0,
-        protocol=protocol,
         integrator=integrator,
     )
 
@@ -752,7 +743,6 @@ def _compiled_continuous(
     chain: Array,
     s0: Array,
     x0: Array,
-    protocol: pd.DataFrame | None,
     integrator: IntegratorType,
 ) -> Result[Pullback]:
     """Continuous adjoint compiled by `Native`.
@@ -775,7 +765,6 @@ def _compiled_continuous(
                 compiled_wrt,
                 x0=x0,
                 integrator=integrator,
-                protocol=protocol,
             )
 
     first = run(pd.DataFrame(0.0, index=times, columns=columns))
@@ -821,7 +810,6 @@ def _python_continuous(
     chain: Array,
     s0: Array,
     x0: Array,
-    protocol: pd.DataFrame | None,
     integrator: IntegratorType,
 ) -> Result[Pullback]:
     """The forward trajectory is interpolated once, λ solved per call."""
@@ -839,7 +827,7 @@ def _python_continuous(
     f, f_constant_names = compile_rhs(model)
     segments = _segments(
         model,
-        protocol if times[-1] > 0 else None,
+        None,
         float(times[-1]),
         vjp_p.constant_names,
         f_constant_names,
@@ -1245,11 +1233,10 @@ def protocol_time_course_pullback(
     method
         As for `time_course_pullback`: `auto` uses adjoints where they are
         cheaper (see `uses_adjoint`) and forward sensitivities otherwise, or
-        finite differences for models with events. Native parameter-step
-        protocols use the segmented compiled adjoints; otherwise adjoints and
-        forward sensitivities run over the protocol's ops, a fresh IVP per
-        step (#288 Phase 2c), whose gradient is that of this split
-        computation
+        finite differences for models with events. Adjoints and forward
+        sensitivities run over the protocol's ops, a fresh IVP per step
+        (#288 Phase 2c; with `Native`, the discrete adjoint is one taped
+        C op-tree run), whose gradient is that of this split computation
     displacement
         Relative step of the finite differences. Models with switches
         narrower than the step need a smaller one, see
@@ -1327,20 +1314,8 @@ def _time_course_pullback(
             # Only a requested forward method raises instead of falling back
             # to finite differences
             forward_method="forward" if method == "forward" else "auto",
-            lowered=protocol is not None
-            and not _native_fast_path(model, protocol, integrator),
         ),
     )
-
-
-def _native_fast_path(
-    model: DynamicModel, protocol: pd.DataFrame, integrator: IntegratorType
-) -> bool:
-    from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
-        _native_fast_path as fast,
-    )
-
-    return fast(model, protocol, integrator)
 
 
 def _first_pullback(
@@ -1407,12 +1382,10 @@ def _build(
     integrator: IntegratorType,
     displacement: float,
     forward_method: ForwardMethod,
-    lowered: bool = False,
 ) -> Result[Pullback]:
-    if lowered and protocol is not None and method in _ADJOINTS:
+    if protocol is not None and method in _ADJOINTS:
         # #288 Phase 2c: protocols lower onto the op tree for the generic
-        # adjoint; Native parameter-step protocols keep the segmented
-        # adjoints below until the Phase-1 C executor
+        # adjoint (Native: one taped C op-tree run, #301)
         from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
             _protocol_tree_pullback,
         )
@@ -1434,7 +1407,6 @@ def _build(
             times,
             columns,
             wrt,
-            protocol=protocol,
             y0=y0,
             integrator=integrator,
             displacement=displacement,
@@ -1445,7 +1417,6 @@ def _build(
             times,
             columns,
             wrt,
-            protocol=protocol,
             y0=y0,
             integrator=integrator,
             displacement=displacement,

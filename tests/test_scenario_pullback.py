@@ -314,15 +314,6 @@ def test_protocol_ops_split_points_by_step() -> None:
     ]
 
 
-def test_native_fast_path_only_for_parameter_steps() -> None:
-    from mxlpy import make_protocol  # noqa: PLC0415
-    from mxlpy.adjoint_sensitivities._tree import _native_fast_path  # noqa: PLC0415
-
-    protocol = make_protocol([(1.0, {"s_in": 2.0})])
-    assert _native_fast_path(_model(), protocol, NATIVE)
-    assert not _native_fast_path(_model(), protocol, SCIPY)
-
-
 def test_scenarios_are_reported_by_their_requested_names() -> None:
     sc = _scenarios()
     pb = adjoint_sensitivities.scenario_pullback(
@@ -366,3 +357,114 @@ def test_protocol_output_at_its_start_and_step_ends(method: str) -> None:
     assert (
         _rel(pb(cot).unwrap_or_err().gradient, fd(cot).unwrap_or_err().gradient) < 1e-6
     )
+
+
+def _per_op(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force the per-op Python path (no taped C run)."""
+    from mxlpy.adjoint_sensitivities import _tree  # noqa: PLC0415
+
+    monkeypatch.setattr(_tree, "_native_pullback", lambda *_, **__: None)
+
+
+@pytest.mark.parametrize("backend", ["llvm", "wasm"])
+def test_c_tree_adjoint_equals_the_per_op_path(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The taped C run (#301) and the per-op discrete adjoint split the tree alike.
+
+    Same ops, same solver: values and gradients agree to solver tolerance
+    (rel. L∞ over the gradient), every leaf, the pure prefix and λ included.
+    """
+    from mxlpy.integrators._native.backends import problem  # noqa: PLC0415
+
+    if problem(backend) is not None:
+        pytest.skip(f"no {backend} backend")
+    integrator = functools.partial(
+        Native, rtol=1e-11, atol=1e-12, backend=cast("Any", backend)
+    )
+    names = ["dark", *LEAVES]
+    c, _ = _pullbacks(names, integrator, "discrete_adjoint", 1e-4)
+    assert c._native is not None
+    with monkeypatch.context() as mp:
+        _per_op(mp)
+        py, _ = _pullbacks(names, integrator, "discrete_adjoint", 1e-4)
+    assert py._native is None
+    for name in names:
+        np.testing.assert_allclose(
+            np.asarray(c.simulated[name]), np.asarray(py.simulated[name]), rtol=1e-8,
+            atol=1e-10,
+        )  # fmt: skip
+    cot = _cotangents(c.simulated)
+    got, want = c(cot).unwrap_or_err(), py(cot).unwrap_or_err()
+    assert _rel(got.gradient, want.gradient) < 1e-7
+    assert got.adjoint is not None
+    assert want.adjoint is not None
+    pd.testing.assert_index_equal(got.adjoint.columns, want.adjoint.columns)
+    np.testing.assert_allclose(got.adjoint, want.adjoint, rtol=1e-7, atol=1e-9)
+
+
+def test_c_tree_adjoint_survives_a_later_taped_run() -> None:
+    """One live tape per library: a replaced tape re-runs its forward before backward."""
+    pb, _ = _pullbacks(["light", "bolus"], NATIVE, "discrete_adjoint", 1e-4)
+    cot = _cotangents(pb.simulated)
+    first = pb(cot).unwrap_or_err().gradient
+    other, _ = _pullbacks(["steps"], NATIVE, "discrete_adjoint", 1e-4)
+    other(_cotangents(other.simulated)).unwrap_or_err()
+    pd.testing.assert_series_equal(pb(cot).unwrap_or_err().gradient, first)
+
+
+def test_moving_boundaries_run_op_by_op() -> None:
+    """Expression durations aren't lowered to C's τ rows yet: the per-op path runs."""
+    from mxlpy.adjoint_sensitivities._native_tree import (  # noqa: PLC0415
+        adjoint_eligible,
+    )
+    from mxlpy.analysis._ops import Executor, IntegrateTo, TreeNode  # noqa: PLC0415
+    from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
+
+    node = TreeNode(Scenario(name="s"), [IntegrateTo(1.0, end=_name("kf"))])
+    ex = Executor(_model(), lambda _: NATIVE)
+    assert (
+        adjoint_eligible(ex, [node]) == "a moving step boundary (expression duration)"
+    )
+
+
+def test_c_tree_adjoint_recomputes_under_a_small_tape_limit() -> None:
+    """Just under the tapes' total, C re-records op by op: the same gradient."""
+    import ctypes  # noqa: PLC0415
+
+    from mxlpy.adjoint_sensitivities._native_tree import _SLOTS  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    mxlpy_native = pytest.importorskip("mxlpy_native")
+    names = ["light", "steps"]
+    pb, _ = _pullbacks(names, NATIVE, "discrete_adjoint", 1e-4)
+    assert pb._native is not None
+    assert pb._native.backend == "llvm"
+    tape_bytes = mxlpy_native.load().mxn_tape_bytes
+    tape_bytes.restype = ctypes.c_double
+    with _LOCK:
+        assert _SLOTS["llvm"].holds(pb._native)
+        total = float(tape_bytes())
+    assert total > 0
+    cot = _cotangents(pb.simulated)
+    want = pb(cot).unwrap_or_err().gradient
+    small = functools.partial(Native, max_tape_bytes=total * 0.999)
+    pb2, _ = _pullbacks(names, small, "discrete_adjoint", 1e-4)
+    assert pb2._native is not None
+    pd.testing.assert_series_equal(pb2(cot).unwrap_or_err().gradient, want)
+
+
+def test_dropping_a_c_tree_pullback_frees_its_tape() -> None:
+    """The tape slot holds its pullback weakly: dropping it frees the C tape."""
+    import gc  # noqa: PLC0415
+
+    from mxlpy.adjoint_sensitivities._native_tree import _SLOTS  # noqa: PLC0415
+
+    pb, _ = _pullbacks(["light"], NATIVE, "discrete_adjoint", 1e-4)
+    assert pb._native is not None
+    slot = _SLOTS[pb._native.backend]
+    assert slot.holds(pb._native)
+    del pb
+    gc.collect()
+    assert slot.owner is None
+    assert slot.handles == []

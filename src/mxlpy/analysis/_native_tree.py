@@ -131,6 +131,7 @@ _STATUS = {
     -105: "a singular steady-state Jacobian",
     -106: "non-finite values",
     -107: "Pop without Push",
+    -108: "the tape exceeds max_tape_bytes",
 }
 # Native's methods as mxl-solvers' solver ids (also the compiled fit's)
 SOLVERS = {"Radau": 0, "LSODA": 3, "CVODE_BDF": 4, "CVODE_Adams": 5}
@@ -380,7 +381,7 @@ class _Model:
     entry: Any = None
 
 
-type Mode = Literal["values", "forward", "fit"]
+type Mode = Literal["values", "forward", "fit", "adjoint"]
 
 
 @dataclass
@@ -586,7 +587,7 @@ class Lowering:
                     self._set(op, current)
                     m = self.models[current].m
                     if (
-                        self.mode == "forward"
+                        self.mode in ("forward", "adjoint")
                         and op.parameters
                         and ForwardCarrier._moves_assignments(m, op)  # noqa: SLF001
                     ):
@@ -640,7 +641,7 @@ class Lowering:
                     info.models |= run_models
                     run, pending = 0, False
                     run_models = set()
-                case EmitState() if self.mode == "values" or (
+                case EmitState() if self.mode in ("values", "adjoint") or (
                     self.mode == "fit" and record
                 ):
                     e = w.op(OT_EMIT_STATE)
@@ -672,7 +673,7 @@ class Lowering:
         """The times an `IntegrateTo` records, by `mode`."""
         if self.mode == "fit":
             return list((grids or {}).get(i, [float(op.t_end)]))
-        if self.mode == "forward":
+        if self.mode in ("forward", "adjoint"):
             return _forward_grid(op, t)
         end = float(op.t_end if op.t_eval is None else op.t_eval[-1])
         if end <= t:
@@ -910,25 +911,42 @@ def _register(
     *,
     derived: list[Any] | None = None,
     n_derived: int = 0,
+    taped: tuple[Any, Any] | None = None,
 ) -> int:
     """`mxn_model_add` of `model` (holding Native's lock); its handle.
 
     `derived`: compiled derived targets and their gradients [d/dx, d/dp] (a
-    fit's), with `n_derived` outputs.
+    fit's), with `n_derived` outputs. `taped`: the compiled Jacobian and
+    adjoint function (`mxn_model_set_vjp`) of a taped run, whose SETs need
+    their values' gradients.
     """
     from mxlpy.integrators._native.calls import pointers  # noqa: PLC0415
 
     n_y, n_p = len(model.var_names), len(model.low.par_names)
     fn_addrs = pointers([f.value for f in model.fns], len(model.fns))
     rhs = pointers([model.rhs], 1)[0]
+    if (sens is not None or taped is not None) and any(
+        f.gradient is None for f in model.fns
+    ):
+        msg = "a SET value without its gradient"
+        raise NativeUnsupported(msg)
+    grads: list[Any] = [
+        ("ptrs", pointers([f.gradient for f in model.fns], len(model.fns)))
+        if sens is not None or taped is not None
+        else ("null", None)
+    ]
     if sens is None:
         dirs: list[Any] = [("i", 0), ("ints", []), ("ptr", 0), ("ptr", 0)]
-        link: list[Any] = [("i", 0), ("doubles", np.zeros(1))]
-        grads: list[Any] = [("null", None)]
+        links = _link_matrix(model.m, model.var_names) if taped is not None else None
+        link: list[Any] = (
+            [
+                ("i", len(links)),
+                ("doubles", np.ascontiguousarray(links, dtype=float).ravel()),
+            ]
+            if links is not None and len(links)
+            else [("i", 0), ("doubles", np.zeros(1))]
+        )
     else:
-        if any(f.gradient is None for f in model.fns):
-            msg = "a SET value without its gradient"
-            raise NativeUnsupported(msg)
         direct = 0 if sens.aug_direct is None else pointers([sens.aug_direct], 1)[0]
         dirs = [
             ("i", len(sens.dir_par)),
@@ -941,7 +959,6 @@ def _register(
             ("doubles", np.ascontiguousarray(sens.link, dtype=float).ravel()
              if len(sens.link) else np.zeros(1)),
         ]  # fmt: skip
-        grads = [("ptrs", pointers([f.gradient for f in model.fns], len(model.fns)))]
     handle = int(
         call(
             "mxn_model_add",
@@ -949,7 +966,7 @@ def _register(
                 ("i", n_y),
                 ("i", n_p),
                 ("ptr", rhs),
-                ("ptr", 0),
+                ("ptr", pointers([taped[0]], 1)[0] if taped else 0),
                 *dirs,
                 *link,
                 ("i", len(fn_addrs)),
@@ -964,6 +981,17 @@ def _register(
     if handle < 0:
         msg = f"the C executor couldn't register the model (code {handle})"
         raise NativeUnsupported(msg)
+    if taped is not None:
+        rc = int(
+            call(
+                "mxn_model_set_vjp",
+                [("i", handle), ("ptr", pointers([taped[1]], 1)[0])],
+            )
+        )
+        if rc != 0:
+            call("mxn_model_remove", [("i", handle)])
+            msg = f"the C executor couldn't register the adjoint (code {rc})"
+            raise NativeUnsupported(msg)
     return handle
 
 
@@ -1013,8 +1041,6 @@ def call_tree(
             (np.zeros((w, len(mo.var_names))), np.zeros((w, len(mo.low.par_names))))
             for mo in starts
         ]
-    op_model, end_model = wire.models_of()
-    n_nodes = len(wire.parent)
 
     def flat(arrays: list[np.ndarray]) -> np.ndarray:
         return np.concatenate(
@@ -1049,59 +1075,69 @@ def call_tree(
             if rc != 0:
                 msg = f"the C executor refused the tree ({_STATUS.get(rc, rc)})"
                 raise NativeUnsupported(msg)
-            n_rows = int(call("mxn_tree_rows", []))
-            x_len = int(call("mxn_tree_x_len", []))
-            p_len = int(call("mxn_tree_p_len", []))
-            node = np.zeros(max(n_rows, 1), dtype=np.int32)
-            op = np.zeros(max(n_rows, 1), dtype=np.int32)
-            t_local = np.zeros(max(n_rows, 1))
-            x = np.zeros(max(x_len, 1))
-            p = np.zeros(max(p_len, 1))
-            s = np.zeros(max(w * x_len, 1))
-            dp = np.zeros(max(w * p_len, 1))
-            call(
-                "mxn_tree_get_rows",
-                [
-                    ("iout", node),
-                    ("iout", op),
-                    ("null", None),
-                    ("out", t_local),
-                    ("out", x),
-                    ("out", p),
-                    ("out", s) if w else ("null", None),
-                    ("out", dp) if w else ("null", None),
-                ],
-            )
-            status = np.zeros(max(n_nodes, 1), dtype=np.int32)
-            call("mxn_tree_status", [("iout", status)])
-            checkpoints = {}
-            sens_checkpoints = {}
-            for k, flag in enumerate(wire.flags):
-                if not flag & OT_NODE_CHECKPOINT:
-                    continue
-                mo = models[end_model[k]]
-                n_y, n_p = len(mo.var_names), len(mo.low.par_names)
-                cx, cp, oc = np.zeros(max(n_y, 1)), np.zeros(max(n_p, 1)), np.zeros(2)
-                cs, cdp = np.zeros(max(w * n_y, 1)), np.zeros(max(w * n_p, 1))
-                got = call(
-                    "mxn_tree_checkpoint",
-                    [("i", k), ("out", cx), ("out", cp),
-                     ("out", cs) if w else ("null", None),
-                     ("out", cdp) if w else ("null", None),
-                     ("out", oc)],
-                )  # fmt: skip
-                if int(got) == 0:
-                    checkpoints[k] = (cx[:n_y].copy(), cp[:n_p].copy(), float(oc[0]))
-                    if w:
-                        sens_checkpoints[k] = (
-                            cs[: w * n_y].reshape(w, n_y).copy(),
-                            cdp[: w * n_p].reshape(w, n_p).copy(),
-                            float(oc[1]),
-                        )
+            rows = read_rows(call, models, wire, w)
         finally:
             call("mxn_tree_free", [])
             for h in handles:
                 call("mxn_model_remove", [("i", h)])
+    return rows
+
+
+def read_rows(
+    call: Callable[[str, list[Any]], Any], models: list[_Model], wire: Wire, w: int
+) -> Rows:
+    """The last run's rows, node status and checkpoints (holding Native's lock)."""
+    op_model, end_model = wire.models_of()
+    n_nodes = len(wire.parent)
+    n_rows = int(call("mxn_tree_rows", []))
+    x_len = int(call("mxn_tree_x_len", []))
+    p_len = int(call("mxn_tree_p_len", []))
+    node = np.zeros(max(n_rows, 1), dtype=np.int32)
+    op = np.zeros(max(n_rows, 1), dtype=np.int32)
+    t_local = np.zeros(max(n_rows, 1))
+    x = np.zeros(max(x_len, 1))
+    p = np.zeros(max(p_len, 1))
+    s = np.zeros(max(w * x_len, 1))
+    dp = np.zeros(max(w * p_len, 1))
+    call(
+        "mxn_tree_get_rows",
+        [
+            ("iout", node),
+            ("iout", op),
+            ("null", None),
+            ("out", t_local),
+            ("out", x),
+            ("out", p),
+            ("out", s) if w else ("null", None),
+            ("out", dp) if w else ("null", None),
+        ],
+    )
+    status = np.zeros(max(n_nodes, 1), dtype=np.int32)
+    call("mxn_tree_status", [("iout", status)])
+    checkpoints = {}
+    sens_checkpoints = {}
+    for k, flag in enumerate(wire.flags):
+        if not flag & OT_NODE_CHECKPOINT:
+            continue
+        mo = models[end_model[k]]
+        n_y, n_p = len(mo.var_names), len(mo.low.par_names)
+        cx, cp, oc = np.zeros(max(n_y, 1)), np.zeros(max(n_p, 1)), np.zeros(2)
+        cs, cdp = np.zeros(max(w * n_y, 1)), np.zeros(max(w * n_p, 1))
+        got = call(
+            "mxn_tree_checkpoint",
+            [("i", k), ("out", cx), ("out", cp),
+             ("out", cs) if w else ("null", None),
+             ("out", cdp) if w else ("null", None),
+             ("out", oc)],
+        )  # fmt: skip
+        if int(got) == 0:
+            checkpoints[k] = (cx[:n_y].copy(), cp[:n_p].copy(), float(oc[0]))
+            if w:
+                sens_checkpoints[k] = (
+                    cs[: w * n_y].reshape(w, n_y).copy(),
+                    cdp[: w * n_p].reshape(w, n_p).copy(),
+                    float(oc[1]),
+                )
     model = np.array([op_model[int(o)] for o in op[:n_rows]], dtype=np.int32)
     xs: list[np.ndarray] = []
     ps: list[np.ndarray] = []
@@ -1519,8 +1555,14 @@ def _link_matrix(m: Any, var_names: list[str]) -> np.ndarray:
 
     Steady states with conserved moieties need them (op_tree.h
     `OT_SS_SENS_IFT`); without them a singular Jacobian fails the node, which
-    then runs in Python.
+    then runs in Python. Once per model structure.
     """
+    return cached(
+        m, ("op_tree_link", tuple(var_names)), partial(_conserved_totals, m, var_names)
+    )
+
+
+def _conserved_totals(m: Any, var_names: list[str]) -> np.ndarray:
     from mxlpy import KineticModelBuilder  # noqa: PLC0415
     from mxlpy.structural import conservation_laws  # noqa: PLC0415
 

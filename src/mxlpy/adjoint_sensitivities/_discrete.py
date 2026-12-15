@@ -231,7 +231,7 @@ class _Llvm:
         lib = mxlpy_native.load()
         d, i, v = ct.c_double, ct.c_int, ct.c_void_p
         lib.mxn_da_forward.argtypes = [
-            *[v, v, v, i, i, _DP, i, i, _DP, _DP, i, _DP, i, _IP, _IP, i],
+            *[v, v, v, i, i, d, _DP, i, i, _DP, _DP, i, _DP, i, _IP, _IP, i],
             *[d, d, i, i, d, d, _DP, ct.POINTER(v)],
         ]
         lib.mxn_da_forward.restype = i
@@ -578,7 +578,7 @@ def forward(
     n_y, n_points, n_targets = len(x0), len(times), len(columns)
     pred = np.empty(max(n_points * n_targets, 1))
     args: list[Any] = [
-        settings.method, n_y, np.ascontiguousarray(x0, dtype=float), n_pars,
+        settings.method, n_y, 0.0, np.ascontiguousarray(x0, dtype=float), n_pars,
         len(segments), np.array([s[0] for s in segments], dtype=float),
         np.ascontiguousarray(seg_pars, dtype=float).ravel(),
         n_points, np.ascontiguousarray(times, dtype=float), n_targets,
