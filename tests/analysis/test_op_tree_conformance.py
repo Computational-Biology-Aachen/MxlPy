@@ -967,10 +967,18 @@ def _sl_scenarios(raw: dict[str, Any]) -> dict[str, analysis.Scenario]:
 
 
 def _sl_base(vec: dict[str, Any]) -> Model:
-    root = vec["definitions"][0]
-    assert root["edits"] == []
-    [make] = [f for f, d in SCENARIO_MODELS.values() if d == root["definition"]]
-    return make()
+    """The base model, with the vector's parameter values (durations read them)."""
+    root = vec["definitions"][0]["definition"]
+    assert vec["definitions"][0]["edits"] == []
+    [make] = [
+        f
+        for f, d in SCENARIO_MODELS.values()
+        if d["variables"] == root["variables"]
+        and d["parameters"].keys() == root["parameters"].keys()
+    ]
+    m = make()
+    m.update_parameters(root["parameters"])
+    return m
 
 
 def _sl_rows(a: Any) -> list[list[float]]:
@@ -1002,6 +1010,9 @@ def _sl_outputs(
                     pending.append(float(t))
         elif code in {nt.OT_RESTART, nt.OT_DISCARD}:
             pending = []
+        elif code == nt.OT_STEADY:
+            # its row: the steady state, at the run's start (local 0)
+            pending = [0.0]
         elif code == nt.OT_EMIT_STATE and record:
             name = info.states[o].scenario
             outputs.append({"op": o, "scenario": name, "times": [offset]})

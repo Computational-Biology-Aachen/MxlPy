@@ -2031,12 +2031,12 @@ SL_BASES: dict[str, dict[str, Any]] = {
 }
 
 
-def _sl_model(base: str) -> Any:
+def _sl_model(base: str, params: dict[str, float] | None = None) -> Any:
     from mxlpy import Model  # noqa: PLC0415
 
     d = SL_BASES[base]
     m = Model()
-    m.add_parameters(dict(d["parameters"]))
+    m.add_parameters(dict(d["parameters"]) | (params or {}))
     m.add_variables({k: v["initial"] for k, v in d["variables"].items()})
     if base == "forced_isomer":
         m.add_reaction(
@@ -2231,8 +2231,8 @@ class _SlWriter:
                     case nt.OT_RESTART | nt.OT_DISCARD:
                         pending = []
                     case nt.OT_STEADY:
-                        msg = "steady states aren't in the scenario vectors"
-                        raise ValueError(msg)
+                        # its rows: the steady state, at the run's start (local 0)
+                        pending = [0.0]
                     case nt.OT_EMIT_STATE if record:
                         name = by_op[o].scenario
                         outputs.append({"op": o, "scenario": name, "times": [offset]})
@@ -2331,13 +2331,15 @@ def _sl_scenarios(raw: dict[str, Any]) -> Any:
     return a.scenarios
 
 
-def _sl_values(base: str, raw: dict[str, Any]) -> dict[str, Any]:
+def _sl_values(
+    base: str, raw: dict[str, Any], params: dict[str, float] | None = None
+) -> dict[str, Any]:
     """`analysis.execute`'s C call of every scenario (values): one wire."""
     from mxlpy.analysis import _ops  # noqa: PLC0415
     from mxlpy.analysis._switch_times import bind_durations  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
-    m = _sl_model(base)
+    m = _sl_model(base, params)
     scenarios = _sl_scenarios(raw)
     writer = _SlWriter(base)
     executor = _ops.Executor(m, lambda _: Native)
@@ -2360,7 +2362,11 @@ def _sl_values(base: str, raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def _sl_forward(
-    base: str, raw: dict[str, Any], run: str, wrt: list[str]
+    base: str,
+    raw: dict[str, Any],
+    run: str,
+    wrt: list[str],
+    params: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """`_conditions.sensitivities` of scenario `run`: one C call per node of its chain."""
     from types import SimpleNamespace  # noqa: PLC0415
@@ -2368,7 +2374,7 @@ def _sl_forward(
     from mxlpy.analysis import _conditions  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
-    m = _sl_model(base)
+    m = _sl_model(base, params)
     scenarios = _sl_scenarios(raw)
     writer = _SlWriter(base)
     with _SlCapture() as cap:
@@ -2403,14 +2409,19 @@ def _sl_forward(
     return {"definitions": writer.definitions, "calls": calls}
 
 
-def _sl_adjoint(base: str, raw: dict[str, Any], wrt: list[str]) -> dict[str, Any]:
+def _sl_adjoint(
+    base: str,
+    raw: dict[str, Any],
+    wrt: list[str],
+    params: dict[str, float] | None = None,
+) -> dict[str, Any]:
     """`scenario_pullback`'s taped C call of every scenario (discrete adjoint)."""
     import numpy as np  # noqa: PLC0415
 
     from mxlpy.adjoint_sensitivities import scenario_pullback  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
-    m = _sl_model(base)
+    m = _sl_model(base, params)
     scenarios = _sl_scenarios(raw)
     writer = _SlWriter(base)
     pb = scenario_pullback(
@@ -2454,19 +2465,21 @@ def _sl_vector(
     *,
     wrt: list[str] = (),  # type: ignore[assignment]
     run: str | None = None,
+    params: dict[str, float] | None = None,
 ) -> dict[str, Any]:
+    """`params`: the model's parameter values (durations read these, not the scenario's)."""
     from mxlpy.analysis._native_tree import solver_settings  # noqa: PLC0415
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     settings = solver_settings(Native)
     match mode:
         case "values":
-            got = _sl_values(base, raw)
+            got = _sl_values(base, raw, params)
         case "forward":
             assert run is not None  # noqa: S101
-            got = _sl_forward(base, raw, run, list(wrt))
+            got = _sl_forward(base, raw, run, list(wrt), params)
         case _:
-            got = _sl_adjoint(base, raw, list(wrt))
+            got = _sl_adjoint(base, raw, list(wrt), params)
     return {
         "name": name,
         "description": description,
@@ -2648,6 +2661,37 @@ def _sl_steps(mode: str) -> dict[str, Any]:
     )
 
 
+def _sl_steady(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_steady_{mode}",
+        "A steady-state simulate: one STEADY op (MxlPy's criterion, `rel_norm` and"
+        " `at_end` = 1: the row is the steady state, recorded at the op's end) and its"
+        " EMIT.",
+        "inflow",
+        {"ss": {"parameters": {"k": 0.5}, "simulate": {"kind": "steadyState"}}},
+        mode,
+        wrt=["k", "u"] if mode == "forward" else [],
+        run="ss" if mode == "forward" else None,
+    )
+
+
+def _sl_moving(at: str) -> dict[str, Any]:
+    k = {"theta0": 0.5, "theta1": 0.8}[at]
+    return _sl_vector(
+        f"scenario_moving_{at}_forward",
+        "One moving condition lowered at two θ (the host of a fit re-lowers it at every"
+        f" trial point): τ = 2 k, here k = {k} (τ = {2 * k}). At θ0 the observation at"
+        " 1.5 lies in the second step, at θ1 (τ = 1.6) in the first: the rows are"
+        " re-partitioned into ops and the shift rows dτ / dθ follow.",
+        "inflow",
+        SL_DURATION,
+        "forward",
+        wrt=["k", "u"],
+        run="pulse",
+        params={"k": k},
+    )
+
+
 SCENARIO_LOWERING = [
     lambda: _sl_stages("values"),
     lambda: _sl_stages("forward"),
@@ -2660,6 +2704,10 @@ SCENARIO_LOWERING = [
     lambda: _sl_duration("adjoint"),
     lambda: _sl_steps("forward"),
     lambda: _sl_steps("adjoint"),
+    lambda: _sl_steady("values"),
+    lambda: _sl_steady("forward"),
+    lambda: _sl_moving("theta0"),
+    lambda: _sl_moving("theta1"),
 ]
 
 

@@ -1,0 +1,146 @@
+{
+ "name": "scenario_steady_forward",
+ "description": "A steady-state simulate: one STEADY op (MxlPy's criterion, `rel_norm` and `at_end` = 1: the row is the steady state, recorded at the op's end) and its EMIT.",
+ "mode": "forward",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "u - k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "u": 0.0
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "ss": {
+   "parameters": {
+    "k": 0.5
+   },
+   "simulate": {
+    "kind": "steadyState"
+   }
+  }
+ },
+ "run": "ss",
+ "wrt": [
+  "k",
+  "u"
+ ],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 2,
+    "theta": [
+     "k",
+     "u"
+    ],
+    "directions": [
+     [
+      "k",
+      "u"
+     ]
+    ],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       4.0
+      ],
+      "p": [
+       0.5,
+       0.0
+      ],
+      "x_sens": [
+       [
+        0.0
+       ],
+       [
+        0.0
+       ]
+      ],
+      "p_sens": [
+       [
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        1.0
+       ]
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "ss",
+      "parent": -1,
+      "model": 0,
+      "flags": 3,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "steady",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         0,
+         0,
+         0,
+         1,
+         0
+        ],
+        "dargs": [
+         1e-06,
+         0.0
+        ]
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         0.0
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 2,
+        "scenario": "ss",
+        "times": [
+         0.0
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}
