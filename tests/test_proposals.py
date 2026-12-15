@@ -387,6 +387,41 @@ def test_product_inhibition_is_proposed() -> None:
     assert refit.loss < float(proposals.table.loc["base", "nll"])
 
 
+def test_best_subset_skips_a_singular_gram(monkeypatch: pytest.MonkeyPatch) -> None:
+    # test_product_inhibition_is_proposed failed on CI with "Singular matrix":
+    # two near-duplicate columns whose Gram passes the condition guard
+    # (cond ≈ 6e15) while LU finds an exactly zero pivot
+    rng = np.random.default_rng(393)
+    x = rng.standard_normal(50)
+    y = x * (1 + 1e-15 * rng.standard_normal(50))
+    a = np.column_stack([x, y]) / np.linalg.norm(np.column_stack([x, y]), axis=0)
+    g = a.T @ a
+    if np.linalg.cond(g) > _proposals._MAX_CONDITION**2:
+        pytest.skip("this BLAS rounds the Gram differently")
+    with pytest.raises(np.linalg.LinAlgError, match="Singular"):
+        np.linalg.solve(g, [1.0, 1.0])
+
+    library = select.RateLawLibrary()
+    columns = [
+        (
+            _proposals._Feature(
+                name=n, template=n, kind="rate", species=("S",), params={}
+            ),
+            v,
+        )
+        for n, v in (("f", x), ("g", y))
+    ]
+    monkeypatch.setattr(library, "_features", lambda *_, **__: columns)
+    frame = pd.DataFrame({"P": 2 * x})
+    rows = _proposals._Rows(
+        states=frame, delta=frame, base=frame, weight=np.ones(50), span=1.0
+    )
+    candidates = _proposals._best_subset(
+        library, rows, "P", kind="rate", max_terms=2, n=3, n_data=50
+    )
+    assert [[f.name for f in c.features] for c in candidates] == [["f"], ["g"]]
+
+
 @pytest.mark.timeout(900)
 def test_missing_intermediate_is_proposed() -> None:
     check = _check(_intermediate(), select.CorrectionLibrary(hidden_states=[1]))

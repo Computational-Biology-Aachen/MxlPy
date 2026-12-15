@@ -891,9 +891,14 @@ def _best_subset(
                 continue
             idx = list(subset)
             g = gram[np.ix_(idx, idx)]
-            if k > 1 and np.linalg.cond(g) > _MAX_CONDITION**2:
+            if not np.linalg.cond(g) <= _MAX_CONDITION**2:
                 continue
-            beta = np.linalg.solve(g, rhs[idx])
+            # cond(g) is itself rounded: near-duplicate columns can pass it
+            # with an exactly zero pivot
+            try:
+                beta = np.linalg.solve(g, rhs[idx])
+            except np.linalg.LinAlgError:
+                continue
             # every term matters (STLSQ's threshold), factors act in their direction
             if np.any(np.abs(beta) < _STLSQ_THRESHOLD) or any(
                 f.kind == "factor" and c <= 0 for f, c in zip(fs, beta, strict=True)
