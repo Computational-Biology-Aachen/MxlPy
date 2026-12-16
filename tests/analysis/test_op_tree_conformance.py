@@ -777,6 +777,7 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
         seeds.append(p.ravel())
     exp = vec["expected"]
     call = nt._library(backend)
+    tape = np.full(1, -1, dtype=np.int32)
     with _LOCK:
         handles = [
             nt._register(
@@ -803,7 +804,7 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
                         ("doubles", np.array([r.get("offset", 0.0) for _, r in roots])),
                         ("i", solver), ("d", vec["solver_rtol"]),
                         ("d", vec["solver_atol"]), ("i", 0), ("i", len(wrt)),
-                        ("d", 0.0),
+                        ("d", 0.0), ("iout", tape),
                     ],
                 )
             )  # fmt: skip
@@ -812,7 +813,7 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
             sizes = [
                 len(models[int(m)].var_names) + len(derived[int(m)]) for m in rows.model
             ]
-            assert int(call("mxn_tape_cot_len", [])) == sum(sizes)
+            assert int(call("mxn_tape_cot_len", [("i", int(tape[0]))])) == sum(sizes)
             cot = np.zeros(max(sum(sizes), 1))
             at = 0
             for r, given in enumerate(vec.get("cotangents", [])):
@@ -825,19 +826,30 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
             lam = np.zeros(max(sum(len(mo.var_names) for mo, _ in roots), 1))
             back = int(
                 call(
-                    "mxn_tree_backward", [("doubles", cot), ("out", grad), ("out", lam)]
+                    "mxn_tree_backward",
+                    [
+                        ("i", int(tape[0])),
+                        ("doubles", cot),
+                        ("out", grad),
+                        ("out", lam),
+                    ],
                 )
             )
-            node = int(call("mxn_tape_failed_node", []))
+            node = int(call("mxn_tape_failed_node", [("i", int(tape[0]))]))
             again = grad.copy()
             back2 = int(
                 call(
                     "mxn_tree_backward",
-                    [("doubles", cot), ("out", again), ("out", lam)],
+                    [
+                        ("i", int(tape[0])),
+                        ("doubles", cot),
+                        ("out", again),
+                        ("out", lam),
+                    ],
                 )
             )
         finally:
-            call("mxn_tape_free", [])
+            call("mxn_tape_free", [("i", int(tape[0]))])
             call("mxn_tree_free", [])
             for h in handles:
                 call("mxn_model_remove", [("i", h)])

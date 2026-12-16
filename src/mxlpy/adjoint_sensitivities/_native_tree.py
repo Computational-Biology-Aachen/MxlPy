@@ -23,9 +23,13 @@ whose τ rows aren't constants before the call (`_tau_row`), `initialise`
 below a root, a SET of a parameter an initial assignment reads, and any node failing
 in the taped forward (including a single op's tape over `max_tape_bytes`).
 
-Taped runs share one tape slot per solver library (op_tree_host.c keeps one
-live tape): a pullback whose tape was replaced by a later one re-runs its
-forward before its next backward.
+Each `NativeTree` keeps its own C tape (an id of op_tree_host.c's tape table)
+and model handles until it is dropped or `release`d, so the pullbacks of a
+fit's conditions each pull back without re-running their forward. One lock
+per library still serialises them: several tapes save forwards, they don't
+run concurrently. `max_tape_bytes` is the budget of all live tapes of a
+library together. A `vjp` after `release` (or after a wasm trap rebuilt the
+runtime) re-runs the forward, counted in `NativeTree.reforwards`.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from __future__ import annotations
 import logging
 import weakref
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -96,42 +100,54 @@ def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
 
 
 ###############################################################################
-# The tape slot
+# The tape
 ###############################################################################
 
 
+def _generation(backend: str) -> int:
+    """The solver instance's generation: a rebuilt wasm runtime lost every tape."""
+    if backend != "wasm":
+        return 0
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    return _runtime().generation
+
+
 @dataclass
-class _Slot:
-    """The live tape of one solver library and the model handles it was run with."""
+class _Tape:
+    """A tree's live C tape (its id) and the model handles it was run with.
 
-    # weak: a dropped pullback's finalizer frees its tape and handles
-    owner: weakref.ReferenceType[NativeTree] | None = None
+    Shared with the tree's finalizer, so it must not reference the tree.
+    """
+
+    backend: str
+    id: int = -1
     handles: list[int] = field(default_factory=list)
+    generation: int = 0
 
-    def holds(self, tree: NativeTree) -> bool:
-        return self.owner is not None and self.owner() is tree
+    @property
+    def live(self) -> bool:
+        return self.id >= 0 and self.generation == _generation(self.backend)
+
+    def release(self, call: Callable[[str, list[Any]], Any]) -> None:
+        """Free the tape and its handles (holding Native's lock); then a no-op."""
+        if self.generation == _generation(self.backend):
+            if self.id >= 0:
+                call("mxn_tape_free", [("i", self.id)])
+            for h in self.handles:
+                call("mxn_model_remove", [("i", h)])
+        self.id, self.handles = -1, []
 
 
-_SLOTS: dict[str, _Slot] = {}
-
-
-def _release(call: Callable[[str, list[Any]], Any], slot: _Slot) -> None:
-    """Free the slot's tape and its handles (holding Native's lock)."""
-    call("mxn_tape_free", [])
-    call("mxn_tree_free", [])
-    for h in slot.handles:
-        call("mxn_model_remove", [("i", h)])
-    slot.owner, slot.handles = None, []
-
-
-def _finalize(backend: str, owner: weakref.ReferenceType[NativeTree]) -> None:
+def _finalize(tape: _Tape) -> None:
     from mxlpy.analysis._native_tree import _library  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
-    with _LOCK:
-        slot = _SLOTS.get(backend)
-        if slot is not None and slot.owner is owner:
-            _release(_library(backend), slot)
+    try:
+        with _LOCK:
+            tape.release(_library(tape.backend))
+    except Exception:  # noqa: BLE001  wasmtime is gone once the interpreter shuts down
+        pass
 
 
 ###############################################################################
@@ -170,7 +186,10 @@ class NativeTree:
     rows: Rows | None = None
     simulated: dict[str, pd.DataFrame | pd.Series] = field(default_factory=dict)
     _points: dict[int, list[tuple[float, list[int]]]] = field(default_factory=dict)
-    _ref: weakref.ReferenceType[NativeTree] | None = field(default=None, repr=False)
+    _tape: _Tape | None = field(default=None, repr=False)
+
+    # vjps that had to re-run their forward (tape released or lost)
+    reforwards: ClassVar[int] = 0
 
     @property
     def models(self) -> list[_Model]:
@@ -201,15 +220,21 @@ class NativeTree:
         return np.concatenate(out) if out else np.zeros(1)
 
     def forward(self) -> Rows:
-        """Run the taped forward into the library's tape slot (holding Native's lock)."""
+        """Run the taped forward into a new tape of this tree (holding Native's lock)."""
         from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
 
         call = nt._library(self.backend)  # noqa: SLF001
-        slot = _SLOTS.setdefault(self.backend, _Slot())
-        if slot.owner is not None:
-            _release(call, slot)
+        if self._tape is None:
+            self._tape = _Tape(self.backend)
+            weakref.finalize(self, _finalize, self._tape).atexit = False
+        tape = self._tape
+        tape.release(call)
+        # Stamped before registering: a wasm trap from here on rebuilds the
+        # runtime, and then nothing of this run may be freed into the new one
+        tape.generation = _generation(self.backend)
         wire = self.lowering.wire
         handles: list[int] = []
+        out_tape = np.full(1, -1, dtype=np.int32)
         try:
             for mo, derived, fns in zip(
                 self.models, self.derived, self.adjoint_fns, strict=True
@@ -255,9 +280,11 @@ class NativeTree:
                         ("i", self.settings.nmax),
                         ("i", len(self.roots) * len(self.names)),
                         ("d", self.max_tape_bytes),
+                        ("iout", out_tape),
                     ],
                 )
             )
+            tape.id, tape.handles = int(out_tape[0]), handles
             if rc != 0:
                 msg = (
                     f"the C executor refused the taped tree ({nt._STATUS.get(rc, rc)})"  # noqa: SLF001
@@ -265,22 +292,17 @@ class NativeTree:
                 raise NativeUnsupported(msg)  # noqa: TRY301
             rows = nt.read_rows(call, self.models, wire, 0)
         except BaseException:
-            call("mxn_tape_free", [])
             call("mxn_tree_free", [])
-            for h in handles:
-                call("mxn_model_remove", [("i", h)])
+            tape.handles = handles
+            tape.release(call)
             raise
         call("mxn_tree_free", [])
-        if self._ref is None:
-            self._ref = weakref.ref(self)
-            weakref.finalize(self, _finalize, self.backend, self._ref)
-        slot.owner, slot.handles = self._ref, handles
         if bad := [
             info.tree.scenario.name
             for info in self.lowering.nodes
             if int(rows.status[info.k]) != _OT_OK
         ]:
-            _release(call, slot)
+            tape.release(call)
             codes = {int(rows.status[i.k]) for i in self.lowering.nodes} - {_OT_OK}
             why = ", ".join(str(nt._STATUS.get(c, c)) for c in sorted(codes))  # noqa: SLF001
             msg = f"the taped forward failed in {bad} ({why})"
@@ -449,6 +471,15 @@ class NativeTree:
                 raise ValueError(msg)
         return cot
 
+    def release(self) -> None:
+        """Free this tree's C tape and model handles now, not when it is dropped."""
+        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+        from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+        if self._tape is not None:
+            with _LOCK:
+                self._tape.release(nt._library(self.backend))  # noqa: SLF001
+
     # Backward #################################################################
 
     def vjp(self, cotangents: Mapping[str, pd.DataFrame | pd.Series]) -> OpVjp:
@@ -465,19 +496,22 @@ class NativeTree:
         lam = np.zeros(max(n_lam, 1))
         with _LOCK:
             call = nt._library(self.backend)  # noqa: SLF001
-            slot = _SLOTS.setdefault(self.backend, _Slot())
-            if not slot.holds(self):
+            if self._tape is None or not self._tape.live:
+                NativeTree.reforwards += 1
+                _LOGGER.debug("re-running the taped forward: its tape was freed")
                 try:
                     self.forward()
                 except NativeUnsupported as e:
                     raise _VjpFailed(RuntimeError(str(e))) from e
+            assert self._tape is not None  # noqa: S101
+            tape = self._tape.id
             rc = int(
                 call(
                     "mxn_tree_backward",
-                    [("doubles", cot), ("out", grad), ("out", lam)],
+                    [("i", tape), ("doubles", cot), ("out", grad), ("out", lam)],
                 )
             )
-            node = int(call("mxn_tape_failed_node", [])) if rc != 0 else -1
+            node = int(call("mxn_tape_failed_node", [("i", tape)])) if rc != 0 else -1
         if rc == _OT_UNSUPPORTED:
             msg = "Cotangents of a pure prefix only weight variables"
             raise _VjpFailed(ValueError(msg))

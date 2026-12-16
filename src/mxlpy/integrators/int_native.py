@@ -636,7 +636,10 @@ class Native(AbstractIntegrator):
         Memory bound of the solve a discrete adjoint records (see
         `mxlpy.adjoint_sensitivities`), 1 GiB by default. Beyond it,
         `discrete_adjoint` raises `TapeTooLarge`, `adjoint` and `auto` use the
-        continuous adjoint.
+        continuous adjoint. For op trees run in C it is the budget of all live
+        tree tapes of the solver library together: a new tape gets what the
+        live ones leave, and beyond that checkpoints and recomputes (slower,
+        the same gradient).
 
     """
 

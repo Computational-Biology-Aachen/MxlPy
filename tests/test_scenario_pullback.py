@@ -439,10 +439,9 @@ def test_moving_boundaries_run_in_c() -> None:
 
 
 def test_c_tree_adjoint_recomputes_under_a_small_tape_limit() -> None:
-    """Just under the tapes' total, C re-records op by op: the same gradient."""
+    """Just under the tape's size, C re-records op by op: the same gradient."""
     import ctypes  # noqa: PLC0415
 
-    from mxlpy.adjoint_sensitivities._native_tree import _SLOTS  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     mxlpy_native = pytest.importorskip("mxlpy_native")
@@ -453,11 +452,13 @@ def test_c_tree_adjoint_recomputes_under_a_small_tape_limit() -> None:
     tape_bytes = mxlpy_native.load().mxn_tape_bytes
     tape_bytes.restype = ctypes.c_double
     with _LOCK:
-        assert _SLOTS["llvm"].holds(pb._native)
-        total = float(tape_bytes())
+        assert pb._native._tape.live
+        total = float(tape_bytes(ctypes.c_int(pb._native._tape.id)))
     assert total > 0
     cot = _cotangents(pb.simulated)
     want = pb(cot).unwrap_or_err().gradient
+    # The budget covers every live tape: free this one, so the next gets all of it
+    pb._native.release()
     small = functools.partial(Native, max_tape_bytes=total * 0.999)
     pb2, _ = _pullbacks(names, small, "discrete_adjoint", 1e-4)
     assert pb2._native is not None
@@ -465,19 +466,72 @@ def test_c_tree_adjoint_recomputes_under_a_small_tape_limit() -> None:
 
 
 def test_dropping_a_c_tree_pullback_frees_its_tape() -> None:
-    """The tape slot holds its pullback weakly: dropping it frees the C tape."""
+    """The finalizer of a dropped pullback's tree frees its C tape and handles."""
     import gc  # noqa: PLC0415
-
-    from mxlpy.adjoint_sensitivities._native_tree import _SLOTS  # noqa: PLC0415
 
     pb, _ = _pullbacks(["light"], NATIVE, "discrete_adjoint", 1e-4)
     assert pb._native is not None
-    slot = _SLOTS[pb._native.backend]
-    assert slot.holds(pb._native)
+    tape = pb._native._tape
+    assert tape.live
+    assert tape.handles
     del pb
     gc.collect()
-    assert slot.owner is None
-    assert slot.handles == []
+    assert tape.id == -1
+    assert tape.handles == []
+
+
+def test_c_tree_pullbacks_keep_their_own_tapes() -> None:
+    """Live pullbacks pull back without re-running their forward; after `release`
+    they re-run it, to the same gradient."""
+    from mxlpy.adjoint_sensitivities._native_tree import NativeTree  # noqa: PLC0415
+
+    pbs = [_pullbacks([n], NATIVE, "discrete_adjoint", 1e-4)[0] for n in LEAVES[:3]]
+    assert all(pb._native is not None for pb in pbs)
+    assert len({pb._native._tape.id for pb in pbs}) == len(pbs)
+    cots = [_cotangents(pb.simulated) for pb in pbs]
+    before = NativeTree.reforwards
+    # interleaved: each backward reads its own tape, not the last one recorded
+    first = [pb(c).unwrap_or_err().gradient for pb, c in zip(pbs, cots, strict=True)]
+    second = [pb(c).unwrap_or_err().gradient for pb, c in zip(pbs, cots, strict=True)]
+    assert NativeTree.reforwards == before
+    for a, b in zip(first, second, strict=True):
+        pd.testing.assert_series_equal(a, b, rtol=0, atol=0)
+    for pb in pbs:
+        pb._native.release()
+        assert not pb._native._tape.live
+    again = [pb(c).unwrap_or_err().gradient for pb, c in zip(pbs, cots, strict=True)]
+    assert NativeTree.reforwards == before + len(pbs)
+    for a, b in zip(again, first, strict=True):
+        # max |a - b| / max |b|
+        assert _rel(a, b) <= 1e-12
+
+
+def test_c_tree_tapes_die_with_a_rebuilt_wasm_runtime() -> None:
+    """A trap's rebuilt runtime lost every tape: the tree re-runs its forward,
+    and nothing of the old instance is freed into the new one."""
+    from mxlpy.adjoint_sensitivities._native_tree import NativeTree  # noqa: PLC0415
+    from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+    pytest.importorskip("wasmtime")
+    wasm = functools.partial(NATIVE, backend="wasm")
+    pb, _ = _pullbacks(["light"], wasm, "discrete_adjoint", 1e-4)
+    assert pb._native is not None
+    assert pb._native.backend == "wasm"
+    cot = _cotangents(pb.simulated)
+    want = pb(cot).unwrap_or_err().gradient
+    _runtime().rebuild()
+    tape = pb._native._tape
+    assert not tape.live
+    before = NativeTree.reforwards
+    got = pb(cot).unwrap_or_err().gradient
+    assert NativeTree.reforwards == before + 1
+    # max |got - want| / max |want|
+    assert _rel(got, want) <= 1e-12
+    assert tape.live
+    _runtime().rebuild()
+    pb._native.release()  # stale: frees nothing into the new instance
+    assert tape.id == -1
+    assert tape.handles == []
 
 
 def _assigned(*, computed: bool) -> Model:

@@ -1059,6 +1059,68 @@ def test_condition_values_differing_keep_their_own_gradients() -> None:
     assert _rel(residual.gradient(start), _loss_fd(residual, start)) < 1e-5
 
 
+def test_condition_pullbacks_keep_their_tapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 3-condition protocol fit on Native: one taped forward per condition and
+    gradient, none re-run for the backwards (each tree keeps its own C tape)."""
+    from functools import partial  # noqa: PLC0415
+
+    from mxlpy import make_protocol  # noqa: PLC0415
+    from mxlpy.adjoint_sensitivities._native_tree import NativeTree  # noqa: PLC0415
+    from mxlpy.fit._problem import _joint  # noqa: PLC0415
+    from mxlpy.integrators import Native  # noqa: PLC0415
+    from mxlpy.runners import KineticRunner  # noqa: PLC0415
+
+    pytest.importorskip("mxlpy_native")
+    data = _values(_scenarios()["light"], TIMES).iloc[1:]
+    conditions = {
+        name: fit.Condition(
+            data,
+            protocol=make_protocol([(1.0, {"s_in": s}), (4.0, {"s_in": 2 * s})]),
+        )
+        for name, s in [("a", 1.0), ("b", 1.5), ("c", 2.0)]
+    }
+    start = {"k_in": 1.4, "k_out": 0.7}
+    problem = setup_problem(
+        _model(),
+        conditions,
+        start,
+        loss_fn=fit.mean_squared,
+        minimizer=None,
+        y0=None,
+        protocol=None,
+        runner=KineticRunner(  # type: ignore[arg-type]
+            integrator=partial(Native, rtol=1e-10, atol=1e-12),
+            derivatives="adjoint",
+        ),
+        bounds=None,
+        prior=None,
+        penalty=None,
+        transform=None,
+        postprocess_fn=None,
+        standard_scale=False,
+    )
+    parts, sources = problem._settings(problem.model, list(start), {})
+    residual = _joint(parts, sources, start)
+    trees: list[NativeTree] = []
+    original = NativeTree.forward
+
+    def spy(self: NativeTree) -> Any:
+        trees.append(self)
+        return original(self)
+
+    monkeypatch.setattr(NativeTree, "forward", spy)
+    before = NativeTree.reforwards
+    residual(start)
+    gradient = residual.gradient(start)
+    assert len(trees) == len(conditions)
+    assert NativeTree.reforwards == before
+    # Freed tapes re-run their forwards (the one-tape-per-library behaviour)
+    for tree in trees:
+        tree.release()
+    np.testing.assert_allclose(residual.gradient(start), gradient, rtol=1e-12, atol=0)
+    assert NativeTree.reforwards == before + len(conditions)
+
+
 @pytest.mark.parametrize("name", ["light", "bolus", "steps"])
 def test_single_scenario_gradient_from_its_pullback(name: str) -> None:
     from mxlpy.fit._gradient import GradientResidual  # noqa: PLC0415
