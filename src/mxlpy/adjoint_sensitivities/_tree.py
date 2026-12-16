@@ -84,17 +84,24 @@ class OpVjp:
         Gradient w.r.t. the parameter values in force and the names
         differentiated w.r.t. (by name); `SetValues` maps in-force values
         back onto the names their expressions read
+    offset
+        The cotangent of the output offset: what the rows of the runs after
+        this point, at fixed output times, gain if the offset moves. An
+        `Emit` whose run end moves hands it on to the parameters in force
+        there (a later `SetValues` of the same names doesn't apply to it)
 
     """
 
     lam: pd.Series
     theta: pd.Series
+    offset: float = 0.0
 
     def __add__(self, other: OpVjp) -> OpVjp:
         """Sum of two adjoints, e.g. of the leaves at a `from` branch point."""
         return OpVjp(
             self.lam.add(other.lam, fill_value=0.0),
             self.theta.add(other.theta, fill_value=0.0),
+            self.offset + other.offset,
         )
 
 
@@ -169,7 +176,21 @@ def _integrate_vjp(
             dtype=float,
         )
         theta = theta.add(moved, fill_value=0.0)
-    return OpVjp(lam_start, theta)
+    offset = after.offset
+    if record.rates is not None and cotangents is not None:
+        # the rows are at fixed output times of a run whose start moves:
+        # transposed -(d row / dt) dO of `ForwardCarrier._record`, on the rows'
+        # own cotangents (`after.lam` is the state's at the run's end)
+        rates = record.rates
+        own = (
+            cotangents.reindex(columns=rates.columns).fillna(0.0).to_numpy(dtype=float)
+        )
+        # (a rate no row weights may be infinite, e.g. of sqrt(time) at 0)
+        offset -= float((own[own != 0] * rates.to_numpy(dtype=float)[own != 0]).sum())
+        if not np.isfinite(offset):
+            msg = "a weighted value's time derivative isn't finite, and its time moves"
+            raise _VjpFailed(ValueError(msg))
+    return OpVjp(lam_start, theta, offset)
 
 
 def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
@@ -234,7 +255,7 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
         lam_in = pd.Series(0.0, index=list(record.before.variables))
     else:
         lam_in = lam_in.reindex(list(record.before.variables)).fillna(0.0)
-    return OpVjp(lam_in, theta_in)
+    return OpVjp(lam_in, theta_in, after.offset)
 
 
 def _steady_state_vjp(
@@ -257,7 +278,11 @@ def _steady_state_vjp(
         final = final + cotangents.iloc[-1].reindex(simulated.index).fillna(0.0)
     states = list(record.before.variables)
     out = _unwrap(pullback(final))
-    return OpVjp(_start(out, states, read_adjoint=False), _theta(out, states, after))
+    return OpVjp(
+        _start(out, states, read_adjoint=False),
+        _theta(out, states, after),
+        after.offset,
+    )
 
 
 def _op_vjp(
@@ -272,12 +297,14 @@ def _op_vjp(
     beyond which parameter values apply (a `Pop` hands the cotangents of the
     restored values back to the matching `Push`, through `stack`) and where
     cotangents are placed (an `Emit` turns a leaf's cotangent rows into the
-    op's points). An `Edit` keeps the cotangents of the variables both
+    op's points, and passes its moving run end the output offset's
+    cotangent). An `Edit` keeps the cotangents of the variables both
     structures have; an `EmitState` adds its row's cotangent to λ.
     """
     # analysis (scipy via its expressions) loads lazily, as `import mxlpy` must stay light
     from mxlpy.analysis._ops import (  # noqa: PLC0415
         Edit,
+        Emit,
         EmitState,
         IntegrateTo,
         Pop,
@@ -287,6 +314,10 @@ def _op_vjp(
     )
 
     match record.op:
+        case Emit() if record.moved and after.offset != 0:
+            moved = {k: after.offset * v for k, v in record.moved.items()}
+            theta = after.theta.add(pd.Series(moved, dtype=float), fill_value=0.0)
+            return replace(after, theta=theta)
         case SetValues():
             return _set_values_vjp(record, after)
         case ToSteadyState():
@@ -298,15 +329,16 @@ def _op_vjp(
                 msg = "A Pop needs the backward stack"
                 raise ValueError(msg)
             stack.append(after.theta)
-            return OpVjp(after.lam, pd.Series(dtype=float))
+            return replace(after, theta=pd.Series(dtype=float))
         case Push():
             if stack is None:
                 msg = "A Push needs the backward stack"
                 raise ValueError(msg)
-            return OpVjp(after.lam, after.theta.add(stack.pop(), fill_value=0.0))
+            theta = after.theta.add(stack.pop(), fill_value=0.0)
+            return replace(after, theta=theta)
         case Edit():
             states = list(record.before.variables)
-            return OpVjp(after.lam.reindex(states).fillna(0.0), after.theta)
+            return replace(after, lam=after.lam.reindex(states).fillna(0.0))
         case EmitState() if cotangents is not None:
             row = cotangents.iloc[-1]
             if bad := [
@@ -317,7 +349,7 @@ def _op_vjp(
             lam = after.lam.add(
                 row.reindex(list(record.before.variables)).fillna(0.0), fill_value=0.0
             )
-            return OpVjp(lam, after.theta)
+            return replace(after, lam=lam)
         case _:
             return after
 

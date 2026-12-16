@@ -12,12 +12,10 @@ retimed output times and lowering see numbers; `_ops._protocol_ops` gives
 every `IntegrateTo` of such a protocol its start and end as expressions on
 the run's clock (cumulative: a duration moves every later boundary).
 
-Every op boundary is a switch time τ in absolute output time; data times
-stay fixed. At τ the state is reset by g (a `SetValues`; identity for a pure
+Every op boundary is a switch time τ on its run's clock, which is the
+model's `time` and restarts at 0 with every run. At τ the state is reset by g (a `SetValues`; identity for a pure
 parameter step) and the right-hand side switches from f(x⁻, p⁻) to
-f(x⁺, p⁺). The derivative carriers apply this split across the boundary,
-which also covers a prefix's end moving its continuations' clocks (`from`
-offsets) and `pre` runs (whose boundaries aren't on the output clock):
+f(x⁺, p⁺). The derivative carriers apply this split across the boundary:
 
 - forward: S += f(x_end)·dτ_end after an op, S -= f(x_start)·dτ_start
   before the next one, so across a switch
@@ -25,6 +23,13 @@ offsets) and `pre` runs (whose boundaries aren't on the output clock):
 - adjoint: θ += (λ_endᵀ f(x_end)) dτ_end - (λ_startᵀ f(x_start)) dτ_start
   per op, so across a switch d/dτ = λ(τ⁺)ᵀ((∂g/∂x)·f(x⁻, p⁻) - f(x⁺, p⁺))
   (AMICI's stauB).
+
+A run that ends at a moving time also moves the output offset O of the runs
+after it (later stages, `from` continuations; not of a `pre` run). Those are
+the same functions of their own clock wherever they start, so the carried
+derivatives don't change; only their rows, at fixed output times O + t, do:
+d row -= (∂h/∂x f + ∂h/∂t) dO (f for a variable), and the adjoint's
+transpose on the rows' cotangents (`_tree.OpVjp.offset`).
 
 An observation exactly on a switch keeps MxlPy's convention: a time point on
 a step's end belongs to that step (left limit; AMICI uses the right limit).

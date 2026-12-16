@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from typing import Any
 
 import numpy as np
@@ -447,3 +448,318 @@ def test_durations_reading_a_set_parameter_are_rejected() -> None:
     object.__setattr__(s, "parameters", {"t1": TWICE_T1})
     with pytest.raises(ValueError, match=r"step durations read \['t1'\]"):
         bind_durations({"steps": s}, _model())
+
+
+# Models that read time (#307) #################################################
+#
+# Every run restarts the model's time at 0, so a moving run end shifts the later
+# runs' rows on the output clock, not their states. The drive decays: the `pre`
+# steady state needs it.
+
+
+def _wave(t: float) -> float:
+    return math.sin(2 * t) * math.exp(-0.3 * t)
+
+
+def _with_wave(x: float, w: float) -> float:
+    return w * (1 + x)
+
+
+def _inflow_at(k: float, s: float, w: float) -> float:
+    return k * s * (1 + 0.8 * w)
+
+
+def _saturated(k: float, x: float) -> float:
+    return k * x / (1 + 0.2 * x)
+
+
+def _loss_of(y: float) -> float:
+    return 0.3 * y
+
+
+# a reset timer: its slope is 1 almost everywhere
+def _timer(t: float, w: float) -> float:
+    return (t if t < 0.8 else t - 0.8) + w
+
+
+TIMED = ["x", "y", "wave", "through", "timer", "v_in", "v_xy"]
+
+
+def _timed_model() -> Model:
+    m = Model()
+    m.add_parameters({"k_in": 1.0, "k_out": 0.5, "s_in": 1.0, "t1": 1.2})
+    m.add_variables({"x": 0.5, "y": 0.0})
+    m.add_derived("wave", _wave, args=["time"])
+    # reads time only through another derived value
+    m.add_derived("through", _with_wave, args=["x", "wave"])
+    m.add_derived("timer", _timer, args=["time", "wave"])
+    m.add_reaction(
+        "v_in", _inflow_at, args=["k_in", "s_in", "wave"], stoichiometry={"x": 1}
+    )
+    m.add_reaction(
+        "v_xy", _saturated, args=["k_out", "x"], stoichiometry={"x": -1, "y": 1}
+    )
+    m.add_reaction("v_y", _loss_of, args=["y"], stoichiometry={"y": -1})
+    return m
+
+
+def _timed_scenarios() -> dict[str, analysis.Scenario]:
+    """`_scenarios` and a chain of stages, the first two ending at t1 and 3 t1."""
+    sc = _scenarios()
+
+    def until(duration: Any) -> dict[str, Any]:
+        step = {"duration": duration, "set": {"s_in": 2.0}}
+        return {"simulate": {"kind": "protocol", "steps": [step]}}
+
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "staged": {
+                            "stages": [
+                                until(T1),
+                                until(TWICE_T1),
+                                {
+                                    "simulate": {
+                                        "kind": "timeCourse",
+                                        "tEval": [0.0, 2.0],
+                                    }
+                                },
+                            ]
+                        }
+                    },
+                }
+            ],
+        }
+    )
+    return {**sc, **a.scenarios}
+
+
+# scenario, output times off every run boundary (f and time jump there) and off
+# the timer's reset
+TIMED_CASES = {
+    "steps": [0.5, 1.0, 2.0, 2.9],
+    "after": [3.7, 4.0, 4.5],
+    "primed": [0.5, 1.5],
+    "staged": [0.5, 1.5, 3.1, 4.0, 5.2],
+}
+
+
+def _timed_fd(case: str, runner: Any) -> dict[str, np.ndarray]:
+    """Central differences (h = 1e-4 relative) of every timed output."""
+    sc = _timed_scenarios()[case]
+    t = np.asarray(TIMED_CASES[case])
+
+    def values(**p: float) -> np.ndarray:
+        m = _timed_model()
+        m.update_parameters(p)
+        res = _conditions.simulate(m, sc, t, runner).unwrap_or_err()
+        return _at(res.get_args(include_variables=True)[TIMED], t)
+
+    base = _timed_model().get_parameter_values()
+    out = {}
+    for k in WRT:
+        h = 1e-4 * base[k]
+        out[k] = (values(**{k: base[k] + h}) - values(**{k: base[k] - h})) / (2 * h)
+    return out
+
+
+@pytest.mark.parametrize("case", sorted(TIMED_CASES))
+@pytest.mark.parametrize("path", ["scipy", "native-c", "native-python"])
+def test_forward_sensitivities_of_a_time_reading_model(
+    case: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mxlpy.analysis import _native_tree  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import NativeUnsupported  # noqa: PLC0415
+
+    ran: list[str] = []
+    original = _native_tree.run_forward
+
+    def spy(executor: Any, node: Any, cp: Any) -> Any:
+        if path == "native-python":
+            msg = "the Python reference"
+            raise NativeUnsupported(msg)
+        end = original(executor, node, cp)
+        ran.append(node.scenario.name)
+        return end
+
+    monkeypatch.setattr(_native_tree, "run_forward", spy)
+    runner = KineticRunner(integrator=SCIPY if path == "scipy" else NATIVE)  # type: ignore[arg-type]
+    t = np.asarray(TIMED_CASES[case])
+    sens = _conditions.sensitivities(
+        _timed_model(), _timed_scenarios()[case], t, WRT, runner
+    ).unwrap_or_err()
+    assert bool(ran) == (path == "native-c")
+    fd = _timed_fd(case, KineticRunner(integrator=SCIPY))  # type: ignore[arg-type]
+    for k in WRT:
+        got = _at(sens.derivatives[k][TIMED], t)
+        for i, name in enumerate(TIMED):
+            scale = np.abs(fd[k]).max()
+            # max |S - fd| over the rows of an output / max |fd| of the parameter
+            assert float(np.abs(got - fd[k])[:, i].max() / scale) < 1e-5, (k, name)
+
+
+def _per_op(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force the per-op Python adjoint (no taped C run)."""
+    from mxlpy.adjoint_sensitivities import _tree  # noqa: PLC0415
+
+    monkeypatch.setattr(_tree, "_native_pullback", lambda *_, **__: None)
+
+
+@pytest.mark.parametrize(
+    ("case", "in_c"),
+    # per-op adjoints of protocol steps that read time fall back (`TimeDependent`)
+    [("after", True), ("primed", True), ("steps", True), ("primed", False)],
+)
+def test_discrete_adjoint_of_a_time_reading_model(
+    case: str,
+    in_c: bool,  # noqa: FBT001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not in_c:
+        _per_op(monkeypatch)
+    t = np.asarray(TIMED_CASES[case])
+    pb = adjoint_sensitivities.scenario_pullback(
+        _timed_model(),
+        {case: _timed_scenarios()[case]},
+        {case: t},
+        WRT,
+        method="discrete_adjoint",
+        columns=TIMED,
+        integrator=NATIVE,  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    # not finite differences (`TimeDependent`)
+    assert pb.method == "discrete_adjoint"
+    assert (pb._native is not None) == in_c
+    fd = _timed_fd(case, KineticRunner(integrator=SCIPY))  # type: ignore[arg-type]
+    cot = np.random.default_rng(2).normal(size=(len(t), len(TIMED)))
+    weights = {case: pd.DataFrame(cot, index=t, columns=TIMED)}
+    grad = pb(weights).unwrap_or_err().gradient
+    ref = pd.Series({k: float((cot * fd[k]).sum()) for k in WRT})
+    assert abs(ref["t1"]) > 1e-3 * ref.abs().max()
+    # max |g - fd| / max |fd| over k_in, k_out, t1
+    assert _rel(grad, ref) < 1e-4, (grad, ref)
+
+
+# A run of duration t1, continued on its own clock (no op starts at t != 0, so
+# the per-op adjoint runs too)
+LEAD_ONLY = {"kind": "protocol", "steps": [{"duration": T1, "set": {"s_in": 2.0}}]}
+
+
+def _lead_and(child: dict[str, Any]) -> dict[str, analysis.Scenario]:
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "lead": {"simulate": LEAD_ONLY},
+                        "child": {"from": "lead", **child},
+                    },
+                }
+            ],
+        }
+    )
+    return a.scenarios
+
+
+ONE_RUN = {"simulate": {"kind": "timeCourse", "tEval": [0.0, 2.0]}}
+
+
+@pytest.mark.parametrize("path", ["c", "per-op", "continuous"])
+@pytest.mark.parametrize("sets_t1", [False, True])
+def test_adjoint_after_a_moving_run_that_reads_time(
+    path: str,
+    sets_t1: bool,  # noqa: FBT001
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Also if the child sets the parameter the parent's duration read."""
+    if path == "per-op":
+        _per_op(monkeypatch)
+    sc = _lead_and({**ONE_RUN, **({"parameters": {"t1": 5.0}} if sets_t1 else {})})
+    times = {"child": np.array([1.6, 2.3, 3.0])}
+
+    def pullback(integrator: Any, method: str) -> Any:
+        return adjoint_sensitivities.scenario_pullback(
+            _timed_model(),
+            {"child": sc["child"]},
+            times,  # type: ignore[arg-type]
+            WRT,
+            method=method,  # type: ignore[arg-type]
+            columns=TIMED,
+            integrator=integrator,
+            displacement=1e-4,
+        ).unwrap_or_err()
+
+    continuous = path == "continuous"
+    pb = pullback(
+        SCIPY if continuous else NATIVE,
+        "continuous_adjoint" if continuous else "discrete_adjoint",
+    )
+    assert pb.method != "finite_difference"
+    # C refuses a duration over a parameter its scenario's chain sets
+    assert (pb._native is not None) == (path == "c" and not sets_t1)
+    cot = {
+        "child": pd.DataFrame(
+            np.random.default_rng(4).normal(size=(3, len(TIMED))),
+            index=times["child"],
+            columns=TIMED,
+        )
+    }
+    fd = pullback(SCIPY, "finite_difference")(cot).unwrap_or_err().gradient
+    assert abs(fd["t1"]) > 1e-2 * fd.abs().max()
+    # max |g - fd| / max |fd|
+    assert _rel(pb(cot).unwrap_or_err().gradient, fd) < 1e-4
+
+
+def _x_root_of_time(x: float, t: float) -> float:
+    return x * math.sqrt(t)
+
+
+def test_time_derivatives_that_are_infinite_where_nothing_weights_them() -> None:
+    """∂h/∂t of h = x sqrt(time) is infinite at a run's first row, times 0 there."""
+    m = _timed_model()
+    m.add_derived("h", _x_root_of_time, args=["x", "time"])
+    sc = _lead_and(ONE_RUN)
+    # the child's first row is at the lead's end, 1.2
+    times = {"lead": np.array([0.0, 1.2]), "child": np.array([2.0, 3.0])}
+    grads = {}
+    for name, integrator, method in (
+        ("c", NATIVE, "discrete_adjoint"),
+        ("continuous", SCIPY, "continuous_adjoint"),
+        ("fd", SCIPY, "finite_difference"),
+    ):
+        pb = adjoint_sensitivities.scenario_pullback(
+            m,
+            sc if method != "finite_difference" else {"child": sc["child"]},
+            times if method != "finite_difference" else {"child": times["child"]},  # type: ignore[arg-type]
+            WRT,
+            method=method,  # type: ignore[arg-type]
+            columns=["x", "h"],
+            integrator=integrator,  # type: ignore[arg-type]
+            displacement=1e-4,
+        ).unwrap_or_err()
+        cot = {"child": pd.DataFrame({"h": [1.0, 0.5]}, index=times["child"])}
+        grads[name] = pb(cot).unwrap_or_err().gradient
+        if method != "finite_difference":
+            # the lead's offset doesn't move: h at its t = 0 is 0 for every parameter
+            at_0 = {"lead": pd.DataFrame({"h": [1.0]}, index=[0.0])}
+            assert pb(at_0).unwrap_or_err().gradient.abs().max() < 1e-12
+    for name in ("c", "continuous"):
+        assert _rel(grads[name], grads["fd"]) < 1e-4, name
+
+    # forward: only t1's column of the first row is infinite
+    for integrator in (SCIPY, NATIVE):
+        sens = _conditions.sensitivities(
+            m,
+            sc["child"],
+            np.array([1.2, 2.0]),
+            WRT,
+            KineticRunner(integrator=integrator),  # type: ignore[arg-type]
+        ).unwrap_or_err()
+        assert sens.derivatives["k_in"]["h"].iloc[0] == 0.0
+        assert np.isfinite(sens.derivatives["t1"]["h"].iloc[1])

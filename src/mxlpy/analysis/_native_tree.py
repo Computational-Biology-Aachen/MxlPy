@@ -97,6 +97,7 @@ from mxlpy.analysis._ops import (
     SetValues,
     ToSteadyState,
     TreeNode,
+    _plus,
 )
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
@@ -312,10 +313,12 @@ class Wire:
         self.dargs += [float(d) for d in dargs]
         return len(self.op_code) - 1
 
-    def set_tau(self, o: int, start: np.ndarray, end: np.ndarray) -> None:
-        """Op o's moving boundary: dτ_start / dθ, dτ_end / dθ (op_tree.h `op_tau`)."""
+    def set_tau(
+        self, o: int, start: np.ndarray, end: np.ndarray, offset: np.ndarray
+    ) -> None:
+        """Op o's dτ_start / dθ, dτ_end / dθ and dO / dθ (op_tree.h `op_tau`)."""
         self.op_tau[o] = len(self.dargs)
-        self.dargs += [float(d) for d in (*start, *end)]
+        self.dargs += [float(d) for d in (*start, *end, *offset)]
 
     def models_of(self) -> tuple[list[int], list[int]]:
         """The model at each op (a SWITCH: the one it leaves) and at each node's end.
@@ -431,16 +434,17 @@ class _Tau:
     """The terms of one IntegrateTo's moving boundaries, before `fill_tau`.
 
     Each term is a duration expression (`IntegrateTo.start` / `end`) with the
-    model it is read in; `start` / `end` are on the output clock (the
-    node's output-offset terms first, as `ForwardCarrier._in_output_time`),
-    `local_end` on the run's clock. `seeded`: outside `pre` runs, so the
-    output offset the node starts with (`ForwardCarrier._origin`) adds too.
+    model it is read in; `start` / `end` are on the run's clock, `offset`
+    the run's start on the output clock (the ends of the node's earlier
+    runs; empty in a `pre` run, as `ForwardCarrier._offset`). `seeded`:
+    outside `pre` runs, so the output offset the node starts with
+    (`ForwardCarrier._origin`) adds to it.
     """
 
     o: int
     start: list[tuple[Value, int]]
     end: list[tuple[Value, int]]
-    local_end: list[tuple[Value, int]]
+    offset: list[tuple[Value, int]]
     seeded: bool
 
 
@@ -663,13 +667,7 @@ class Lowering:
                         own_end = [] if end is None else [(end, current)]
                         base = offset_terms if depth == 0 else []
                         info.taus.append(
-                            _Tau(
-                                o,
-                                [*base, *own_start],
-                                [*base, *own_end],
-                                own_end,
-                                seeded=depth == 0,
-                            )
+                            _Tau(o, own_start, own_end, base, seeded=depth == 0)
                         )
                         clock_terms = own_end
                     t, first, simulated = float(op.t_end), False, True
@@ -740,8 +738,9 @@ class Lowering:
         `model`) / dθ, the n_wrt directions of the call; it raises
         `NativeUnsupported` for a row that isn't a constant known before the
         call. `seed`: the output offset's row the nodes start with (outside
-        `pre` runs). Each IntegrateTo's S -= f dτ_start, S += f dτ_end is
-        `ForwardCarrier.integrate`'s; `info.clock_rows` its run-clock end.
+        `pre` runs). Each IntegrateTo's S -= f dτ_start, S += f dτ_end and
+        its rows' -f dO are `ForwardCarrier.integrate`'s (the block is written
+        if any of the three is given); `info.clock_rows` its run-clock end.
         """
 
         def total(terms: list[tuple[Value, int]], info: _NodeInfo) -> np.ndarray | None:
@@ -750,20 +749,16 @@ class Lowering:
 
         for info in self.nodes:
             for tau in info.taus:
-                start = total(tau.start, info)
                 end = total(tau.end, info)
-                if tau.seeded and seed is not None:
-                    start = seed if start is None else start + seed
-                    end = seed if end is None else end + seed
-                info.clock_rows[tau.o] = total(tau.local_end, info)
-                if start is None and end is None:
-                    continue
-                zero = np.zeros(n_wrt)
-                self.wire.set_tau(
-                    tau.o,
-                    zero if start is None else start,
-                    zero if end is None else end,
-                )
+                rows = [
+                    total(tau.start, info),
+                    end,
+                    _plus(seed if tau.seeded else None, total(tau.offset, info)),
+                ]
+                info.clock_rows[tau.o] = end
+                if any(r is not None for r in rows):
+                    zero = np.zeros(n_wrt)
+                    self.wire.set_tau(tau.o, *(zero if r is None else r for r in rows))
 
     def _grid(
         self,
@@ -1015,12 +1010,14 @@ def _register(
     *,
     derived: list[Any] | None = None,
     n_derived: int = 0,
+    derived_dt: Any | None = None,
     taped: tuple[Any, Any] | None = None,
 ) -> int:
     """`mxn_model_add` of `model` (holding Native's lock); its handle.
 
     `derived`: compiled derived targets and their gradients [d/dx, d/dp] (a
-    fit's), with `n_derived` outputs. `taped`: the compiled Jacobian and
+    fit's), with `n_derived` outputs. `derived_dt`: their compiled ∂/∂time
+    (`mxn_model_set_derived_dt`). `taped`: the compiled Jacobian and
     adjoint function (`mxn_model_set_vjp`) of a taped run, whose SETs need
     their values' gradients.
     """
@@ -1096,6 +1093,11 @@ def _register(
             call("mxn_model_remove", [("i", handle)])
             msg = f"the C executor couldn't register the adjoint (code {rc})"
             raise NativeUnsupported(msg)
+    if derived_dt is not None:
+        call(
+            "mxn_model_set_derived_dt",
+            [("i", handle), ("ptr", pointers([derived_dt], 1)[0])],
+        )
     return handle
 
 
@@ -1996,6 +1998,9 @@ def _replay(
                     rows.t_local[got],
                     np.array([rows.x[r] for r in got]),
                     np.transpose(np.array([rows.s[r] for r in got]), (0, 2, 1)),
+                    # C's rows have -f dO (op_tau)
+                    offset=carrier._offset() if isinstance(op, IntegrateTo) else None,  # noqa: SLF001
+                    shifted=True,
                 )
             case Emit(keep=keep):
                 carrier.emit(cp, op)

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sys
 from functools import partial
 from pathlib import Path
@@ -111,12 +112,37 @@ def _forced() -> Model:
     return m
 
 
+def _cos_drive(b: float, w: float, t: float) -> float:
+    return b * math.cos(w * t)
+
+
+def _driven_rate(b: float, w: float, t: float, k: float, x: float) -> float:
+    return b * math.cos(w * t) - k * x
+
+
+def _separable_rate(b: float, w: float, t: float, k: float, x: float) -> float:
+    return -k * x**2 * (1 + b * math.sin(w * t))
+
+
+def _time_reading(rate: Any, b: float) -> Model:
+    """x' = rate(b, w, time, k, x): f at a row's own (x, time) (the moving_time_* vectors)."""
+    m = Model()
+    m.add_parameters({"k": 0.5, "b": b, "w": 3.0})
+    m.add_variables({"x": 1.0})
+    m.add_reaction("v", rate, args=["b", "w", "time", "k", "x"], stoichiometry={"x": 1})
+    return m
+
+
 def _kx(k: float, x: float) -> float:
     return k * x
 
 
-# The fit vectors' derived targets: expression -> function, its arguments
-DERIVED = {"k * x": (_kx, ["k", "x"])}
+# The vectors' derived values: expression -> function, its arguments
+DERIVED = {
+    "k * x": (_kx, ["k", "x"]),
+    "b * cos(w * time)": (_cos_drive, ["b", "w", "time"]),
+    "drive * x": (_kx, ["drive", "x"]),
+}
 
 MODELS = {
     "decay": _decay,
@@ -124,6 +150,8 @@ MODELS = {
     "growth": _growth,
     "isomer": _isomer,
     "forced": _forced,
+    "driven": partial(_time_reading, _driven_rate, 2.0),
+    "separable": partial(_time_reading, _separable_rate, 0.5),
 }
 
 
@@ -305,11 +333,13 @@ def _wire(
                 current = target
             o = w.op(OPS[kind], iargs, dargs)
             if "tau" in op:
-                # a moving step boundary: dτ_start / dθ, dτ_end / dθ by wrt name
+                # dτ_start / dθ, dτ_end / dθ, dO / dθ by wrt name
                 w.set_tau(
                     o,
-                    np.array([op["tau"]["start"].get(k, 0.0) for k in vec["wrt"]]),
-                    np.array([op["tau"]["end"].get(k, 0.0) for k in vec["wrt"]]),
+                    *(
+                        np.array([op["tau"][row].get(k, 0.0) for k in vec["wrt"]])
+                        for row in ("start", "end", "offset")
+                    ),
                 )
     return w
 
@@ -750,6 +780,7 @@ def _taped_wire(
 def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
     """The adjoint vectors through MxlPy's compiled models: rows, dθ, λ per root."""
     from mxlpy.adjoint_sensitivities import _discrete  # noqa: PLC0415
+    from mxlpy.adjoint_sensitivities import _native_tree as _adjoint_tree  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     vec = json.loads(path.read_text())
@@ -784,6 +815,7 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
                 call, mo, None,
                 derived=f.adjoint.functions[2:4] if d else None,
                 n_derived=len(d),
+                derived_dt=_adjoint_tree._derived_dt(mo, d, backend),
                 taped=(f.jacobian, f.adjoint.functions[1]),
             )
             for mo, d, f in zip(models, derived, fns, strict=True)
@@ -1134,10 +1166,9 @@ def _sl_check_call(
             end = min([*taus, len(w.dargs)]) if last else w.op_darg[o + 1]
             _sl_close(w.dargs[w.op_darg[o] : end], op["dargs"], rtol=rtol)
             if (t := w.op_tau[o]) >= 0:
-                _sl_close(w.dargs[t : t + n_wrt], op["tau"]["start"], rtol=rtol)
-                _sl_close(
-                    w.dargs[t + n_wrt : t + 2 * n_wrt], op["tau"]["end"], rtol=rtol
-                )
+                for i, row in enumerate(("start", "end", "offset")):
+                    at = t + i * n_wrt
+                    _sl_close(w.dargs[at : at + n_wrt], op["tau"][row], rtol=rtol)
             else:
                 assert "tau" not in op
         if w.parent[k] < 0:
@@ -1501,8 +1532,7 @@ def test_condition_of_stages_at_times_with_a_moving_boundary() -> None:
     }
     scenario = _sl_scenarios(raw)["chain"]
     m = _forced_isomer()
-    # without the forcing: the carrier's moving offset is exact for autonomous models
-    m.update_parameter("a", 0.0)
+    # its forcing a * time reads each stage's own clock
     times = np.array([0.6, 1.7, 2.4])
     sens = _conditions.sensitivities(
         m, scenario, times, ["k"], _stage_runner()

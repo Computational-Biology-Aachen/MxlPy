@@ -419,9 +419,16 @@ class OpRecord:
         Of an `initialise` that sets parameters: d x0 / d (the set
         parameters) at the new parameters, one column per set parameter
     shift
-        Of an `IntegrateTo` whose start or end moves in output time
+        Of an `IntegrateTo` whose start or end moves on its run's clock
         (`_switch_times`): (dτ_start / d parameters, f(x_start),
         dτ_end / d parameters, f(x_end)), f at the op's parameters
+    rates
+        Of an `IntegrateTo` in a run whose start moves on the output clock:
+        the total time derivative of every column of `pullback.simulated` at
+        `times` (f for variables, (∂h/∂x) f + ∂h/∂t for other values)
+    moved
+        Of an `Emit`: how far its run's end moves the output offset,
+        d (end) / d parameters, at the parameters in force
 
     """
 
@@ -436,6 +443,8 @@ class OpRecord:
     factors: pd.DataFrame | None = None
     set_factors: pd.DataFrame | None = None
     shift: tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None = None
+    rates: pd.DataFrame | None = None
+    moved: Mapping[str, float] = field(default_factory=dict)
 
 
 class DerivativeCarrier(Protocol):
@@ -502,18 +511,32 @@ def _plus(a: Array | None, b: Array | None) -> Array | None:
     return a if b is None else a + b
 
 
-def _plus_dict(a: Mapping[str, float], b: Mapping[str, float]) -> dict[str, float]:
-    """Sum of two sparse rows by name."""
-    out = dict(a)
-    for k, v in b.items():
-        out[k] = out.get(k, 0.0) + v
-    return out
-
-
 def _rhs(model: DynamicModel, x: Array, names: list[str], time: float) -> Array:
     """f(x) of `model` at its current parameter values, in the order of `names`."""
     rhs = model.get_right_hand_side(dict(zip(names, map(float, x), strict=True)), time)
     return rhs.reindex(names).to_numpy(dtype=float)
+
+
+def _rates(model: DynamicModel, rows: pd.DataFrame, states: list[str]) -> pd.DataFrame:
+    """The total time derivative of every column of `rows` (index: the run's clock)."""
+    from mxlpy.forward_sensitivities._core import _time_derivatives  # noqa: PLC0415
+
+    times = rows.index.to_numpy(dtype=float)
+    xs = rows[states].to_numpy(dtype=float)
+    f = np.array([_rhs(model, x, states, t) for t, x in zip(times, xs, strict=True)])
+    out = pd.DataFrame(f, index=rows.index, columns=states)
+    if others := [c for c in rows.columns if c not in states]:
+        try:
+            derivs = _time_derivatives(model, others)
+        except ValueError as e:
+            msg = f"the time derivatives of {others} can't be compiled ({e})"
+            raise TimeDependent(msg) from e
+        values = []
+        for t, x, fx in zip(times, xs, f, strict=True):
+            gx, gt = derivs.outputs(t, x)
+            values.append(gx @ fx + gt[:, 0])
+        out[others] = np.array(values)
+    return out.loc[:, list(rows.columns)]
 
 
 def _simulate(
@@ -626,10 +649,14 @@ class ForwardCarrier:
     each op a fresh IVP from the carried state at the op's start on its
     run's clock; `ToSteadyState`: the implicit function theorem with the
     conserved totals of the incoming state (`_steady_state_sensitivities`).
-    Moving op boundaries (expression durations and the `from` offsets they
-    shift, Phase 3b) add S -= f(x_start) dτ_start before an op and
-    S += f(x_end) dτ_end after it, so across a switch
-    S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ (`_switch_times`).
+    Moving op boundaries (expression durations, Phase 3b) add
+    S -= f(x_start) dτ_start before an op and S += f(x_end) dτ_end after it,
+    so across a switch S⁺ += ((∂g/∂x) f⁻ - f⁺) dτ (`_switch_times`); τ is on
+    the run's clock, which is the model's `time`. The output offset O they
+    move for later runs (of a `from` continuation too) changes no state, so
+    the carried S has no term of it; only recorded rows do, which are at fixed
+    output times: S_row = S - f(x_row, t_row) dO, and for outputs h(x, t, p)
+    also -(∂h/∂t) dO (`_record`).
 
     Attributes
     ----------
@@ -700,9 +727,9 @@ class ForwardCarrier:
         incoming = self.s if self.s is not None else self.setup.s0
         return self._row(expr, cp, incoming, ids)
 
-    def _in_output_time(self, local: Array | None) -> Array | None:
-        origin = self._origin if self._depth == 0 else None
-        return _plus(origin, local)
+    def _offset(self) -> Array | None:
+        """The current run start's dO / d wrt, None if it doesn't move."""
+        return self._origin if self._depth == 0 else None
 
     def set_values(
         self,
@@ -857,10 +884,10 @@ class ForwardCarrier:
         if isinstance(op, IntegrateTo):
             ids = Ids.of(model)
             local_end = self._moves(op.end, cp, ids)
-            start_row = self._in_output_time(self._moves(op.start, cp, ids))
-            end_row = self._in_output_time(local_end)
+            start_row = self._moves(op.start, cp, ids)
+            end_row = local_end
             if start_row is not None:
-                # a later start: the state at fixed output times comes earlier
+                # a later start: the state at fixed run times comes earlier
                 s0 = s0 - np.outer(_rhs(model, x0, names, self._t), start_row)
             self._clock = local_end
         if isinstance(op, ToSteadyState):
@@ -894,7 +921,9 @@ class ForwardCarrier:
             time, xs, ss = out
             self._t = float(op.t_end)
         if self.recording:
-            self._record(model, time, xs, ss)
+            # a steady state doesn't depend on the clock
+            offset = self._offset() if isinstance(op, IntegrateTo) else None
+            self._record(model, time, xs, ss, offset=offset)
         s_end = ss[-1]
         if end_row is not None:
             # a later end: the state handed on is that much further along
@@ -905,14 +934,43 @@ class ForwardCarrier:
             cp, variables=dict(zip(names, map(float, xs[-1]), strict=True))
         ), frame
 
-    def _record(self, model: DynamicModel, time: Array, x: Array, s: Array) -> None:
-        """One op's values and sensitivities, at the op's parameters."""
+    def _record(
+        self,
+        model: DynamicModel,
+        time: Array,
+        x: Array,
+        s: Array,
+        *,
+        offset: Array | None = None,
+        shifted: bool = False,
+    ) -> None:
+        """One op's values and sensitivities, at the op's parameters.
+
+        `offset`: dO / d wrt of the run's start on the output clock. The rows
+        are at fixed output times O + t, so t moves by -dO. `shifted`: `s`
+        has -f dO already (C's rows), only the outputs' ∂h/∂t is missing.
+        """
         from mxlpy.forward_sensitivities._core import _assemble, _values  # noqa: PLC0415
 
+        s_time = None
+        if offset is not None:
+            if not shifted:
+                names = self.setup.var_names
+                f = np.array(
+                    [
+                        _rhs(model, row, names, float(t))
+                        for t, row in zip(time, x, strict=True)
+                    ]
+                )
+                s = s - f[:, :, None] * offset
+            if reads_time(model):
+                s_time = -offset
         values = _values(
             model, pd.DataFrame(x, index=time, columns=self.setup.var_names)
         )
-        self._segments.append((values, _assemble(self.setup, self.wrt, values, x, s)))
+        self._segments.append(
+            (values, _assemble(self.setup, self.wrt, values, x, s, s_time=s_time))
+        )
 
     def step(
         self,
@@ -1112,10 +1170,12 @@ class ForwardCarrier:
 
 
 class TimeDependent(ValueError):
-    """A time-dependent model's op starts after its run's t = 0.
+    """The per-op pullbacks can't follow the model's time, finite differences do.
 
-    Per-op pullbacks integrate a fresh IVP from the op's local t = 0, exact
-    only for autonomous models (until the backends take a start time).
+    A time-dependent model's op starts after its run's t = 0: they integrate
+    a fresh IVP from the op's local t = 0, exact only for autonomous models
+    (until the backends take a start time). Or the outputs of a run whose
+    start moves have no compiled time derivative.
     """
 
 
@@ -1195,20 +1255,20 @@ class AdjointRecorder:
     tolerance: float = 1e-6
     rel_norm: bool = False
     _t: float = field(default=0.0, repr=False)
-    # d (output time of the run's start, of the run's clock) / d parameters,
-    # and the depth of `pre` runs (off the output clock), as `ForwardCarrier`
-    _origin: dict[str, float] = field(default_factory=dict, repr=False)
+    # whether the output time of the run's start moves, d (the run's clock) /
+    # d parameters, and the depth of `pre` runs (off the output clock)
+    _moves: bool = field(default=False, repr=False)
     _clock: dict[str, float] = field(default_factory=dict, repr=False)
     _depth: int = field(default=0, repr=False)
 
-    def branch_state(self) -> tuple[dict[str, float], dict[str, float], int]:
-        """What a `from` continuation inherits (the output-time offset)."""
-        return dict(self._origin), dict(self._clock), self._depth
+    def branch_state(self) -> tuple[bool, dict[str, float], int]:
+        """What a `from` continuation inherits (whether its output offset moves)."""
+        return self._moves, dict(self._clock), self._depth
 
-    def resume(self, state: tuple[dict[str, float], dict[str, float], int]) -> None:
+    def resume(self, state: tuple[bool, dict[str, float], int]) -> None:
         """Continue from a `branch_state` (a sibling's moves don't apply)."""
-        origin, clock, self._depth = state
-        self._origin, self._clock = dict(origin), dict(clock)
+        self._moves, clock, self._depth = state
+        self._clock = dict(clock)
 
     def _parameters(self, model: DynamicModel) -> list[str]:
         free = model.get_parameter_values()
@@ -1332,11 +1392,15 @@ class AdjointRecorder:
         )
         frame.index = pd.Index(times, dtype=float)
         after = replace(cp, variables={k: float(frame[k].iloc[-1]) for k in states})
-        shift = None
+        shift = rates = None
         if isinstance(op, IntegrateTo):
             shift = self._shift(model, op, (cp, after), states, (t0, self._t))
+            if self.recording and self._depth == 0 and self._moves:
+                rates = _rates(model, frame, states)
         if self.recording:
-            self.records.append(OpRecord(op, cp, after, times, pullback, shift=shift))
+            self.records.append(
+                OpRecord(op, cp, after, times, pullback, shift=shift, rates=rates)
+            )
         return after, frame
 
     def _shift(
@@ -1347,7 +1411,7 @@ class AdjointRecorder:
         states: list[str],
         clock: tuple[float, float],
     ) -> tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None:
-        """The op's moving boundaries in output time and f at its ends (`OpRecord.shift`)."""
+        """The op's moving boundaries on the run's clock and f at its ends (`OpRecord.shift`)."""
         ids = Ids.of(model)
         before, after = checkpoints
 
@@ -1357,11 +1421,8 @@ class AdjointRecorder:
             dp, _ = value_gradient(expr, before.parameters, before.variables, ids)
             return dp
 
-        origin = self._origin if self._depth == 0 else {}
-        local_end = moves(op.end)
-        start = _plus_dict(origin, moves(op.start))
-        end = _plus_dict(origin, local_end)
-        self._clock = local_end
+        start, end = moves(op.start), moves(op.end)
+        self._clock = end
         if not start and not end:
             return None
         x0 = np.array([before.variables[k] for k in states], dtype=float)
@@ -1392,10 +1453,12 @@ class AdjointRecorder:
 
     def emit(self, cp: Checkpoint, op: Emit) -> None:
         """Record where the run's output rows (cotangents) go."""
+        moved: dict[str, float] = {}
         if op.keep is None and self._depth == 0:
             # the output offset moves on by the run's end (`Executor.run`)
-            self._origin = _plus_dict(self._origin, self._clock)
-        self.records.append(OpRecord(op, cp, cp))
+            moved = {k: v for k, v in self._clock.items() if v != 0}
+            self._moves = self._moves or bool(moved)
+        self.records.append(OpRecord(op, cp, cp, moved=moved))
 
 
 ###############################################################################

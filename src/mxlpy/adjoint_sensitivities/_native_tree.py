@@ -183,6 +183,8 @@ class NativeTree:
     adjoint_fns: list[Any]
     reported: dict[int, str]
     max_tape_bytes: float
+    # per model ∂ (its derived values) / ∂ time, None where C needs none
+    derived_dt: list[Any | None]
     rows: Rows | None = None
     simulated: dict[str, pd.DataFrame | pd.Series] = field(default_factory=dict)
     _points: dict[int, list[tuple[float, list[int]]]] = field(default_factory=dict)
@@ -236,8 +238,12 @@ class NativeTree:
         handles: list[int] = []
         out_tape = np.full(1, -1, dtype=np.int32)
         try:
-            for mo, derived, fns in zip(
-                self.models, self.derived, self.adjoint_fns, strict=True
+            for mo, derived, fns, derived_dt in zip(
+                self.models,
+                self.derived,
+                self.adjoint_fns,
+                self.derived_dt,
+                strict=True,
             ):
                 handles.append(
                     nt._register(  # noqa: SLF001
@@ -246,6 +252,7 @@ class NativeTree:
                         None,
                         derived=fns.adjoint.functions[2:4] if derived else None,
                         n_derived=len(derived),
+                        derived_dt=derived_dt,
                         taped=(fns.jacobian, fns.adjoint.functions[1]),
                     )
                 )
@@ -551,6 +558,25 @@ def _adjoint_functions(mo: _Model, derived: list[str], backend: str) -> Any:
     )
 
 
+def _derived_dt(mo: _Model, derived: list[str], backend: str) -> Any | None:
+    """Compiled ∂ (derived values) / ∂ time of the structure, None if none reads it."""
+    from mxlpy.integrators._native import differentiate  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import backend_module  # noqa: PLC0415
+    from mxlpy.integrators._native.lower import lower_outputs  # noqa: PLC0415
+
+    def build() -> Any | None:
+        try:
+            low = differentiate.time_derivatives(lower_outputs(mo.m, derived))
+            return None if low is None else backend_module(backend).compile_model(low)
+        except Exception as e:
+            msg = f"the derived values' time derivatives can't be compiled ({e})"
+            raise NativeUnsupported(msg) from e
+
+    if not derived:
+        return None
+    return cached(mo.m, ("op_tree_derived_dt", backend, tuple(derived)), build)
+
+
 def native_tree(
     model: DynamicModel,
     roots: list[TreeNode],
@@ -715,6 +741,7 @@ def native_tree(
         _adjoint_functions(mo, d, settings.backend)
         for mo, d in zip(table.models, derived, strict=True)
     ]
+    moves = any(tau.offset for info in lowering.nodes for tau in info.taus)
     tree = NativeTree(
         backend=settings.backend,
         settings=settings,
@@ -726,6 +753,11 @@ def native_tree(
         adjoint_fns=fns,
         reported=reported_k,
         max_tape_bytes=_discrete._settings(integrator).max_tape_bytes,  # noqa: SLF001
+        # only the rows of a moving output offset need them
+        derived_dt=[
+            _derived_dt(mo, d, settings.backend) if moves else None
+            for mo, d in zip(table.models, derived, strict=True)
+        ],
     )
     with _LOCK:
         tree.rows = tree.forward()

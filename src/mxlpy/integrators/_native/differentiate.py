@@ -17,14 +17,14 @@ import sympy
 from mxlpy.integrators._native.lower import Lowered
 from mxlpy.symbolic._derivatives import partial_derivatives
 
-__all__ = ["adjoint", "augmented", "gradients", "jacobian"]
+__all__ = ["adjoint", "augmented", "gradients", "jacobian", "time_derivatives"]
 
 
 type _Seed = dict[sympy.Symbol, Any]
 
 
 def _differentiate(
-    low: Lowered, seeds: list[_Seed], outputs: list[Any]
+    low: Lowered, seeds: list[_Seed], outputs: list[Any], *, steps: bool = False
 ) -> tuple[list[tuple[str, Any]], list[list[Any]]]:
     """Directional derivatives of `outputs` along each seed.
 
@@ -35,7 +35,7 @@ def _differentiate(
     Every nonzero partial derivative that isn't an atom is its own assignment,
     shared by all seeds, so the tangents are sums of products of atoms: cheap to
     build in sympy, and the compiled code evaluates each partial once, not once
-    per seed.
+    per seed. `steps`: see `partial_derivatives`.
     """
     assignments: list[tuple[str, Any]] = []
     tangents = [dict(seed) for seed in seeds]
@@ -57,7 +57,9 @@ def _differentiate(
         symbols = list(getattr(expr, "free_symbols", set()))
         partials[expr] = {
             s: sympy.S.One if d == 1 else sympy.S.NegativeOne if d == -1 else d
-            for s, d in zip(symbols, partial_derivatives(expr, symbols), strict=True)
+            for s, d in zip(
+                symbols, partial_derivatives(expr, symbols, steps=steps), strict=True
+            )
             if d != 0
         }
 
@@ -125,6 +127,23 @@ def gradients(low: Lowered, theta: list[int]) -> Lowered:
         par_names=low.par_names,
         assignments=assignments,
         dydt=[g for row in d for g in row],
+    )
+
+
+def time_derivatives(low: Lowered) -> Lowered | None:
+    """Per output: its derivative to time at fixed states and parameters, None if all are 0.
+
+    Functions of time with jumps are differentiated almost everywhere.
+    """
+    seed: _Seed = {sympy.Symbol("t"): sympy.Integer(1)}
+    assignments, d = _differentiate(low, [seed], low.dydt, steps=True)
+    if all(row[0] == 0 for row in d):
+        return None
+    return Lowered(
+        n=low.n,
+        par_names=low.par_names,
+        assignments=assignments,
+        dydt=[row[0] for row in d],
     )
 
 

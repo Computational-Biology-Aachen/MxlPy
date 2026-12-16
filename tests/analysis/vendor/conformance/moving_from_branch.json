@@ -1,6 +1,6 @@
 {
  "name": "moving_from_branch",
- "description": "A `from` continuation of a prefix that ends at \u03c4 = 2 k: the prefix's checkpoint carries the end shift; the child's output offset moves by \u03c4, so its run (no expression of its own) starts and ends with d\u03c4.",
+ "description": "A `from` continuation of a prefix that ends at \u03c4 = 2 k: the prefix's checkpoint carries the end shift; the child's output offset moves by \u03c4, so its run (no expression of its own, fixed boundaries) has only an offset row.",
  "model": "decay",
  "definition": {
   "variables": {
@@ -96,7 +96,8 @@
       "start": {},
       "end": {
        "k": 2.0
-      }
+      },
+      "offset": {}
      }
     },
     {
@@ -135,10 +136,9 @@
       1.0
      ],
      "tau": {
-      "start": {
-       "k": 2.0
-      },
-      "end": {
+      "start": {},
+      "end": {},
+      "offset": {
        "k": 2.0
       }
      }

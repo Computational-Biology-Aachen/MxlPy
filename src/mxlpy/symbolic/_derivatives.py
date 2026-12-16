@@ -60,16 +60,62 @@ class _Pow(sympy.Function):
         )
 
 
-def partial_derivatives(expr: Any, symbols: list[sympy.Symbol]) -> list[Any]:
+class _Step(sympy.Function):
+    """A piecewise constant function of its last argument: derivative 0.
+
+    `_Step(i, a)` stands for `_STEPS[i](a)`.
+    """
+
+    nargs = 2
+
+    def fdiff(self, argindex: int = 1) -> sympy.Expr:  # noqa: ARG002
+        """Derivative almost everywhere."""
+        return sympy.Integer(0)
+
+
+_STEPS = (sympy.floor, sympy.ceiling, sympy.sign, sympy.Heaviside)
+
+
+def _almost_everywhere(expr: Any) -> Any:
+    """`expr` with its jumps as `_Step`s, `Mod(a, b)` as `a - b floor(a / b)`."""
+    expr = expr.replace(
+        lambda e: isinstance(e, sympy.Mod),
+        lambda e: e.args[0] - e.args[1] * sympy.floor(e.args[0] / e.args[1]),
+    )
+    expr = expr.replace(
+        lambda e: isinstance(e, sympy.frac), lambda e: e.args[0] - sympy.floor(*e.args)
+    )
+    for i, cls in enumerate(_STEPS):
+        expr = expr.replace(
+            lambda e, cls=cls: isinstance(e, cls),
+            lambda e, i=i: _Step(sympy.Integer(i), e.args[0]),
+        )
+    return expr
+
+
+def partial_derivatives(
+    expr: Any, symbols: list[sympy.Symbol], *, steps: bool = False
+) -> list[Any]:
     """Partial derivatives of `expr` w.r.t. each of `symbols`, for compiling.
 
     Abs, Max and Min become Piecewise (see `piecewise_extrema`), and powers
     with a symbolic exponent are differentiated zero-safely (see `_Pow`), so
     e.g. `k * S ** n` has finite derivatives at `S = 0`. Other expressions
-    differentiate as with sympy.
+    differentiate as with sympy. `steps`: floor, ceiling, Mod, frac, sign and
+    Heaviside are differentiated almost everywhere (a function of time with
+    jumps), which sympy leaves as `Derivative`s.
     """
     if not isinstance(expr, sympy.Basic):
         return [sympy.Integer(0) for _ in symbols]
+    if steps and expr.has(sympy.Mod, sympy.frac, *_STEPS):
+        smooth = partial_derivatives(_almost_everywhere(expr), symbols)
+        return [
+            d.replace(
+                lambda e: isinstance(e, _Step),
+                lambda e: _STEPS[int(e.args[0])](e.args[1]),
+            )
+            for d in smooth
+        ]
     expr = piecewise_extrema(expr)
     if not any(map(_needs_guard, expr.atoms(sympy.Pow))):
         return [expr.diff(s) for s in symbols]

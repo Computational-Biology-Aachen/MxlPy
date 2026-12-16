@@ -78,6 +78,20 @@ DEFINITIONS: dict[str, dict[str, Any]] = {
         "parameters": {"k": 0.5, "a": 2.0},
         "fns": {},
     },
+    # a drive in the run's time: the output offset's row needs f at the row's time
+    "driven": {
+        "variables": {"x": {"rhs": "b * cos(w * time) - k * x", "initial": 1.0}},
+        "parameters": {"k": 0.5, "b": 2.0, "w": 3.0},
+        "fns": {},
+    },
+    # the same with f nonlinear in x: f's x has to be the row's
+    "separable": {
+        "variables": {
+            "x": {"rhs": "-k * x**2 * (1 + b * sin(w * time))", "initial": 1.0}
+        },
+        "parameters": {"k": 0.5, "b": 0.5, "w": 3.0},
+        "fns": {},
+    },
 }
 
 
@@ -107,6 +121,15 @@ def _set(
 
 def _integrate(t_end: float, grid: list[float]) -> dict[str, Any]:
     return {"op": "integrate", "t_end": t_end, "grid": grid}
+
+
+def _tau(
+    op: dict[str, Any],
+    start: dict[str, float],
+    end: dict[str, float],
+    offset: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    return op | {"tau": {"start": start, "end": end, "offset": offset or {}}}
 
 
 def _steady(
@@ -860,9 +883,11 @@ def _switch_bad_tree(case: str) -> dict[str, Any]:
 # Moving step boundaries (MxlPy #302) ##########################################
 #
 # An expression duration τ(θ) moves a step's end and every later boundary of the run on
-# the output clock. The op keeps its nominal t_end / grid; its `tau` holds dτ_start / dθ
-# and dτ_end / dθ: S -= f(x_start) dτ_start before the op (its grid rows carry it) and
-# S += f(x_end) dτ_end after its rows (a row on the end is the left limit). Expected rows
+# the output clock. The op keeps its nominal t_end / grid; its `tau` holds three rows:
+# `start` and `end`, dτ_start / dθ and dτ_end / dθ on the run's clock, S -= f(x_start)
+# dτ_start before the op (its grid rows carry it) and S += f(x_end) dτ_end after its rows (a
+# row on the end is the left limit); `offset`, dO / dθ of the run's start on the output
+# clock, which only the recorded rows get: S_row = S - f(x_row, t_row) dO. Expected rows
 # are the closed forms at fixed output times, each row on the formula of the op that
 # records it, with τ(θ) inside, S by the complex step. Here τ = 2 k (= 1 at k = 0.5).
 
@@ -953,14 +978,14 @@ def _moving_across_switch() -> dict[str, Any]:
         _emit(),
         _switch("decay", "isomer", wrt),
         RESTART,
-        _tau(_integrate(1.0, [0.0, 0.5, 1.0]), DTAU, DTAU),
+        _tau(_integrate(1.0, [0.0, 0.5, 1.0]), {}, {}, DTAU),
         _emit(),
     ]
     return _vector(
         "moving_across_switch",
         "A run of duration τ = 2 k, then a SWITCH (isomer adds y; n_y changes) and a run on"
-        " its own clock whose output offset moves by τ: its start and end carry dτ, the"
-        " shift before it uses the post-switch model's f.",
+        " its own clock whose output offset moves by τ: its rows get -f dτ with the"
+        " post-switch model's f.",
         "decay",
         [_node(-1, ops, model="decay")],
         {"status": ["ok"], "rows": _with_s(fn, wrt), "checkpoints": []},
@@ -1028,7 +1053,7 @@ def _moving_from_branch() -> dict[str, Any]:
             [
                 _set(params={"k": 2.0}),
                 RESTART,
-                _tau(_integrate(1.0, [0.0, 0.5, 1.0]), DTAU, DTAU),
+                _tau(_integrate(1.0, [0.0, 0.5, 1.0]), {}, {}, DTAU),
                 _emit(),
             ],
         ),
@@ -1046,7 +1071,7 @@ def _moving_from_branch() -> dict[str, Any]:
         "moving_from_branch",
         "A `from` continuation of a prefix that ends at τ = 2 k: the prefix's checkpoint"
         " carries the end shift; the child's output offset moves by τ, so its run (no"
-        " expression of its own) starts and ends with dτ.",
+        " expression of its own, fixed boundaries) has only an offset row.",
         "decay",
         nodes,
         {"status": ["ok", "ok"], "rows": _with_s(fn, ["k"]), "checkpoints": [cp]},
@@ -1147,6 +1172,253 @@ def _moving_zero_length() -> dict[str, Any]:
     )
 
 
+# Models that read `time` after a moving offset ##################################
+#
+# Every run restarts the model's `time` at 0, so a run whose start moves on the output
+# clock is the same function of its own clock: the carried S has no term of dO, and a row
+# at a fixed output time T reads the run at T - O(θ).
+
+
+def _driven(x0: Any, t0: Any, t: Any, th: dict[str, Any], k: Any = None) -> Any:
+    """x(t) of x' = b cos(w t) - k x from x(t0) = x0."""
+    k, b, w = th["k"] if k is None else k, th["b"], th["w"]
+
+    def p(s: Any) -> Any:
+        return b * (k * cmath.cos(w * s) + w * cmath.sin(w * s)) / (k**2 + w**2)
+
+    return p(t) + (x0 - p(t0)) * cmath.exp(-k * (t - t0))
+
+
+def _separable(x0: Any, t: Any, th: dict[str, Any], k: Any = None) -> Any:
+    """x(t) of x' = -k x² (1 + b sin(w t)) from x(0) = x0."""
+    k, b, w = th["k"] if k is None else k, th["b"], th["w"]
+    return 1.0 / (1.0 / x0 + k * (t + b / w * (1.0 - cmath.cos(w * t))))
+
+
+DRIVEN = {"k": 0.5, "b": 2.0, "w": 3.0}
+SEPARABLE = {"k": 0.5, "b": 0.5, "w": 3.0}
+ROOT_DRIVEN = [RESTART, _tau(_integrate(1.0, [0.4, 0.9]), {}, DTAU), _emit()]
+
+
+def _moving_time(
+    name: str,
+    description: str,
+    nodes: list[dict[str, Any]],
+    fn: Any,
+    *,
+    model: str = "driven",
+    at: dict[str, float] = DRIVEN,
+    checkpoints: list[dict[str, Any]] | None = None,
+    models: dict[str, list[str]] | None = None,
+) -> dict[str, Any]:
+    wrt = list(at)
+    return _vector(
+        name,
+        description,
+        model,
+        nodes,
+        {
+            "status": ["ok"] * len(nodes),
+            "rows": _with_s(fn, wrt, at),
+            "checkpoints": checkpoints or [],
+        },
+        wrt=wrt,
+        models=models,
+    )
+
+
+def _moving_time_from_branch() -> dict[str, Any]:
+    times = (0.0, 0.3, 1.1, 2.0)
+
+    def ends(th: dict[str, Any]) -> tuple[Any, Any]:
+        x1 = _driven(1.0, 0.0, 2 * th["k"], th)
+        return x1, _driven(x1, 0.0, 2.0, th)
+
+    def fn(th: dict[str, Any]) -> Rows:
+        x1, _ = ends(th)
+        rows: Rows = [(0, t, {"x": _driven(1.0, 0.0, t, th)}) for t in (0.4, 0.9)]
+        rows += [
+            (1, 1.0 + t, {"x": _driven(x1, 0.0, 1.0 + t - 2 * th["k"], th)})
+            for t in times
+        ]
+        return rows
+
+    def cp(node: int, offset: float) -> dict[str, Any]:
+        s = {
+            w: {"x": ends(DRIVEN | {w: DRIVEN[w] + 1j * H})[node].imag / H}
+            for w in DRIVEN
+        }
+        return {
+            "node": node,
+            "x": {"x": complex(ends(DRIVEN)[node]).real},
+            "S": s,
+            "p": DRIVEN,
+            "offset": offset,
+        }
+
+    return _moving_time(
+        "moving_time_from_branch",
+        "x' = b cos(w time) - k x: a run of fixed duration in a child of a prefix that ends"
+        " at τ = 2 k. Its rows get -f(x_row, t_row) dτ; the checkpoints (the state at the"
+        " run's end on its own clock) don't.",
+        [
+            _node(-1, ROOT_DRIVEN, checkpoint=True),
+            _node(
+                0,
+                [RESTART, _tau(_integrate(2.0, list(times)), {}, {}, DTAU), _emit()],
+                checkpoint=True,
+            ),
+        ],
+        fn,
+        checkpoints=[cp(0, 1.0), cp(1, 3.0)],
+    )
+
+
+def _moving_time_restart() -> dict[str, Any]:
+    # runs of duration τ1 = 2 k (= 1), τ2 = k + 1 (= 1.5) and 1
+    def fn(th: dict[str, Any]) -> Rows:
+        k = th["k"]
+        t1, t2 = 2 * k, k + 1
+        x1 = _driven(1.0, 0.0, t1, th)
+        x2 = _driven(x1, 0.0, t2, th)
+        rows: Rows = [(0, t, {"x": _driven(1.0, 0.0, t, th)}) for t in (0.4, 0.9)]
+        rows += [
+            (0, 1.0 + t, {"x": _driven(x1, 0.0, 1.0 + t - t1, th)}) for t in (0.2, 1.1)
+        ]
+        rows += [
+            (0, 2.5 + t, {"x": _driven(x2, 0.0, 2.5 + t - t1 - t2, th)})
+            for t in (0.3, 1.0)
+        ]
+        return rows
+
+    ops = [
+        *ROOT_DRIVEN,
+        RESTART,
+        _tau(_integrate(1.5, [0.2, 1.1]), {}, {"k": 1.0}, DTAU),
+        _emit(),
+        RESTART,
+        _tau(_integrate(1.0, [0.3, 1.0]), {}, {}, {"k": 3.0}),
+        _emit(),
+    ]
+    return _moving_time(
+        "moving_time_restart",
+        "Three runs in one node, the first two of durations 2 k and k + 1: dO moves on at"
+        " every EMIT by the run's own end row (dτ_end is on the run's clock).",
+        [_node(-1, ops)],
+        fn,
+    )
+
+
+def _moving_time_nonlinear() -> dict[str, Any]:
+    times = (0.0, 0.3, 1.1, 2.0)
+
+    def fn(th: dict[str, Any]) -> Rows:
+        tau = 2 * th["k"]
+        x1 = _separable(1.0, tau, th)
+        rows: Rows = [(0, t, {"x": _separable(1.0, t, th)}) for t in (0.4, 0.9)]
+        rows += [(1, 1.0 + t, {"x": _separable(x1, 1.0 + t - tau, th)}) for t in times]
+        return rows
+
+    return _moving_time(
+        "moving_time_nonlinear",
+        "x' = -k x² (1 + b sin(w time)) after a prefix that ends at τ = 2 k: a row's f is"
+        " read at the row's own x and time.",
+        [
+            _node(-1, ROOT_DRIVEN),
+            _node(
+                0, [RESTART, _tau(_integrate(2.0, list(times)), {}, {}, DTAU), _emit()]
+            ),
+        ],
+        fn,
+        model="separable",
+        at=SEPARABLE,
+    )
+
+
+def _moving_time_across_switch() -> dict[str, Any]:
+    at = {"k": 0.5}
+    times = (0.0, 0.5, 1.2)
+
+    def fn(th: dict[str, Any]) -> Rows:
+        k = th["k"]
+        full = DRIVEN | {"k": k}
+        x1 = 4.0 * cmath.exp(-k * 2 * k)
+        rows: Rows = [(0, t, {"x": 4.0 * cmath.exp(-k * t)}) for t in (0.4, 0.9)]
+        rows += [
+            (0, 1.0 + t, {"x": _driven(x1, 0.0, 1.0 + t - 2 * k, full)}) for t in times
+        ]
+        return rows
+
+    ops = [
+        *ROOT_DRIVEN,
+        _switch("decay", "driven", ["k"]),
+        RESTART,
+        _tau(_integrate(1.2, list(times)), {}, {}, DTAU),
+        _emit(),
+    ]
+    return _moving_time(
+        "moving_time_across_switch",
+        "An autonomous run of duration τ = 2 k, then a SWITCH to a model that reads time"
+        " (adds b and w): the rows' f is the new model's.",
+        [_node(-1, ops, model="decay")],
+        fn,
+        model="decay",
+        at=at,
+        models={"decay": ["k"], "driven": ["k"]},
+    )
+
+
+def _moving_time_within_run() -> dict[str, Any]:
+    k2 = 2.0
+
+    def fn(th: dict[str, Any]) -> Rows:
+        tau = 2 * th["k"]
+        x1 = _driven(1.0, 0.0, tau, th)
+        rows: Rows = [(0, t, {"x": _driven(1.0, 0.0, t, th)}) for t in (0.4, 0.9)]
+        rows += [(0, t, {"x": _driven(x1, tau, t, th, k2)}) for t in (1.3, 2.0)]
+        return rows
+
+    ops = [
+        RESTART,
+        _tau(_integrate(1.0, [0.4, 0.9]), {}, DTAU),
+        _set(params={"k": k2}),
+        _tau(_integrate(2.0, [1.3, 2.0]), DTAU, {}),
+        _emit(),
+    ]
+    return _moving_time(
+        "moving_time_within_run",
+        "A switch time τ = 2 k inside one run of a model that reads time (the run's clock"
+        " goes on): boundary rows only, no offset row.",
+        [_node(-1, ops)],
+        fn,
+    )
+
+
+def _moving_time_left_limit() -> dict[str, Any]:
+    def fn(th: dict[str, Any]) -> Rows:
+        tau = 2 * th["k"]
+        x1 = _driven(1.0, 0.0, tau, th)
+        return [
+            (0, 1.0, {"x": _driven(1.0, 0.0, 1.0, th)}),
+            (1, 1.0, {"x": _driven(x1, 0.0, 1.0 - tau, th)}),
+            (1, 1.5, {"x": _driven(x1, 0.0, 1.5 - tau, th)}),
+        ]
+
+    return _moving_time(
+        "moving_time_left_limit",
+        "Rows exactly on a moving run end of a model that reads time: the ending run's row is"
+        " the left limit, the next run's first row the right one. f jumps there even"
+        " without a change of the model, as time restarts at 0.",
+        [
+            _node(-1, [RESTART, _tau(_integrate(1.0, [1.0]), {}, DTAU), _emit()]),
+            _node(
+                0, [RESTART, _tau(_integrate(0.5, [0.0, 0.5]), {}, {}, DTAU), _emit()]
+            ),
+        ],
+        fn,
+    )
+
+
 VECTORS = [
     _decay_values,
     _decay_sensitivities,
@@ -1176,6 +1448,12 @@ VECTORS = [
     _moving_pre_run,
     _moving_then_steady,
     _moving_zero_length,
+    _moving_time_from_branch,
+    _moving_time_restart,
+    _moving_time_nonlinear,
+    _moving_time_across_switch,
+    _moving_time_within_run,
+    _moving_time_left_limit,
 ]
 
 
@@ -1185,10 +1463,12 @@ VECTORS = [
 # each expected row (variables and derived values by name), the expected gradient of
 # L = sum(cotangent * row) w.r.t. the `wrt` directions (root P seeds, SWITCH default rows)
 # and λ = dL/dx at every root, by the complex step through closed forms (as the switch
-# vectors' S). An integrate op's `tau` holds dτ_start / dτ_end / dθ of a moving boundary.
+# vectors' S). An integrate op's `tau` holds the rows of the moving boundaries above.
 
 ADJ_SOLVERS = [0, 3, 4, 5]  # the solvers with a discrete adjoint
 KX = {"kx": "k * x"}
+# derived values that read time, the second one only through the first
+DRIVE = {"drive": "b * cos(w * time)", "drive_x": "drive * x"}
 
 AdjRows = list[tuple[int, float, dict[str, Any]]]
 
@@ -1282,12 +1562,6 @@ def _adjoint_vector(  # noqa: PLR0917
         spec["derived"] = (derived or {}).get(m, {})
     v["cotangents"] = cot
     return v
-
-
-def _tau(
-    op: dict[str, Any], start: dict[str, float], end: dict[str, float]
-) -> dict[str, Any]:
-    return op | {"tau": {"start": start, "end": end}}
 
 
 def _adjoint_decay_rows() -> dict[str, Any]:
@@ -1621,6 +1895,63 @@ def _adjoint_moving_boundaries() -> dict[str, Any]:
     )
 
 
+def _adjoint_moving_time() -> dict[str, Any]:
+    # runs of duration τ = 2 k (= 1), then k + 1 (= 1.5) in the child
+    def values(x: Any, t: Any, th: dict[str, Any]) -> dict[str, Any]:
+        drive = th["b"] * cmath.cos(th["w"] * t)
+        return {"x": x, "drive": drive, "drive_x": drive * x}
+
+    def fn(th: dict[str, Any], xs: list[dict[str, Any]]) -> AdjRows:
+        x0, t1, t2 = xs[0]["x"], 2 * th["k"], th["k"] + 1
+        x1 = _driven(x0, 0.0, t1, th)
+        x2 = _driven(x1, 0.0, t2, th)
+        rows: AdjRows = [
+            (0, t, values(_driven(x0, 0.0, t, th), t, th)) for t in (0.4, 0.9)
+        ]
+        for start, local, x, o in (
+            (1.0, (0.3, 1.1), x1, t1),
+            (2.5, (0.2, 1.0), x2, t1 + t2),
+        ):
+            for c in local:
+                t = start + c - o
+                rows.append((1, start + c, values(_driven(x, 0.0, t, th), t, th)))
+        return rows
+
+    nodes = [
+        _node(-1, ROOT_DRIVEN),
+        _node(
+            0,
+            [
+                RESTART,
+                _tau(_integrate(1.5, [0.3, 1.1]), {}, {"k": 1.0}, DTAU),
+                _emit(),
+                RESTART,
+                _tau(_integrate(1.0, [0.2, 1.0]), {}, {}, {"k": 3.0}),
+                _emit(),
+            ],
+        ),
+    ]
+    return _adjoint_vector(
+        "adjoint_moving_time",
+        "A model that reads time after a moving prefix: -dO Σ cᵀ f at the rows' own x and"
+        " time (c the states' cotangents, a derived value's ∂h/∂x part included), and"
+        " -dO ∂h/∂t of derived values that read time, drive_x only through drive.",
+        "driven",
+        nodes,
+        fn,
+        [
+            {"x": 1.0},
+            {"drive_x": -0.5},
+            {"x": 1.5, "drive": 0.5},
+            {"x": -1.0, "drive_x": 2.0},
+            {"drive_x": 1.0},
+            {"x": 0.7, "drive": -1.0},
+        ],
+        wrt=["k", "b", "w"],
+        derived={"driven": DRIVE},
+    )
+
+
 def _adjoint_failure() -> dict[str, Any]:
     nodes = [
         _node(-1, [RESTART, _steady(tol=1e-6), _emit()]),
@@ -1658,6 +1989,7 @@ ADJOINTS = [
     _adjoint_emit_state,
     _adjoint_emit_state_derived,
     _adjoint_moving_boundaries,
+    _adjoint_moving_time,
     _adjoint_failure,
 ]
 
@@ -2214,6 +2546,9 @@ class _SlWriter:
                     op["tau"] = {
                         "start": [float(v) for v in w.dargs[t : t + n_wrt]],
                         "end": [float(v) for v in w.dargs[t + n_wrt : t + 2 * n_wrt]],
+                        "offset": [
+                            float(v) for v in w.dargs[t + 2 * n_wrt : t + 3 * n_wrt]
+                        ],
                     }
                 if code == nt.OT_SET:
                     op["names"] = _sl_set_names(ia, mo)
@@ -2692,6 +3027,37 @@ def _sl_moving(at: str) -> dict[str, Any]:
     )
 
 
+SL_FROM_MOVING = {
+    "lead": {
+        "simulate": {
+            "kind": "protocol",
+            "steps": [{"duration": _times(2.0, "k"), "set": {"a": 0.8}}],
+        }
+    },
+    "child": {
+        "from": "lead",
+        "stages": [
+            {"simulate": _tc(0.0, 1.0)},
+            {"simulate": _tc(0.0, 0.5, 1.0)},
+        ],
+    },
+}
+
+
+def _sl_from_moving(mode: str) -> dict[str, Any]:
+    return _sl_vector(
+        f"scenario_from_moving_{mode}",
+        "Runs of fixed duration after a prefix that ends at τ = 2 k, on a model whose"
+        " right-hand side reads time: their ops have zero dτ rows and a nonzero dO"
+        " (`offset`), the same in both stages. The prefix's op has the end row only.",
+        "forced_isomer",
+        SL_FROM_MOVING,
+        mode,
+        wrt=["k", "r"],
+        run="child" if mode == "forward" else None,
+    )
+
+
 SCENARIO_LOWERING = [
     lambda: _sl_stages("values"),
     lambda: _sl_stages("forward"),
@@ -2708,6 +3074,8 @@ SCENARIO_LOWERING = [
     lambda: _sl_steady("forward"),
     lambda: _sl_moving("theta0"),
     lambda: _sl_moving("theta1"),
+    lambda: _sl_from_moving("forward"),
+    lambda: _sl_from_moving("adjoint"),
 ]
 
 

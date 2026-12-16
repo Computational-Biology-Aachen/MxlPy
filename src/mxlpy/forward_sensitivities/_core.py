@@ -219,6 +219,15 @@ class _Derivatives:
         return full[:, : self.n], full[:, self.n :]
 
 
+def _time_derivatives(model: DynamicModel, outputs: list[str]) -> _Derivatives:
+    """`outputs(t, x)` gives d outputs / d x and, as its one column, ∂ outputs / ∂ time."""
+    from mxlpy.symbolic.jacobian import compile_derivatives  # noqa: PLC0415
+
+    return _Derivatives(
+        model, compile_derivatives(model, wrt=["time"], outputs=outputs)
+    )
+
+
 @dataclass
 class _Setup:
     """Everything needed to integrate the forward sensitivities."""
@@ -401,14 +410,27 @@ def _assemble(
     values: pd.DataFrame,
     x: Array,
     s: Array,
+    *,
+    s_time: Array | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Combine variable sensitivities `s` (time, n, m) with output ones."""
+    """Combine variable sensitivities `s` (time, n, m) with output ones.
+
+    `s_time`: d (the model's time at every row) / d wrt, if the rows are at
+    fixed output times of a run whose start moves (`s` includes it already).
+    """
     n_out = len(setup.outputs)
     s_out = np.zeros((len(values), n_out, len(wrt)))
     if n_out > 0:
         for i, t in enumerate(values.index):
             gx, gp = setup.derivs.outputs(float(t), x[i])
             s_out[i] = gx @ s[i] + gp @ setup.chain
+        if s_time is not None:
+            by_time = _time_derivatives(setup.derivs.model, setup.outputs)
+            # (∂h/∂t may be infinite, e.g. of sqrt(time) at 0: nothing for the others)
+            moving = s_time != 0
+            for i, t in enumerate(values.index):
+                dt = by_time.outputs(float(t), x[i])[1]
+                s_out[i][:, moving] += dt @ s_time[None, moving]
 
     columns = setup.var_names + setup.outputs
     position = {k: i for i, k in enumerate(setup.var_names)}

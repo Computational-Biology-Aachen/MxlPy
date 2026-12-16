@@ -376,6 +376,7 @@ def _local_partials(
     active: list[str],
     *,
     prefix: str,
+    steps: bool = False,
 ) -> tuple[str, list[sympy.Expr]]:
     """Emit the common subexpressions of `expr` and its partials w.r.t. `active`.
 
@@ -389,7 +390,10 @@ def _local_partials(
     }
     exprs = [
         e.xreplace(rename)
-        for e in [expr, *partial_derivatives(expr, [sympy.Symbol(a) for a in active])]
+        for e in [
+            expr,
+            *partial_derivatives(expr, [sympy.Symbol(a) for a in active], steps=steps),
+        ]
     ]
     if all(e.is_Atom for e in exprs[1:]):
         # nothing to share, e.g. mass action or a diff eq's sum of fluxes
@@ -605,7 +609,8 @@ def _compile_derivatives(
     model
         Model to differentiate
     wrt
-        Parameters to differentiate with respect to, next to the variables
+        Parameters to differentiate with respect to, next to the variables;
+        `time` too (functions with jumps almost everywhere)
     outputs
         Derived quantities and reactions whose derivatives are returned
         additionally to those of the rhs
@@ -624,7 +629,8 @@ def _compile_derivatives(
     """
     wrt = [] if wrt is None else list(wrt)
     outputs = [] if outputs is None else list(outputs)
-    graph = _model_graph(model, wrt, outputs)
+    by_time = "time" in wrt
+    graph = _model_graph(model, [k for k in wrt if k != "time"], outputs)
     var_names, par_names = graph.var_names, graph.par_names
     constant_names = graph.constant_names
     printer = _ScalarNumpyPrinter({"fully_qualified_modules": True})
@@ -634,7 +640,9 @@ def _compile_derivatives(
     # model name -> identifier in the generated code (names needn't be valid)
     ident: dict[str, str] = {"time": "time"}
     # name -> {column: identifier of the derivative}, "1" for x_k / p_j itself
-    grad: dict[str, dict[int, str]] = {"time": {}}
+    grad: dict[str, dict[int, str]] = {
+        "time": {n + wrt.index("time"): "1"} if by_time else {}
+    }
     for i, name in enumerate(var_names):
         ident[name] = f"x{i}"
         grad[name] = {i: "1"}
@@ -653,7 +661,7 @@ def _compile_derivatives(
         idx = len(lines)
         active = [a for a in _arguments(expr, ident) if grad[a]]
         value, partials = _local_partials(
-            lines, printer, ident, expr, active, prefix=f"c{idx}_"
+            lines, printer, ident, expr, active, prefix=f"c{idx}_", steps=by_time
         )
         ident[key] = f"n{idx}"
         lines.append(f"    n{idx} = {value}")

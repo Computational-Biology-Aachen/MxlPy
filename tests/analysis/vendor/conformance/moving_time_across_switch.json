@@ -1,0 +1,270 @@
+{
+ "name": "moving_time_across_switch",
+ "description": "An autonomous run of duration \u03c4 = 2 k, then a SWITCH to a model that reads time (adds b and w): the rows' f is the new model's.",
+ "model": "decay",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 4.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "x0": 2.0,
+   "a": 0.0
+  },
+  "fns": {
+   "init": {
+    "x": "x0"
+   },
+   "double_k": {
+    "k": "2 * k"
+   },
+   "double_x": {
+    "x": "2 * x"
+   },
+   "a_from_k": {
+    "a": "3 * k"
+   },
+   "k_from_x": {
+    "k": "x / 4"
+   }
+  }
+ },
+ "wrt": [
+  "k"
+ ],
+ "directions": [
+  "k"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.4,
+      0.9
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      },
+      "offset": {}
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "driven",
+     "src_x": [
+      0
+     ],
+     "src_p": [
+      0,
+      -1,
+      -1
+     ],
+     "defaults": [
+      2.0,
+      3.0
+     ],
+     "default_rows": [
+      [
+       0.0
+      ],
+      [
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.2,
+     "grid": [
+      0.0,
+      0.5,
+      1.2
+     ],
+     "tau": {
+      "start": {},
+      "end": {},
+      "offset": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k"
+   ]
+  },
+  "driven": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "b * cos(w * time) - k * x",
+      "initial": 1.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "b": 2.0,
+     "w": 3.0
+    },
+    "fns": {}
+   },
+   "directions": [
+    "k"
+   ]
+  }
+ },
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.4,
+    "x": {
+     "x": 3.2749230123119273
+    },
+    "S": {
+     "k": {
+      "x": -1.3099692049247709
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.9,
+    "x": {
+     "x": 2.5505126064870933
+    },
+    "S": {
+     "k": {
+      "x": -2.295461345838384
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 2.4261226388505337
+    },
+    "S": {
+     "k": {
+      "x": -6.426122638850535
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 2.459942571852775
+    },
+    "S": {
+     "k": {
+      "x": -2.719342371110391
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.2,
+    "x": {
+     "x": 0.8881662037439624
+    },
+    "S": {
+     "k": {
+      "x": 0.021017780394304037
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

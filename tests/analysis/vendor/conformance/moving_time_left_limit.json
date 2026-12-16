@@ -1,0 +1,177 @@
+{
+ "name": "moving_time_left_limit",
+ "description": "Rows exactly on a moving run end of a model that reads time: the ending run's row is the left limit, the next run's first row the right one. f jumps there even without a change of the model, as time restarts at 0.",
+ "model": "driven",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "b * cos(w * time) - k * x",
+    "initial": 1.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "b": 2.0,
+   "w": 3.0
+  },
+  "fns": {}
+ },
+ "wrt": [
+  "k",
+  "b",
+  "w"
+ ],
+ "directions": [
+  "k",
+  "b",
+  "w"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 1.0
+   },
+   "p": {
+    "k": 0.5,
+    "b": 2.0,
+    "w": 3.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      },
+      "offset": {}
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 0.5,
+     "grid": [
+      0.0,
+      0.5
+     ],
+     "tau": {
+      "start": {},
+      "end": {},
+      "offset": {
+       "k": 2.0
+      }
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok",
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 0.5254708642581604
+    },
+    "S": {
+     "k": {
+      "x": -0.8773907524109092
+     },
+     "b": {
+      "x": -0.040529897727236516
+     },
+     "w": {
+      "x": -0.5743217512233478
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 1.0,
+    "x": {
+     "x": 0.5254708642581604
+    },
+    "S": {
+     "k": {
+      "x": -8.837360738812691
+     },
+     "b": {
+      "x": -0.04052989772723652
+     },
+     "w": {
+      "x": -0.5743217512233478
+     }
+    }
+   },
+   {
+    "node": 1,
+    "t": 1.5,
+    "x": {
+     "x": 0.9797134814541795
+    },
+    "S": {
+     "k": {
+      "x": -3.857101946333228
+     },
+     "b": {
+      "x": 0.25367346435658233
+     },
+     "w": {
+      "x": -0.6326232112550467
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

@@ -1,0 +1,410 @@
+{
+ "name": "scenario_from_moving_forward",
+ "description": "Runs of fixed duration after a prefix that ends at \u03c4 = 2 k, on a model whose right-hand side reads time: their ops have zero d\u03c4 rows and a nonzero dO (`offset`), the same in both stages. The prefix's op has the end row only.",
+ "mode": "forward",
+ "rtol": 1e-12,
+ "solver": {
+  "solver": 0,
+  "rtol": 1e-08,
+  "atol": 1e-08
+ },
+ "definitions": [
+  {
+   "edits": [],
+   "definition": {
+    "variables": {
+     "y": {
+      "rhs": "k * x - r * y",
+      "initial": 0.0
+     },
+     "x": {
+      "rhs": "a * time - (k * x - r * y)",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "r": 0.25,
+     "k": 0.5,
+     "a": 0.4
+    }
+   }
+  }
+ ],
+ "scenarios": {
+  "lead": {
+   "simulate": {
+    "kind": "protocol",
+    "steps": [
+     {
+      "duration": {
+       "type": "Mul",
+       "children": [
+        {
+         "type": "Num",
+         "value": 2.0
+        },
+        {
+         "type": "Name",
+         "value": "param.k"
+        }
+       ]
+      },
+      "set": {
+       "a": 0.8
+      }
+     }
+    ]
+   }
+  },
+  "child": {
+   "from": "lead",
+   "stages": [
+    {
+     "simulate": {
+      "kind": "timeCourse",
+      "tEval": [
+       0.0,
+       1.0
+      ]
+     }
+    },
+    {
+     "simulate": {
+      "kind": "timeCourse",
+      "tEval": [
+       0.0,
+       0.5,
+       1.0
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "run": "child",
+ "wrt": [
+  "k",
+  "r"
+ ],
+ "expected": {
+  "calls": [
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 2,
+    "theta": [
+     "k",
+     "r"
+    ],
+    "directions": [
+     [
+      "k",
+      "r",
+      "a"
+     ]
+    ],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 0.0,
+      "from_call": null,
+      "x": [
+       0.0,
+       4.0
+      ],
+      "p": [
+       0.25,
+       0.5,
+       0.4
+      ],
+      "x_sens": [
+       [
+        0.0,
+        0.0
+       ],
+       [
+        0.0,
+        0.0
+       ]
+      ],
+      "p_sens": [
+       [
+        0.0,
+        1.0,
+        0.0
+       ],
+       [
+        1.0,
+        0.0,
+        0.0
+       ]
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "lead",
+      "parent": -1,
+      "model": 0,
+      "flags": 2,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "set",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         -1,
+         -1,
+         0,
+         0,
+         1,
+         2,
+         0,
+         0,
+         0
+        ],
+        "dargs": [
+         0.8
+        ],
+        "names": {
+         "parameters": [
+          "a"
+         ]
+        },
+        "values": {
+         "parameters": {
+          "a": 0.8
+         }
+        }
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         11
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         0.1,
+         0.2,
+         0.30000000000000004,
+         0.4,
+         0.5,
+         0.6000000000000001,
+         0.7000000000000001,
+         0.8,
+         0.9,
+         1.0
+        ],
+        "tau": {
+         "start": [
+          0.0,
+          0.0
+         ],
+         "end": [
+          2.0,
+          0.0
+         ],
+         "offset": [
+          0.0,
+          0.0
+         ]
+        }
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.0
+        ]
+       }
+      ],
+      "outputs": []
+     }
+    ]
+   },
+   {
+    "models": [
+     0
+    ],
+    "n_wrt": 2,
+    "theta": [
+     "k",
+     "r"
+    ],
+    "directions": [
+     [
+      "k",
+      "r",
+      "a"
+     ]
+    ],
+    "roots": [
+     {
+      "model": 0,
+      "offset": 1.0,
+      "from_call": 0,
+      "x": [
+       1.4628527573292223,
+       2.9371472426707776
+      ],
+      "p": [
+       0.25,
+       0.5,
+       0.8
+      ],
+      "x_sens": [
+       [
+        4.502555993055981,
+        -2.9025559930559806
+       ],
+       [
+        -0.6288703856052204,
+        0.6288703856052204
+       ]
+      ],
+      "p_sens": [
+       [
+        0.0,
+        1.0,
+        0.0
+       ],
+       [
+        1.0,
+        0.0,
+        0.0
+       ]
+      ]
+     }
+    ],
+    "nodes": [
+     {
+      "scenario": "child",
+      "parent": -1,
+      "model": 0,
+      "flags": 3,
+      "ops": [
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         2
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         1.0
+        ],
+        "tau": {
+         "start": [
+          0.0,
+          0.0
+         ],
+         "end": [
+          0.0,
+          0.0
+         ],
+         "offset": [
+          2.0,
+          0.0
+         ]
+        }
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.0
+        ]
+       },
+       {
+        "kind": "restart",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": []
+       },
+       {
+        "kind": "integrate",
+        "flags": 0,
+        "model": 0,
+        "iargs": [
+         3
+        ],
+        "dargs": [
+         1.0,
+         0.0,
+         0.5,
+         1.0
+        ],
+        "tau": {
+         "start": [
+          0.0,
+          0.0
+         ],
+         "end": [
+          0.0,
+          0.0
+         ],
+         "offset": [
+          2.0,
+          0.0
+         ]
+        }
+       },
+       {
+        "kind": "emit",
+        "flags": 0,
+        "model": 0,
+        "iargs": [],
+        "dargs": [
+         1.0
+        ]
+       }
+      ],
+      "outputs": [
+       {
+        "op": 2,
+        "scenario": "child",
+        "times": [
+         1.0,
+         2.0
+        ]
+       },
+       {
+        "op": 5,
+        "scenario": "child",
+        "times": [
+         2.5,
+         3.0
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

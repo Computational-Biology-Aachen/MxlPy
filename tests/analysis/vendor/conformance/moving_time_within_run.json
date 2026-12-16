@@ -1,0 +1,194 @@
+{
+ "name": "moving_time_within_run",
+ "description": "A switch time \u03c4 = 2 k inside one run of a model that reads time (the run's clock goes on): boundary rows only, no offset row.",
+ "model": "driven",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "b * cos(w * time) - k * x",
+    "initial": 1.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "b": 2.0,
+   "w": 3.0
+  },
+  "fns": {}
+ },
+ "wrt": [
+  "k",
+  "b",
+  "w"
+ ],
+ "directions": [
+  "k",
+  "b",
+  "w"
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-09,
+ "roots": [
+  {
+   "x": {
+    "x": 1.0
+   },
+   "p": {
+    "k": 0.5,
+    "b": 2.0,
+    "w": 3.0
+   },
+   "offset": 0.0,
+   "clock": 0.0
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.4,
+      0.9
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "k": 2.0
+      },
+      "offset": {}
+     }
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "k": 2.0
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      1.3,
+      2.0
+     ],
+     "tau": {
+      "start": {
+       "k": 2.0
+      },
+      "end": {},
+      "offset": {}
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.4,
+    "x": {
+     "x": 1.3739590252079332
+    },
+    "S": {
+     "k": {
+      "x": -0.45078764913404407
+     },
+     "b": {
+      "x": 0.2776141360649757
+     },
+     "w": {
+      "x": -0.10491334967439243
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.9,
+    "x": {
+     "x": 0.7481772313800592
+    },
+    "S": {
+     "k": {
+      "x": -0.8571176965219051
+     },
+     "b": {
+      "x": 0.05527453987914292
+     },
+     "w": {
+      "x": -0.5486666137496901
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.3,
+    "x": {
+     "x": -0.12097996602347783
+    },
+    "S": {
+     "k": {
+      "x": 0.38363131987538895
+     },
+     "b": {
+      "x": -0.22692552486077863
+     },
+     "w": {
+      "x": -0.129842175558922
+     }
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.27000095744383257
+    },
+    "S": {
+     "k": {
+      "x": 0.0946023187541822
+     },
+     "b": {
+      "x": 0.09395797940996688
+     },
+     "w": {
+      "x": 0.9105279797381848
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

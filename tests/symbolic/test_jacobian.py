@@ -230,3 +230,21 @@ def test_partial_derivatives_of_powers_are_zero_safe() -> None:
     # Numeric exponents and positive numeric bases differentiate as usual
     for e in (k * s**2, sympy.sqrt(s), 2**n * k):
         assert partial_derivatives(e, [s, n]) == [e.diff(s), e.diff(n)]
+
+
+def test_partial_derivatives_of_step_functions_almost_everywhere() -> None:
+    t, a = sympy.symbols("t a", real=True)
+    cases = {
+        sympy.floor(a * t): (0, 0),
+        sympy.ceiling(t) * t: (sympy.ceiling(t), 0),
+        sympy.Mod(a * t, 2): (a, t),
+        sympy.frac(t) * a: (a, sympy.frac(t)),
+        sympy.sign(t - a): (0, 0),
+        sympy.Heaviside(t - a) * t**2: (2 * t * sympy.Heaviside(t - a), 0),
+    }
+    at = {t: 1.3, a: 2.4}
+    for expr, want in cases.items():
+        got = partial_derivatives(expr, [t, a], steps=True)
+        for g, w in zip(got, want, strict=True):
+            assert not g.has(sympy.Derivative, sympy.DiracDelta)
+            assert float(g.subs(at)) == pytest.approx(float(sympy.S(w).subs(at)))

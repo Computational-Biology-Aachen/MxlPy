@@ -1,6 +1,6 @@
 {
  "name": "moving_across_switch",
- "description": "A run of duration \u03c4 = 2 k, then a SWITCH (isomer adds y; n_y changes) and a run on its own clock whose output offset moves by \u03c4: its start and end carry d\u03c4, the shift before it uses the post-switch model's f.",
+ "description": "A run of duration \u03c4 = 2 k, then a SWITCH (isomer adds y; n_y changes) and a run on its own clock whose output offset moves by \u03c4: its rows get -f d\u03c4 with the post-switch model's f.",
  "model": "decay",
  "definition": {
   "variables": {
@@ -98,7 +98,8 @@
       "start": {},
       "end": {
        "k": 2.0
-      }
+      },
+      "offset": {}
      }
     },
     {
@@ -142,10 +143,9 @@
       1.0
      ],
      "tau": {
-      "start": {
-       "k": 2.0
-      },
-      "end": {
+      "start": {},
+      "end": {},
+      "offset": {
        "k": 2.0
       }
      }
