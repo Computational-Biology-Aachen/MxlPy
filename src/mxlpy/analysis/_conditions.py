@@ -377,17 +377,22 @@ def _ops(s: Scenario) -> list[Op]:
     return ops
 
 
-def _at_stage_times(s: Scenario, ops: list[Op], times: Array) -> list[Op]:
+def _at_stage_times(
+    s: Scenario, ops: list[Op], times: Array, *, extend: bool = False
+) -> list[Op]:
     """The ops of a chain of `stages`, recording at the output `times` within each stage.
 
     Every stage keeps its duration, and records its start and end besides
     the times inside (`_stage_chain` drops what wasn't asked for). Raises
-    for times outside the chain.
+    for times outside the chain; with `extend`, its last step runs on to a
+    time after its end (finite differences at an end that moves: a row there
+    belongs to that step).
     """
     times = np.unique(np.asarray(times, dtype=float))
     out = list(ops)
     start = offset = start_offset(s)
     run: list[int] = []
+    last = max(i for i, op in enumerate(ops) if isinstance(op, Emit))
     for i, op in enumerate(ops):
         match op:
             case Restart():
@@ -397,6 +402,9 @@ def _at_stage_times(s: Scenario, ops: list[Op], times: Array) -> list[Op]:
             case Emit(keep=keep):
                 steps = [cast(IntegrateTo, ops[j]) for j in run]
                 end = float(steps[-1].t_end if keep is None else keep[-1])
+                if extend and i == last and (reach := float(times[-1] - offset)) > end:
+                    end = reach
+                    steps[-1] = replace(steps[-1], t_end=end)
                 # a time at a step's end is that end up to rounding
                 ends = np.unique([0.0, end, *(step.t_end for step in steps)])
                 local = times - offset

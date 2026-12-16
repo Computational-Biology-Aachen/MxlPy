@@ -40,7 +40,7 @@ from mxlpy.adjoint_sensitivities._core import (
     _candidates,
     _check_columns,
 )
-from mxlpy.forward_sensitivities._core import _check_names, _warn_once
+from mxlpy.forward_sensitivities._core import _check_names, _select_times, _warn_once
 from mxlpy.integrators import DefaultIntegrator
 from mxlpy.types import Result
 
@@ -553,10 +553,27 @@ def _check_cotangents(
         if unknown := [c for c in w.columns if c not in sim.columns]:
             msg = f"Unknown cotangent columns {unknown} of {name!r}, choose from {list(sim.columns)}"
             raise ValueError(msg)
+        rows = sim.index.to_numpy(dtype=float)
+        if missing := [t for t in w.index if not _close(rows, float(t)).any()]:
+            msg = f"Cotangent time points {missing} of {name!r} weren't simulated"
+            raise ValueError(msg)
 
 
 def _as_frame(values: pd.DataFrame | pd.Series) -> pd.DataFrame:
     return values.to_frame().T if isinstance(values, pd.Series) else values
+
+
+def _weighted_sum(w: pd.DataFrame | pd.Series, d: pd.DataFrame | pd.Series) -> float:
+    """sum(w * d), every row of a time course's `w` on the first of `d` at its time."""
+    given, frame = _as_frame(w), _as_frame(d)
+    at = [0] * len(given)
+    if isinstance(w, pd.DataFrame):
+        times = frame.index.to_numpy(dtype=float)
+        at = [int(np.argmax(_close(times, float(t)))) for t in w.index]
+    weights = given.fillna(0.0).to_numpy(dtype=float)
+    values = frame.reindex(columns=given.columns).to_numpy(dtype=float)[at]
+    # values weighted 0 may be missing (a column only some stages have)
+    return float((weights[weights != 0] * values[weights != 0]).sum())
 
 
 @dataclass(eq=False)
@@ -611,9 +628,7 @@ class ScenarioPullback:
             gradient = pd.Series(0.0, index=self.wrt)
             for name, w in cotangents.items():
                 for k in self.wrt:
-                    d = _as_frame(self._derivatives[name][k])
-                    aligned = _as_frame(w).reindex(index=d.index, columns=d.columns)
-                    gradient[k] += float((aligned.fillna(0.0) * d).to_numpy().sum())
+                    gradient[k] += _weighted_sum(w, self._derivatives[name][k])
             return Result(
                 AdjointSensitivities(
                     simulated=simulated, gradient=gradient, method=self.method
@@ -804,7 +819,8 @@ def _retimed_scenarios(
 
     As fit conditions (`_conditions._retimed`): a retimed scenario is a new
     object continuing from the same prefix, so a scenario requested both
-    retimed and as another's (unretimed) prefix runs as both.
+    retimed and as another's (unretimed) prefix runs as both. A chain of
+    `stages` is retimed on its ops (`_lowered`).
     """
     from mxlpy.analysis._conditions import _retimed  # noqa: PLC0415
 
@@ -814,13 +830,12 @@ def _retimed_scenarios(
     out = {}
     for name, s in scenarios.items():
         times = output_times.get(name)
-        if times is not None and s.stages is not None:
-            msg = (
-                f"Scenario {name!r}: output times of a chain of `stages` aren't"
-                " supported here, each stage records its own time points"
-            )
-            raise ValueError(msg)
-        out[name] = s if times is None else _retimed(s, np.asarray(times, dtype=float))
+        if times is None:
+            out[name] = s
+        elif s.stages is not None:
+            out[name] = replace(s)
+        else:
+            out[name] = _retimed(s, np.asarray(times, dtype=float))
     return out
 
 
@@ -928,17 +943,52 @@ def _lowered(
     model: DynamicModel,
     scenarios: Mapping[str, Scenario],
     output_times: Mapping[str, ArrayLike | None],
+    *,
+    extend: bool = False,
 ) -> tuple[list[TreeNode], dict[int, str]]:
     """The op tree of `scenarios` at `model`'s values, and its reported nodes.
 
     Expression durations are evaluated (`bind_durations`) before retiming,
-    as the output offsets they move retime the continuations.
+    as the output offsets they move retime the continuations. A chain of
+    `stages` with output times also records its stages' starts and ends
+    (`_conditions._at_stage_times`), which `_at_output_times` drops; `extend`: see there.
     """
+    from mxlpy.analysis._conditions import _at_stage_times  # noqa: PLC0415
     from mxlpy.analysis._ops import lower  # noqa: PLC0415
     from mxlpy.analysis._switch_times import bind_durations  # noqa: PLC0415
 
     requested = _retimed_scenarios(bind_durations(scenarios, model), output_times)
-    return lower(requested), {id(s): name for name, s in requested.items()}
+    roots = lower(requested)
+    reported = {id(s): name for name, s in requested.items()}
+
+    def retime(node: TreeNode) -> None:
+        name = reported.get(id(node.scenario))
+        times = None if name is None else output_times.get(name)
+        if times is not None and node.scenario.stages is not None:
+            at = np.asarray(times, dtype=float)
+            node.ops = _at_stage_times(node.scenario, node.ops, at, extend=extend)
+        for child in node.children:
+            retime(child)
+
+    for root in roots:
+        retime(root)
+    return roots, reported
+
+
+def _at_output_times(
+    simulated: Mapping[str, pd.DataFrame | pd.Series],
+    scenarios: Mapping[str, Scenario],
+    output_times: Mapping[str, ArrayLike | None],
+) -> dict[str, pd.DataFrame | pd.Series]:
+    """`simulated`, a chain of `stages` at its output times only (as fit conditions)."""
+    out = dict(simulated)
+    for name, values in simulated.items():
+        times = output_times.get(name)
+        if times is None or scenarios[name].stages is None:
+            continue
+        rows = values.index.to_numpy(dtype=float)
+        out[name] = values.loc[_select_times(rows, np.asarray(times, dtype=float))]
+    return out
 
 
 def _tree_finite_difference(
@@ -955,13 +1005,17 @@ def _tree_finite_difference(
 ) -> ScenarioPullback:
     """Whole-tree central differences (models with events, time-dependent ops).
 
-    Lowered again per perturbed model, as durations may read the names.
+    Lowered again per perturbed model, as durations may read the names. At an
+    output time exactly on a moving boundary inside a scenario the difference
+    mixes both sides.
     """
     from copy import deepcopy  # noqa: PLC0415
 
-    def values(m: DynamicModel) -> dict[str, pd.DataFrame | pd.Series]:
-        roots, reported = _lowered(m, scenarios, output_times)
-        return _tree_values(
+    def values(
+        m: DynamicModel, *, extend: bool = False
+    ) -> dict[str, pd.DataFrame | pd.Series]:
+        roots, reported = _lowered(m, scenarios, output_times, extend=extend)
+        out = _tree_values(
             m,
             roots,
             reported,
@@ -970,6 +1024,7 @@ def _tree_finite_difference(
             tolerance=tolerance,
             rel_norm=rel_norm,
         )
+        return _at_output_times(out, scenarios, output_times)
 
     simulated = values(model)
     derivatives: dict[str, dict[str, pd.DataFrame | pd.Series]] = {
@@ -988,9 +1043,17 @@ def _tree_finite_difference(
                 m.update_variables({k: base + sign * h})
             else:
                 m.update_parameters({k: base + sign * h})
-            shifted.append(values(m))
-        for name in simulated:
-            derivatives[name][k] = (shifted[0][name] - shifted[1][name]) / (2 * h)
+            # (a perturbed chain of stages may end before a requested time)
+            shifted.append(values(m, extend=True))
+        for name, values_0 in simulated.items():
+            up, down = shifted[0][name], shifted[1][name]
+            if output_times.get(name) is not None and isinstance(up, pd.DataFrame):
+                # the same times up to the rounding of a moving output offset
+                up, down = (
+                    df.set_axis(values_0.index, axis=0)
+                    for df in (up, cast(pd.DataFrame, down))
+                )
+            derivatives[name][k] = (up - down) / (2 * h)
     return ScenarioPullback(
         simulated=simulated,
         wrt=list(wrt),
@@ -1036,7 +1099,8 @@ def scenario_pullback(
         Scenarios by name; `from` prefixes not listed run too, unreported
     output_times
         Output times per scenario (None: the scenario's own recorded times,
-        or its steady state); None only for a chain of `stages`
+        or its steady state). Those of a chain of `stages` are over all its
+        stages; a stage's end belongs to it, not to the next stage
     wrt
         Parameters and variables (for their initial values) to differentiate
         w.r.t.
@@ -1121,7 +1185,12 @@ def scenario_pullback(
             rel_norm=rel_norm,
         )
     ):
-        return Result(native)
+        return Result(
+            replace(
+                native,
+                simulated=_at_output_times(native.simulated, scenarios, output_times),
+            )
+        )
     per_op = {
         "discrete_adjoint": "discrete_adjoint"
         if method == "discrete_adjoint"
@@ -1161,7 +1230,7 @@ def scenario_pullback(
         collect(tree)
     return Result(
         ScenarioPullback(
-            simulated=simulated,
+            simulated=_at_output_times(simulated, scenarios, output_times),
             wrt=list(wrt),
             method=first,
             _trees=trees,

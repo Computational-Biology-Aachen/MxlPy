@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import math
+from dataclasses import replace
 from typing import Any
 
 import numpy as np
@@ -535,16 +536,30 @@ def _timed_scenarios() -> dict[str, analysis.Scenario]:
             ],
         }
     )
-    return {**sc, **a.scenarios}
+    switched = replace(
+        a.scenarios["staged"],
+        name="switched",
+        stages=(
+            *a.scenarios["staged"].stages[:2],  # type: ignore[index]
+            {
+                "edits": [{"clampVariable": "y", "to": 0.2}],
+                "simulate": {"kind": "timeCourse", "tEval": [0.0, 2.0]},
+            },
+        ),
+    )
+    return {**sc, **a.scenarios, "switched": switched}
 
 
 # scenario, output times off every run boundary (f and time jump there) and off
 # the timer's reset
+# ("switched": the last stage clamps y, so its structure has other states and
+# derived values)
 TIMED_CASES = {
     "steps": [0.5, 1.0, 2.0, 2.9],
     "after": [3.7, 4.0, 4.5],
     "primed": [0.5, 1.5],
     "staged": [0.5, 1.5, 3.1, 4.0, 5.2],
+    "switched": [0.5, 1.5, 3.1, 4.0, 5.2],
 }
 
 
@@ -563,7 +578,9 @@ def _timed_fd(case: str, runner: Any) -> dict[str, np.ndarray]:
     out = {}
     for k in WRT:
         h = 1e-4 * base[k]
-        out[k] = (values(**{k: base[k] + h}) - values(**{k: base[k] - h})) / (2 * h)
+        d = (values(**{k: base[k] + h}) - values(**{k: base[k] - h})) / (2 * h)
+        # (a clamped variable has no values)
+        out[k] = np.nan_to_num(d)
     return out
 
 
@@ -595,7 +612,7 @@ def test_forward_sensitivities_of_a_time_reading_model(
     assert bool(ran) == (path == "native-c")
     fd = _timed_fd(case, KineticRunner(integrator=SCIPY))  # type: ignore[arg-type]
     for k in WRT:
-        got = _at(sens.derivatives[k][TIMED], t)
+        got = np.nan_to_num(_at(sens.derivatives[k][TIMED], t))
         for i, name in enumerate(TIMED):
             scale = np.abs(fd[k]).max()
             # max |S - fd| over the rows of an output / max |fd| of the parameter
@@ -612,7 +629,14 @@ def _per_op(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("case", "in_c"),
     # per-op adjoints of protocol steps that read time fall back (`TimeDependent`)
-    [("after", True), ("primed", True), ("steps", True), ("primed", False)],
+    [
+        ("after", True),
+        ("primed", True),
+        ("steps", True),
+        ("staged", True),
+        ("switched", True),
+        ("primed", False),
+    ],
 )
 def test_discrete_adjoint_of_a_time_reading_model(
     case: str,
@@ -763,3 +787,34 @@ def test_time_derivatives_that_are_infinite_where_nothing_weights_them() -> None
         ).unwrap_or_err()
         assert sens.derivatives["k_in"]["h"].iloc[0] == 0.0
         assert np.isfinite(sens.derivatives["t1"]["h"].iloc[1])
+
+
+@pytest.mark.parametrize(
+    ("integrator", "method"),
+    [
+        (NATIVE, "discrete_adjoint"),
+        (SCIPY, "continuous_adjoint"),
+        (SCIPY, "forward"),
+        (SCIPY, "finite_difference"),
+    ],
+)
+def test_stage_chain_output_at_its_moving_end(integrator: Any, method: str) -> None:
+    """A row on a chain's moving end: the last step's (left limit), by every method."""
+    run = {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}}
+    raw = {"chain": {"stages": [run, {"simulate": LEAD_ONLY}]}}
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": raw}]}
+    )
+    pb = adjoint_sensitivities.scenario_pullback(
+        _timed_model(),
+        a.scenarios,
+        {"chain": [0.5, 2.2]},
+        WRT,
+        method=method,  # type: ignore[arg-type]
+        integrator=integrator,
+        displacement=1e-4,
+    ).unwrap_or_err()
+    assert pb.method == method
+    grad = pb({"chain": pd.DataFrame({"x": [1.0]}, index=[2.2])}).unwrap_or_err()
+    # x there doesn't depend on when the step ends
+    assert abs(grad.gradient["t1"]) < 1e-5 * grad.gradient.abs().max()

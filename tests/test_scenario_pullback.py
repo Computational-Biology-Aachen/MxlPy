@@ -235,15 +235,122 @@ def test_output_times_retime_a_leaf_not_its_prefix() -> None:
     np.testing.assert_allclose(pb.simulated["bolus"].index, [3.0, 4.0, 5.0])
 
 
-def test_output_times_of_a_stage_chain_raise() -> None:
-    """They would be ignored: a chain records at its stages' own time points."""
-    chain = analysis.Scenario(
-        name="chain",
-        stages=({"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},),
+def _stage_chain() -> dict[str, analysis.Scenario]:
+    """Stages of 1, 1.5 and 2 after a prefix ending at 1; the second clamps b."""
+    stages = [
+        {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},
+        {
+            "edits": [{"clampVariable": "b", "to": 0.4}],
+            "simulate": {
+                "kind": "protocol",
+                "steps": [
+                    {"duration": 0.5, "set": {"s_in": 3.0}},
+                    {"duration": 1.0, "set": {"s_in": 0.5}},
+                ],
+            },
+        },
+        {"simulate": {"kind": "timeCourse", "tEval": [0.0, 0.7, 2.0]}},
+    ]
+    raw = {
+        "lead": {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},
+        "chain": {"from": "lead", "stages": stages},
+    }
+    [a] = analysis.from_file(
+        {"kind": "analysis", "analyses": [{"id": "a", "scenarios": raw}]}
     )
-    with pytest.raises(ValueError, match="a chain of `stages`"):
+    return {"chain": a.scenarios["chain"]}
+
+
+# inside stages, on a step's end (2.5), on a stage's end (2 and 3.5: the earlier
+# stage's row) and at both ends of the chain
+CHAIN_TIMES = [1.0, 1.4, 2.0, 2.2, 2.5, 3.5, 4.1, 5.5]
+
+
+@pytest.mark.parametrize(
+    ("integrator", "method", "in_c", "rtol"),
+    [
+        (NATIVE, "discrete_adjoint", True, 1e-5),
+        (NATIVE, "discrete_adjoint", False, 1e-5),
+        (SCIPY, "continuous_adjoint", False, 1e-5),
+        (SCIPY, "forward", False, 1e-5),
+        (SCIPY, "finite_difference", False, 1e-12),
+    ],
+)
+def test_output_times_of_a_stage_chain(
+    integrator: Any,
+    method: str,
+    in_c: bool,  # noqa: FBT001
+    rtol: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rows `_conditions.simulate` returns at the same times, and only those."""
+    from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+    columns = ["x", "y", "a"]
+
+    def pullback(integrator: Any, method: str, displacement: float) -> Any:
+        return adjoint_sensitivities.scenario_pullback(
+            _model(),
+            _stage_chain(),
+            {"chain": CHAIN_TIMES[::-1]},
+            WRT,
+            columns=columns,
+            integrator=integrator,
+            method=method,  # type: ignore[arg-type]
+            displacement=displacement,
+        ).unwrap_or_err()
+
+    if not in_c:
+        _per_op(monkeypatch)
+    pb = pullback(integrator, method, 1e-4)
+    assert pb.method == method
+    assert (pb._native is not None) == in_c
+    got = pb.simulated["chain"]
+    want = (
+        _conditions.simulate(
+            _model(),
+            _stage_chain()["chain"],
+            np.array(CHAIN_TIMES),
+            KineticRunner(integrator=integrator),
+        )
+        .unwrap_or_err()
+        .get_variables()[columns]
+    )
+    np.testing.assert_allclose(got.index, CHAIN_TIMES, rtol=1e-12)
+    np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-9)
+
+    # cotangents at the requested times (not the index's rounding of them)
+    values = np.random.default_rng(3).normal(size=got.shape)
+    cot = {"chain": pd.DataFrame(values, index=CHAIN_TIMES, columns=columns)}
+    grad = pb(cot).unwrap_or_err().gradient
+    fd = pullback(SCIPY, "finite_difference", 1e-4)(cot).unwrap_or_err().gradient
+    assert _rel(grad, fd) < rtol, (grad, fd)
+
+    # 1.5 is inside a stage but wasn't asked for
+    with pytest.raises(ValueError, match="weren't simulated"):
+        pb({"chain": pd.DataFrame({"x": [1.0]}, index=[1.5])})
+
+
+def test_stage_ends_not_asked_for_take_no_cotangents() -> None:
+    """Every stage records its ends, which aren't among the requested rows."""
+    pb = adjoint_sensitivities.scenario_pullback(
+        _model(), _stage_chain(), {"chain": [1.4]}, WRT, integrator=NATIVE
+    ).unwrap_or_err()
+    np.testing.assert_allclose(pb.simulated["chain"].index, [1.4])
+    with pytest.raises(ValueError, match="weren't simulated"):
+        pb({"chain": pd.DataFrame({"x": [1.0]}, index=[2.0])})
+
+
+@pytest.mark.parametrize("method", ["discrete_adjoint", "finite_difference"])
+def test_output_times_outside_a_stage_chain_raise(method: str) -> None:
+    with pytest.raises(ValueError, match="outside its stages"):
         adjoint_sensitivities.scenario_pullback(
-            _model(), {"chain": chain}, {"chain": [0.5]}, WRT, integrator=SCIPY
+            _model(),
+            _stage_chain(),
+            {"chain": [0.5, 2.0]},
+            WRT,
+            integrator=NATIVE,
+            method=method,  # type: ignore[arg-type]
         )
 
 
