@@ -204,24 +204,39 @@ class IdentifiabilityTest:
 
 
 @dataclass(frozen=True)
-class _RadiusPenalty:
-    """`weight · (‖u - u*‖ - radius)²` in the test's coordinates u.
-
-    u is log10 θ for log parameters, else θ / |θ*| (θ for θ* = 0).
-    """
+class _Coordinates:
+    """Coordinates u: log10 θ for log parameters, else θ / scale."""
 
     names: list[str]
-    center: Array
     log: Array
     scale: Array
-    radius: float
-    weight: float
 
     def coordinates(self, values: Array) -> Array:
         values = np.asarray(values, dtype=float)
         with np.errstate(divide="ignore", invalid="ignore"):
             logged = np.log10(np.where(self.log, values, 1.0))
         return np.where(self.log, logged, values / self.scale)
+
+    def to_values(self, u: Array) -> Array:
+        return np.where(self.log, 10.0 ** np.where(self.log, u, 0.0), u * self.scale)
+
+    def derivative(self, values: Array) -> Array:
+        """Derivative du / dθ of each parameter."""
+        values = np.asarray(values, dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(self.log, 1 / (values * math.log(10)), 1 / self.scale)
+
+
+@dataclass(frozen=True)
+class _RadiusPenalty(_Coordinates):
+    """`weight · (‖u - u*‖ - radius)²` in the test's coordinates u.
+
+    u is log10 θ for log parameters, else θ / |θ*| (θ for θ* = 0).
+    """
+
+    center: Array
+    radius: float
+    weight: float
 
     def displacement(self, values: Array) -> Array:
         return self.coordinates(values) - self.center
@@ -238,17 +253,12 @@ class _RadiusPenalty:
         )
 
     def jacobian(self, values: Array) -> Array:
-        values = np.asarray(values, dtype=float)
         disp = self.displacement(values)
         dist = float(np.linalg.norm(disp))
         if dist == 0:
-            return np.zeros((1, len(values)))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            du = np.where(self.log, 1 / (values * math.log(10)), 1 / self.scale)
-        return (math.sqrt(2 * self.weight) * disp / dist * du)[None, :]
-
-    def to_values(self, u: Array) -> Array:
-        return np.where(self.log, 10.0**u, u * self.scale)
+            return np.zeros((1, len(disp)))
+        row = math.sqrt(2 * self.weight) * disp / dist * self.derivative(values)
+        return row[None, :]
 
 
 def _radius_penalty(
@@ -273,6 +283,15 @@ def _radius_penalty(
     )
 
 
+def _bound_arrays(names: list[str], bounds: Bounds) -> tuple[Array, Array]:
+    """Lower and upper bounds of the names, infinite without one."""
+    pairs = [bounds.get(k) or (None, None) for k in names]
+    return (
+        np.array([-np.inf if lo is None else lo for lo, _ in pairs], dtype=float),
+        np.array([np.inf if hi is None else hi for _, hi in pairs], dtype=float),
+    )
+
+
 def _starts(
     penalty: _RadiusPenalty,
     bounds: Bounds,
@@ -281,10 +300,7 @@ def _starts(
 ) -> list[dict[str, float]]:
     """Points drawn uniformly in the ball around the optimum, within the bounds."""
     dim = len(penalty.names)
-    lower = np.array([(bounds.get(k) or (None, None))[0] for k in penalty.names])
-    upper = np.array([(bounds.get(k) or (None, None))[1] for k in penalty.names])
-    lower = np.where(lower == None, -np.inf, lower).astype(float)  # noqa: E711
-    upper = np.where(upper == None, np.inf, upper).astype(float)  # noqa: E711
+    lower, upper = _bound_arrays(penalty.names, bounds)
     out = []
     for _ in range(n):
         direction = rng.normal(size=dim)

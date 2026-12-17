@@ -8,6 +8,8 @@
   identifiability classification from refits along each parameter
 - `identifiability_test`: fast check for flat directions around the optimum
   by pulling the parameters away from it
+- `optima_path`: whether two optima are connected by a path of equally good
+  fits, and the barrier between them if not
 - `related_parameters`: identifiable parameter combinations from the
   parameter paths along profiles
 - `prediction_profile`, `prediction_band`: likelihood-based confidence
@@ -24,6 +26,7 @@ from __future__ import annotations
 
 from mxlpy.fit._problem import Prediction
 from mxlpy.identify._fisher import FisherInformation, fisher_information
+from mxlpy.identify._optima_path import OptimaPath, PathStatus, optima_path
 from mxlpy.identify._prediction import (
     PredictionBand,
     PredictionProfile,
@@ -59,7 +62,9 @@ __all__ = [
     "FisherInformation",
     "Identifiability",
     "IdentifiabilityTest",
+    "OptimaPath",
     "ParameterRelation",
+    "PathStatus",
     "Prediction",
     "PredictionBand",
     "PredictionProfile",
@@ -73,6 +78,7 @@ __all__ = [
     "ValidationProfile",
     "fisher_information",
     "identifiability_test",
+    "optima_path",
     "prediction_band",
     "prediction_profile",
     "profile_likelihood",

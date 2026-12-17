@@ -308,6 +308,7 @@ def test_pooled_entry_points_are_not_wrapped() -> None:
         identify.profile_likelihood,
         identify.profile_likelihood_2d,
         identify.identifiability_test,
+        identify.optima_path,
         identify.prediction_band,
         strike_goldd,
     ]:
