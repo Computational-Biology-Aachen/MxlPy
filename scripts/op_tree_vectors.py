@@ -2309,7 +2309,124 @@ def _fit_joint() -> dict[str, Any]:
     }
 
 
-FITS = [_fit_joint]
+ADD_BACK_TRUE = {"k": 0.7, "x0": 2.5, "r": 1.2}
+# away from the models' defaults (k = 0.5, x0 = 2, r = 1), which the wire's roots and
+# SWITCH defaults hold: only θ written into the SWITCHes gives these predictions
+ADD_BACK_0 = {"k": 0.6, "x0": 2.2, "r": 0.8}
+
+
+def _add_back_predictions(theta: dict[str, Any]) -> list[dict[str, list[Any]]]:
+    """Per node x and kx: decay, then per child growth (no k) and decay again."""
+    k, x0, r = theta["k"], theta["x0"], theta["r"]
+    xs0 = [x0 * cmath.exp(-k * t) for t in (0.5, 1.0)]
+    grown = x0 * cmath.exp(-k) + r
+    back = [grown * cmath.exp(-k * t) for t in (0.5, 1.0)]
+    overridden = [grown * cmath.exp(-0.4 * t) for t in (0.5, 1.0)]
+    return [
+        {"x": xs0, "kx": [k * x for x in xs0]},
+        {"x": [grown, *back], "kx": [None, *(k * x for x in back)]},
+        {"x": [grown, *overridden], "kx": [None, *(0.4 * x for x in overridden)]},
+    ]
+
+
+def _fit_switch_add_back() -> dict[str, Any]:
+    """A fitted parameter dropped by a SWITCH and added back by a later one."""
+    theta, targets = ["k", "x0", "r"], ["x", "kx"]
+    log, scale = [True, False, False], [1.0, 2.0]
+    obs_n = [2, 3, 3]
+    data = [
+        None if v is None else v.real
+        for v in _flat(_add_back_predictions(ADD_BACK_TRUE), targets)
+    ]
+    base = _flat(_add_back_predictions(ADD_BACK_0), targets)
+    model = [None if v is None else v.real for v in base]
+    scales = [sc for n in obs_n for sc in scale for _ in range(n)]
+    residuals = [
+        0.0 if m is None or d is None else (m - d) / sc
+        for m, d, sc in zip(model, data, scales, strict=True)
+    ]
+    cols = []
+    for name, is_log in zip(theta, log, strict=True):
+        th: dict[str, Any] = dict(ADD_BACK_0)
+        th[name] = th[name] + 1j * H
+        chain = ADD_BACK_0[name] if is_log else 1.0
+        cols.append(
+            [
+                0.0 if v is None else v.imag / H * chain / sc
+                for v, sc in zip(
+                    _flat(_add_back_predictions(th), targets), scales, strict=True
+                )
+            ]
+        )
+    grow = [
+        _switch("decay", "growth", theta),
+        RESTART,
+        _integrate(1.0, [1.0]),
+        _emit(),
+        # the rows of the defaults stay 0 here: C sets the unit rows itself
+        _switch("growth", "decay", theta),
+    ]
+    again = [RESTART, _integrate(1.0, [0.5, 1.0]), _emit()]
+    nodes = [
+        _node(-1, [INIT_DECAY, *again], model="decay"),
+        _node(0, [*grow, *again], model="decay"),
+        _node(0, [*grow, _set(params={"k": 0.4}), *again], model="decay"),
+    ]
+    for n, k in zip(nodes, obs_n, strict=True):
+        n["obs_n"] = k
+    decay = DEFINITIONS["decay"]
+    return {
+        "name": "fit_switch_add_back",
+        "description": "Fitted parameters a SWITCH adds: an edit drops k (and x0) for growth,"
+        " whose r is fitted and enters there first, a later one adds them back. θ = (log k,"
+        " x0, r) feeds every added name, with a unit row, whatever value and row the wire"
+        " gives it (here the models' defaults, not θ0, and zero rows). Two conditions share"
+        " decay's run; the second sets k = 0.4 after the re-add, which overrides θ from there"
+        " (kx there depends on k through x only). Expected predictions, residuals and"
+        " Jacobian at θ0 by the complex step, and θ̂ = θ_true (noise-free data).",
+        "models": {
+            "decay": {
+                "definition": decay,
+                "directions": ["k", "x0"],
+                "theta": ["k", "x0", None],
+                "derived": {"kx": "k * x"},
+            },
+            "growth": {
+                "definition": DEFINITIONS["growth"],
+                "directions": ["r"],
+                "theta": [None, None, "r"],
+                "derived": {},
+            },
+        },
+        "roots": [
+            {
+                "x": {k: v["initial"] for k, v in decay["variables"].items()},
+                "p": dict(decay["parameters"]),
+            }
+        ],
+        "nodes": nodes,
+        "theta": theta,
+        "theta0": [ADD_BACK_0[k] for k in theta],
+        "log": log,
+        "targets": [{"name": "x", "kind": "state"}, {"name": "kx", "kind": "derived"}],
+        "scale": scale,
+        "data": data,
+        "solvers": ALL_SOLVERS,
+        "solver_rtol": 1e-10,
+        "solver_atol": 1e-12,
+        "rtol": 1e-7,
+        "atol": 1e-10,
+        "fit_rtol": 1e-4,
+        "expected": {
+            "model": model,
+            "residuals": residuals,
+            "jacobian": [list(row) for row in zip(*cols, strict=True)],
+            "theta": [ADD_BACK_TRUE[k] for k in theta],
+        },
+    }
+
+
+FITS = [_fit_joint, _fit_switch_add_back]
 
 
 # Scenario lowering (MxlPy #303) ###############################################

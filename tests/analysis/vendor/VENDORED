@@ -1,4 +1,4 @@
-# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 81c5a93b5fd7f16226881cc0c40b39a5015d5d86.
+# Vendored from https://github.com/Computational-Biology-Aachen/mxl-solvers at 437d91809840a2a7ea4499da8cad18f890d1cd5f.
 # Don't edit these files here: change mxl-solvers, then re-run its scripts/vendor.sh.
 06b23df60b76bf70df44857ac54490076273df69a014e053c8a2050581d0ad5a  conformance/assigned_parameter.json
 20403e4e9b4c715e1ae486174b98694b46a7b13f7fd68ca671fe3a4f28a1425a  conformance/conserved_steady_state_ift.json
@@ -48,6 +48,7 @@ eec6fe10a666912d2c2f15ccf9163c7a764cd15cc4b57a830ba87bf85740157f  conformance/ad
 aed5fa96576c0a851e19a476565540cd48f08be8d33abbcbab7d9b4e6d37203b  conformance/adjoint/adjoint_steady_conserved.json
 65f99a11ad35b778a14578030ed8e8740d08c9c3e66e80ec9791de8e2afcddaa  conformance/adjoint/adjoint_switch.json
 60093d8c42b198fc261d06a32fb48c967e6faf5cffab6f42e8ae474411ea5620  conformance/fit/fit_joint.json
+ba868bcee177e3e0f79a222121581b39d6e09647df372592266fbca286bbf748  conformance/fit/fit_switch_add_back.json
 8b6dd57d948497be542f8ce2916d0b826b1f231ca62119d7508c903d90a5d5ee  conformance/lowering/lowering_add_parameter.json
 834c16efdbf569656f82d093f00c9ddfbe9f48f19d8d2fd280b5f5411f5c8117  conformance/lowering/lowering_clamp.json
 977db5ab7f828540f0bd17bf807530656c077fbbe7c99505f5e01354b561c8f2  conformance/scenario_lowering/scenario_duration_adjoint.json

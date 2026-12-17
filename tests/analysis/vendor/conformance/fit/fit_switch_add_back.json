@@ -1,0 +1,506 @@
+{
+ "name": "fit_switch_add_back",
+ "description": "Fitted parameters a SWITCH adds: an edit drops k (and x0) for growth, whose r is fitted and enters there first, a later one adds them back. \u03b8 = (log k, x0, r) feeds every added name, with a unit row, whatever value and row the wire gives it (here the models' defaults, not \u03b80, and zero rows). Two conditions share decay's run; the second sets k = 0.4 after the re-add, which overrides \u03b8 from there (kx there depends on k through x only). Expected predictions, residuals and Jacobian at \u03b80 by the complex step, and \u03b8\u0302 = \u03b8_true (noise-free data).",
+ "models": {
+  "decay": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "-k * x",
+      "initial": 4.0
+     }
+    },
+    "parameters": {
+     "k": 0.5,
+     "x0": 2.0,
+     "a": 0.0
+    },
+    "fns": {
+     "init": {
+      "x": "x0"
+     },
+     "double_k": {
+      "k": "2 * k"
+     },
+     "double_x": {
+      "x": "2 * x"
+     },
+     "a_from_k": {
+      "a": "3 * k"
+     },
+     "k_from_x": {
+      "k": "x / 4"
+     }
+    }
+   },
+   "directions": [
+    "k",
+    "x0"
+   ],
+   "theta": [
+    "k",
+    "x0",
+    null
+   ],
+   "derived": {
+    "kx": "k * x"
+   }
+  },
+  "growth": {
+   "definition": {
+    "variables": {
+     "x": {
+      "rhs": "r",
+      "initial": 0.0
+     }
+    },
+    "parameters": {
+     "r": 1.0
+    },
+    "fns": {}
+   },
+   "directions": [
+    "r"
+   ],
+   "theta": [
+    null,
+    null,
+    "r"
+   ],
+   "derived": {}
+  }
+ },
+ "roots": [
+  {
+   "x": {
+    "x": 4.0
+   },
+   "p": {
+    "k": 0.5,
+    "x0": 2.0,
+    "a": 0.0
+   }
+  }
+ ],
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {},
+     "variables": {},
+     "post": "init",
+     "post_params": [],
+     "post_variables": [
+      "x"
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 2
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "switch",
+     "model": "growth",
+     "src_x": [
+      0
+     ],
+     "src_p": [
+      -1
+     ],
+     "defaults": [
+      1.0
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "decay",
+     "src_x": [
+      0
+     ],
+     "src_p": [
+      -1,
+      -1,
+      -1
+     ],
+     "defaults": [
+      0.5,
+      2.0,
+      0.0
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 3
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": false,
+   "model": "decay",
+   "ops": [
+    {
+     "op": "switch",
+     "model": "growth",
+     "src_x": [
+      0
+     ],
+     "src_p": [
+      -1
+     ],
+     "defaults": [
+      1.0
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "switch",
+     "model": "decay",
+     "src_x": [
+      0
+     ],
+     "src_p": [
+      -1,
+      -1,
+      -1
+     ],
+     "defaults": [
+      0.5,
+      2.0,
+      0.0
+     ],
+     "default_rows": [
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0
+      ],
+      [
+       0.0,
+       0.0,
+       0.0
+      ]
+     ]
+    },
+    {
+     "op": "set",
+     "pre": null,
+     "pre_params": [],
+     "pre_variables": [],
+     "params": {
+      "k": 0.4
+     },
+     "variables": {},
+     "post": null,
+     "post_params": [],
+     "post_variables": []
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      0.5,
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ],
+   "obs_n": 3
+  }
+ ],
+ "theta": [
+  "k",
+  "x0",
+  "r"
+ ],
+ "theta0": [
+  0.6,
+  2.2,
+  0.8
+ ],
+ "log": [
+  true,
+  false,
+  false
+ ],
+ "targets": [
+  {
+   "name": "x",
+   "kind": "state"
+  },
+  {
+   "name": "kx",
+   "kind": "derived"
+  }
+ ],
+ "scale": [
+  1.0,
+  2.0
+ ],
+ "data": [
+  1.7617202242967835,
+  1.2414632594785238,
+  1.2332041570077483,
+  0.8690242816349666,
+  2.4414632594785237,
+  1.7204700804403446,
+  1.2123947744037076,
+  null,
+  1.2043290563082412,
+  0.8486763420825952,
+  2.4414632594785237,
+  1.998901053045076,
+  1.636561764487966,
+  null,
+  0.7995604212180304,
+  0.6546247057951864
+ ],
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-07,
+ "atol": 1e-10,
+ "fit_rtol": 0.0001,
+ "expected": {
+  "model": [
+   1.6298000854997794,
+   1.207385599406858,
+   0.9778800512998675,
+   0.7244313596441149,
+   2.007385599406858,
+   1.4871078279746923,
+   1.1016765750820656,
+   null,
+   0.8922646967848153,
+   0.6610059450492394,
+   2.007385599406858,
+   1.643508323520273,
+   1.3455908074056846,
+   null,
+   0.6574033294081092,
+   0.5382363229622739
+  ],
+  "residuals": [
+   -0.13192013879700415,
+   -0.03407766007166568,
+   -0.1276620528539404,
+   -0.07229646099542586,
+   -0.4340776600716656,
+   -0.23336225246565223,
+   -0.11071819932164195,
+   0.0,
+   -0.1560321797617129,
+   -0.09383519851667793,
+   -0.4340776600716656,
+   -0.35539272952480294,
+   -0.2909709570822814,
+   0.0,
+   -0.0710785459049606,
+   -0.058194191416456265
+  ],
+  "jacobian": [
+   [
+    -0.4889400256499338,
+    0.7408182206817179,
+    0.0
+   ],
+   [
+    -0.7244313596441149,
+    0.5488116360940264,
+    0.0
+   ],
+   [
+    0.34225801795495364,
+    0.22224546620451535,
+    0.0
+   ],
+   [
+    0.144886271928823,
+    0.16464349082820792,
+    0.0
+   ],
+   [
+    -0.7244313596441149,
+    0.5488116360940264,
+    1.0
+   ],
+   [
+    -0.9828042992499985,
+    0.40656965974059905,
+    0.7408182206817179
+   ],
+   [
+    -1.058582304773346,
+    0.3011942119122021,
+    0.5488116360940264
+   ],
+   [
+    0.0,
+    0.0,
+    0.0
+   ],
+   [
+    0.1512910586174082,
+    0.1219708979221797,
+    0.22224546620451535
+   ],
+   [
+    0.01292828109261593,
+    0.09035826357366061,
+    0.16464349082820792
+   ],
+   [
+    -0.7244313596441149,
+    0.5488116360940264,
+    1.0
+   ],
+   [
+    -0.5931142326347324,
+    0.4493289641172215,
+    0.8187307530779817
+   ],
+   [
+    -0.48560086234630384,
+    0.36787944117144233,
+    0.6703200460356393
+   ],
+   [
+    0.0,
+    0.0,
+    0.0
+   ],
+   [
+    -0.11862284652694648,
+    0.0898657928234443,
+    0.16374615061559636
+   ],
+   [
+    -0.09712017246926076,
+    0.07357588823428847,
+    0.13406400920712788
+   ]
+  ],
+  "theta": [
+   0.7,
+   2.5,
+   1.2
+  ]
+ }
+}
