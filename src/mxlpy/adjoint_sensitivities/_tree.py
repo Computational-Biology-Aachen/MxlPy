@@ -205,8 +205,10 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     the names not set, `record.set_factors` for the set ones, whose share
     then passes on through their expressions like their in-force
     cotangent). The cotangent the expressions put on the state before the op
-    reaches wrt through `record.factors`: they read it as the initial values
-    (as `ForwardCarrier`), so nothing is counted twice.
+    reaches wrt through d x0 / d wrt at the parameters before the op
+    (`record.factors_before`, or `record.factors` where they are the same):
+    they read it as the initial values there (as `ForwardCarrier`), so
+    nothing is counted twice.
     """
     from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
 
@@ -244,7 +246,9 @@ def _set_values_vjp(record: OpRecord, after: OpVjp) -> OpVjp:
     lam_in = pd.Series(lam_out, dtype=float)
     theta_in = pd.Series(theta_out, dtype=float)
     if op.initialise:
-        factors = record.factors
+        factors = (
+            record.factors if record.factors_before is None else record.factors_before
+        )
         assert factors is not None  # noqa: S101
         through = factors.reindex(lam_in.index).fillna(0.0)
         initial = pd.Series(

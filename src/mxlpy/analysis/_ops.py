@@ -418,6 +418,10 @@ class OpRecord:
     set_factors
         Of an `initialise` that sets parameters: d x0 / d (the set
         parameters) at the new parameters, one column per set parameter
+    factors_before
+        Of an `initialise` that sets parameters and whose expressions read
+        computed initial values: d x0 / d wrt at the parameters before the
+        op, which those expressions read (None: `factors` holds there too)
     shift
         Of an `IntegrateTo` whose start or end moves on its run's clock
         (`_switch_times`): (dτ_start / d parameters, f(x_start),
@@ -442,6 +446,7 @@ class OpRecord:
     )
     factors: pd.DataFrame | None = None
     set_factors: pd.DataFrame | None = None
+    factors_before: pd.DataFrame | None = None
     shift: tuple[dict[str, float], pd.Series, dict[str, float], pd.Series] | None = None
     rates: pd.DataFrame | None = None
     moved: Mapping[str, float] = field(default_factory=dict)
@@ -741,16 +746,25 @@ class ForwardCarrier:
         """S rows of set variables from their expressions; S0 of an `initialise`.
 
         Every expression reads the state before the op, through its
-        sensitivities (for a root: the initial values'), so a `SetValues`
-        sets its variables simultaneously.
+        sensitivities and chain (for a root: the initial values at the
+        parameters before the op), so a `SetValues` sets everything
+        simultaneously. Only the model's own initial assignments are at the
+        new parameters.
         """
         from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
 
         s = self.s
         ids = Ids.of(model)
         compiled = self.setup.compiled_wrt
-        # read before the op, as the variables' rows
+        # all rows read the state before the op: computed before `setup` and
+        # `s` are replaced
         incoming = s if s is not None else self.setup.s0
+        var_names = self.setup.var_names
+        variable_rows = {
+            var_names.index(name): self._row(v, before, incoming, ids)
+            for k, v in op.variables.items()
+            if (name := ids.name(k)) in var_names
+        }
         rows = {
             name: self._row(v, before, incoming, ids)
             for k, v in op.parameters.items()
@@ -785,15 +799,9 @@ class ForwardCarrier:
             for name, row in self._set_rows.items():
                 full[compiled.index(name)] = row
             self.setup = replace(self.setup, chain=full)
-        if s is not None and op.variables:
-            names = self.setup.var_names
-            rows = {
-                names.index(ids.name(k)): self._row(v, before, s, ids)
-                for k, v in op.variables.items()
-                if ids.name(k) in names
-            }
+        if s is not None and variable_rows:
             s = s.copy()
-            for i, row in rows.items():
+            for i, row in variable_rows.items():
                 s[i] = row
         self.s = s
 
@@ -1287,7 +1295,9 @@ class AdjointRecorder:
 
         With `initialise`, also the initial values' chain factors at the new
         parameters (d x0 / d wrt, `_chain_factors`), and d x0 / d (the set
-        parameters), through which the initial values read the set values.
+        parameters), through which the initial values read the set values;
+        and, if the expressions read computed initial values, d x0 / d wrt at
+        the parameters before the op.
         """
         from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
 
@@ -1296,7 +1306,7 @@ class AdjointRecorder:
             ids.name(k): value_gradient(v, before.parameters, before.variables, ids)
             for k, v in [*op.parameters.items(), *op.variables.items()]
         }
-        factors = set_factors = None
+        factors = set_factors = factors_before = None
         if op.initialise:
             set_names = _set_parameters(model, op)
             extra = [k for k in set_names if k not in self.wrt]
@@ -1311,6 +1321,21 @@ class AdjointRecorder:
             )
             factors = full.loc[:, self.wrt]
             set_factors = full.loc[:, set_names]
+            if set_names and self._reads_assigned(model, jacobian):
+                # the expressions read x0 at the parameters before the op
+                _sync(model, before.parameters, free=False)
+                try:
+                    _, _, s0 = _chain_factors(
+                        model,
+                        self.wrt,
+                        y0_from_model=True,
+                        displacement=self.displacement,
+                    )
+                finally:
+                    _sync(model, after.parameters, free=False)
+                factors_before = pd.DataFrame(
+                    s0, index=model.get_variable_names(), columns=self.wrt
+                )
         self.records.append(
             OpRecord(
                 op,
@@ -1319,8 +1344,23 @@ class AdjointRecorder:
                 jacobian=jacobian,
                 factors=factors,
                 set_factors=set_factors,
+                factors_before=factors_before,
             )
         )
+
+    @staticmethod
+    def _reads_assigned(
+        model: DynamicModel,
+        jacobian: Mapping[str, tuple[dict[str, float], dict[str, float]]],
+    ) -> bool:
+        """Whether a value set reads a variable with an initial assignment."""
+        from mxlpy.forward_sensitivities._core import (  # noqa: PLC0415
+            _raw_initial_values,
+        )
+
+        raw = _raw_initial_values(model)
+        read = {k for _, dx in jacobian.values() for k in dx}
+        return any(not isinstance(raw.get(k, 0.0), (int, float)) for k in read)
 
     def integrate(
         self,
