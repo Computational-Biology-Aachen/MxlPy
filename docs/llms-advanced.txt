@@ -93,6 +93,29 @@ test.better_optimum          # set (with a warning) if a pulled fit improved on 
 fig, axs = plot.identifiability_test(test)   # displacement bars + Δ objective vs distance
 ```
 
+### Path between two optima (`identify.optima_path`)
+
+Are two optima of a multistart fit one flat valley (non-identifiable) or distinct solutions? Searches a path of low objective between them (string method: images refitted near planes normal to the path, then redistributed evenly). Both ends are refitted first. Distances: log10 units for log parameters (default `transform="log"`), else relative to the larger end.
+
+```python
+path = identify.optima_path(
+    model, data, fit_a, fit_b,   # fit.Fit or {name: value}, same names
+    loss_fn=fit.GaussianNll(sigma),
+    n_images=15,                 # incl. both ends
+    threshold=None,              # default chi2.ppf(alpha, 1) / 2; required for non-likelihood losses
+    initial_path=None,           # DataFrame image x parameter to start from instead of the straight path
+)
+path.connected               # status is "connected" or "same_optimum"
+path.status                  # also "no_path_found" (no proof of distinct optima), "max_rounds", "failed" (model fails on the path)
+path.barrier                 # highest objective on the path (also between images) minus the better end; upper bound
+path.hump                    # same minus the worse end: ~0 with a large barrier = worse fit, no ridge between
+path.images, path.delta      # parameters and Δ objective along the path (index: arc length 0..1)
+path.better_optimum          # set (with a warning) if the path found a better fit than both ends
+fig, axs = plot.optima_path(path)   # Δ objective + parameters along the path
+```
+
+Use local minimizers only (default least squares, or `LocalScipyMinimizer`).
+
 `identify.related_parameters(profiles, *, names=None, r2=0.95, min_change=1e-3)` finds identifiable combinations (MOTA-like) from `profile_likelihood` results: per non-identifiable profile (default), greedy forward regression of the profiled coordinate on the other parameters' paths (points within the threshold) until `R² ≥ r2`. Coordinates: log10 for `profiles.log_parameters`, else `θ/|θ*|`.
 
 ```python

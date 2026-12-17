@@ -352,6 +352,37 @@ def test_identifiability_test() -> None:
     plt.close(fig)
 
 
+def test_optima_path() -> None:
+    from mxlpy import KineticModelBuilder, fit, fns, identify  # noqa: PLC0415
+    from mxlpy.plot import optima_path  # noqa: PLC0415
+
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"p": 3.0, "k": 1.0})
+        .add_variables({"x": 1.0})
+        .add_reaction("vin", fns.constant, args=["p"], stoichiometry={"x": 1})
+        .add_reaction(
+            "vout", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1}
+        )
+    )
+    path = identify.optima_path(
+        model,
+        pd.Series({"x": 2.0}),
+        {"p": 1.0, "k": 0.5},
+        {"p": 4.0, "k": 2.0},
+        loss_fn=fit.GaussianNll(1.0),
+        n_images=5,
+        transform={"p": "log"},
+        parallel=False,
+    )
+    fig, axs = optima_path(path)
+    ax1, ax2 = list(axs)
+    assert ax1.get_title().startswith("connected, barrier")
+    _, labels = ax2.get_legend_handles_labels()
+    assert labels == ["log10(p)", "k (relative)"]
+    plt.close(fig)
+
+
 def test_correction_legend_with_several_data_sets_on_a_grid() -> None:
     # Regression: with more than one row of axes, `axs[0]` was a row of axes,
     # so the legend call raised for every result with several data sets

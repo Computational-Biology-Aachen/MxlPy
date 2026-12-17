@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from mxlpy.fit import AugmentedFit
     from mxlpy.identify import (
         IdentifiabilityTest,
+        OptimaPath,
         PredictionBand,
         PredictionProfile,
         ProfileLikelihood,
@@ -111,6 +112,7 @@ __all__ = [
     "model_selection",
     "network",
     "one_axes",
+    "optima_path",
     "prediction_band",
     "prediction_profile",
     "profile_likelihood",
@@ -2227,6 +2229,63 @@ def identifiability_test(
         ylabel="Δ objective",
         title="identifiable" if rnd.is_identifiable else "flat direction found",
     )
+    return fig, axs
+
+
+def optima_path(
+    path: OptimaPath,
+    *,
+    figsize: tuple[float, float] | None = None,
+    grid: bool = True,
+) -> FigAxs:
+    """Plot the path between two optima.
+
+    The left axes shows the increase of the objective over the better end
+    along the path, with the threshold (dashed). The barrier in its title
+    includes the points checked between the images, so it can exceed the
+    images shown. The right axes shows the parameters along the path, in
+    log10 for log parameters, else relative to the larger absolute value of
+    both ends.
+
+    Parameters
+    ----------
+    path
+        Result of `mxlpy.identify.optima_path`
+    figsize
+        Size of the figure
+    grid
+        Whether to add a grid to each axis
+
+    Returns
+    -------
+    FigAxs
+        Figure and Axs objects.
+
+    """
+    fig, axs = two_axes(
+        figsize=(8, 3) if figsize is None else figsize, sharex=True, grid=grid
+    )
+    ax1, ax2 = list(axs)
+
+    x = path.delta.index.to_numpy(dtype=float)
+    ax1.plot(x, path.delta.to_numpy(dtype=float), marker=".", color="C0")
+    ax1.axhline(path.threshold, color="C3", linestyle="dashed")
+    ax1.set(
+        xlabel="position along the path",
+        ylabel="Δ objective",
+        title=f"{path.status.replace('_', ' ')}, barrier {path.barrier:.3g}",
+    )
+
+    for name in path.images.columns:
+        values = path.images[name].to_numpy(dtype=float)
+        if name in path.log_parameters:
+            y, label = np.log10(values), f"log10({name})"
+        else:
+            scale = max(abs(values[0]), abs(values[-1])) or 1.0
+            y, label = values / scale, f"{name} (relative)"
+        ax2.plot(x, y, marker=".", label=label)
+    ax2.set(xlabel="position along the path", title="parameters")
+    ax2.legend()
     return fig, axs
 
 
