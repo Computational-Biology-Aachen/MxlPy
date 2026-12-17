@@ -22,6 +22,7 @@ import pytest
 
 from mxlpy import Simulator, fit
 from mxlpy.analysis import _conditions as ac
+from mxlpy.analysis._native_tree import OT_SWITCH
 from mxlpy.fit import _native
 from mxlpy.fit import _native_tree as native_tree
 from mxlpy.fit._problem import setup_problem
@@ -711,7 +712,7 @@ def test_prefix_edits_are_switches_of_the_compiled_tree(
     got = _fit(conditions, NATIVE)
     [tree] = spy.fits
     assert tree.hosts == []
-    assert native_tree.nt.OT_SWITCH in tree.wire.op_code
+    assert OT_SWITCH in tree.wire.op_code
     assert len(tree.handles) == 2
     for k, v in sc.TRUE.items():
         assert abs(got[k] - v) / v < 1e-6
@@ -720,24 +721,122 @@ def test_prefix_edits_are_switches_of_the_compiled_tree(
         assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
 
 
-def test_prefix_edit_adding_back_a_fitted_parameter_is_a_host_experiment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Its default would be θ's start in C (θ goes into the roots only): Python runs it."""
-    spy = _Spy(monkeypatch)
-    conditions = _conditions(
-        [("light", sc.TIMES), ("after", [4.0, 4.5, 5.0, 6.0])],
-        **_staged([DROP_K_OUT], []),
+def _c_and_python_rows(
+    args: tuple[Any, ...], kwargs: dict[str, Any], theta: dict[str, float]
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Per part (C, Python) rows at θ: the residual, then its derivatives.
+
+    `args` / `kwargs` are `_run_tree`'s. C: a fit started at θ. Python: what
+    would run each condition as a host experiment.
+    """
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    tree, residual, parts = args
+    names, n_t, n_theta = tree.theta, len(tree.targets), len(tree.theta)
+    start = [theta[k] for k in names]
+    settings = (tree.backend, kwargs["solver"], kwargs["rtol"], kwargs["atol"])
+    adapter = _native._adapter(tree.backend)
+    m = n_t * sum(tree.obs_n)
+    pred, jac = np.zeros(m), np.zeros(m * n_theta)
+    with _LOCK:
+        handles = native_tree.register(tree, adapter.call)
+        try:
+            empty = [("i", 0), *[("ints", [])] * 2, *[("doubles", [])] * 4]
+            assert adapter.set_priors(empty) == 0
+            init = native_tree.init_args(
+                tree,
+                handles,
+                start,
+                [0] * n_theta,
+                solver=settings[1],
+                rtol=settings[2],
+                atol=settings[3],
+            )
+            assert int(adapter.call("mxn_fit_init_tree", init)) == 0
+            adapter.call("mxn_fit_predictions", [("out", pred)])
+            adapter.call("mxn_fit_jacobian", [("out", jac)])
+        finally:
+            adapter.free()
+            for h in handles:
+                adapter.call("mxn_model_remove", [("i", h)])
+    jac = jac.reshape(n_theta, m)
+    evaluate = _native._host_rows(
+        residual,
+        parts,
+        [native_tree.HostPart(i, 0, "") for i in range(len(parts))],
+        settings,
     )
-    got = _fit(conditions, NATIVE)
-    [tree] = spy.fits
-    assert [p.reason for p in tree.hosts] == [
-        "an edit adds back the fitted parameters ['k_out']"
-    ]
-    want = _fit(conditions, SCIPY)
-    for k, v in sc.TRUE.items():
+    out = []
+    offset = 0
+    for n, data in zip(tree.obs_n, tree.node_data, strict=True):
+        if data is not None:
+            part, values = data
+            own = [t for t in range(n_t) if tree.targets[t][0] == part]
+            # (time, target), as Python's rows
+            at = np.array(
+                [[n_t * offset + t * n + r for t in own] for r in range(n)]
+            ).ravel()
+            scale = np.tile([tree.target_scale[t] for t in own], n)
+            res = (pred[at] - np.asarray(values, dtype=float).ravel()) / scale
+            c = np.column_stack([res, jac[:, at].T])
+            want, want_jac = evaluate(part, theta, True)  # noqa: FBT003
+            out.append((c, np.column_stack([want, want_jac])))
+        offset += n
+    return out
+
+
+def _added_back(how: str) -> tuple[dict[str, fit.Condition], dict[str, float]]:
+    """Conditions whose prefix drops k_out and has it again, and θ_true."""
+    scenarios = sc._scenarios(**_staged([DROP_K_OUT], []))
+    light, after = scenarios["light"], scenarios["after"]
+    times = [4.0, 4.5, 5.0, 6.0]
+    conditions = {"light": fit.Condition(sc._values(light, sc.TIMES), scenario=light)}
+    truth = dict(sc.TRUE)
+    if how == "fitted":
+        second = fit.Condition(sc._values(after, times), scenario=after)
+    else:
+        values = sc._values(after, times, k_out=0.8)
+        if how == "parameters":
+            # its own k_out: no θ feeds it, also when it comes back
+            second = fit.Condition(values, parameters={"k_out": 0.8}, scenario=after)
+        else:
+            second = fit.Condition(values, local={"k_out": "k_mut"}, scenario=after)
+            truth["k_mut"] = 0.8
+    return conditions | {"after": second}, truth
+
+
+@pytest.mark.parametrize("how", ["fitted", "parameters", "local"])
+def test_prefix_edit_adding_back_a_fitted_parameter(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """θ feeds the name where the structure has it again (no host experiment)."""
+    runs: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    original = _native._run_tree
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        runs.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_native, "_run_tree", spy)
+    conditions, truth = _added_back(how)
+    start = {k: v * 1.6 for k, v in truth.items()}
+    got = _fit(conditions, NATIVE, start=start)
+    [(args, kwargs)] = runs
+    assert args[0].hosts == []
+    assert OT_SWITCH in args[0].wire.op_code
+    want = _fit(conditions, SCIPY, start=start)
+    for k, v in truth.items():
         assert abs(got[k] - v) / v < 1e-6
         assert abs(got[k] - want[k]) / abs(want[k]) < 1e-5
+    # away from the start, whose values the wire holds
+    for factor in (0.6, 1.0, 1.3):
+        theta = {k: v * factor for k, v in truth.items()}
+        rows = _c_and_python_rows(args, kwargs, theta)
+        assert len(rows) == 2
+        scale = max(float(np.abs(python).max()) for _, python in rows)
+        for c, python in rows:
+            # max |C - Python| / max |Python| over residuals and derivatives
+            assert float(np.abs(c - python).max()) / scale <= 1e-6
 
 
 def test_data_of_a_target_the_run_lacks_is_a_host_experiment(

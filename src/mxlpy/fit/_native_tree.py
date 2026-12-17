@@ -29,8 +29,9 @@ assignments (their chain factors run in Python), fitted initial values, a
 `postprocess_fn`, expression step durations (moving switch times, Phase
 3b), noise or data the compiled residual can't express, data times that
 don't map one to one onto the recorded run, data of a target the run's
-model lacks, an edit that adds back a fitted parameter (C writes θ into the
-roots only, so its default would stay at θ's start) or a SWITCH C refuses.
+model lacks or a SWITCH C refuses. An edit may drop a fitted parameter and
+a later one add it back: C writes θ into the structure's default, as into
+the roots, wherever θ feeds the name (`TreeFit.theta_idx`).
 
 A moving condition is a native host (`HostPart.native`): its step ends and
 grid change with θ, so at every evaluation the host binds its durations
@@ -345,13 +346,14 @@ def _add_part(
     def switch_rows(
         a: nt._Model, b: nt._Model, added_x: list[str], added_p: list[str]
     ) -> list[Any]:
-        del a
-        if back := [k for k in added_p if k in source]:
-            # its default would be θ's start, as C writes θ into the roots only
-            msg = f"an edit adds back the fitted parameters {back}"
-            raise NativeUnsupported(msg)
-        del b
-        return [np.zeros(len(fit.theta))] * (len(added_x) + len(added_p))
+        del a, b
+        # a fitted name is back at θ: the unit row of what feeds it (C writes
+        # θ into its default, as into the roots); other defaults are constants
+        unit = np.eye(len(fit.theta))
+        zero = np.zeros(len(fit.theta))
+        return [zero] * len(added_x) + [
+            unit[fit.theta.index(source[k])] if k in source else zero for k in added_p
+        ]
 
     lowering.resolve = resolve
     lowering.switch_rows = switch_rows

@@ -1552,7 +1552,7 @@ dependencies = [
     { name = "nbformat" },
     { name = "packaging" },
     { name = "prometheus-client" },
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "pyzmq" },
     { name = "send2trash" },
     { name = "terminado" },
@@ -1570,7 +1570,7 @@ name = "jupyter-server-terminals"
 version = "0.5.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "terminado" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f4/a7/bcd0a9b0cbba88986fe944aaaf91bfda603e5a50bda8ed15123f381a3b2f/jupyter_server_terminals-0.5.4.tar.gz", hash = "sha256:bbda128ed41d0be9020349f9f1f2a4ab9952a73ed5f5ac9f1419794761fb87f5", size = 31770, upload-time = "2026-01-14T16:53:20.213Z" }
@@ -2497,8 +2497,8 @@ lab = [
     { name = "uvicorn" },
 ]
 native = [
-    { name = "mxlpy-native", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'ARM64' and sys_platform == 'win32')" },
-    { name = "wasmtime", marker = "(platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64') or (platform_machine == 'AMD64' and sys_platform == 'darwin') or (platform_machine == 'ARM64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'ARM64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
+    { name = "wasmtime", marker = "platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and (sys_platform == 'darwin' or sys_platform == 'linux') or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and (sys_platform == 'darwin' or sys_platform == 'win32') or platform_machine == 'arm64' and (sys_platform == 'linux' or sys_platform == 'win32') or sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 native-wasm = [
     { name = "wasmtime" },
@@ -2507,7 +2507,7 @@ sr = [
     { name = "pysr" },
 ]
 sundials = [
-    { name = "sundials4py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86' and sys_platform == 'win32') or sys_platform == 'darwin'" },
+    { name = "sundials4py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'x86') and sys_platform == 'win32' or sys_platform == 'darwin'" },
 ]
 tensorflow = [
     { name = "tensorflow" },
@@ -2551,7 +2551,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.9.2" },
     { name = "mike", specifier = ">=2.1.3" },
     { name = "more-itertools", specifier = ">=10.5.0" },
-    { name = "mxlpy-native", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'native')", specifier = ">=0.17.0" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.18.0" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1.2" },
     { name = "optax", marker = "extra == 'jax'", specifier = ">=0.2.5" },
@@ -2566,7 +2566,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.14.1" },
     { name = "seaborn", specifier = ">=0.13.2" },
     { name = "starlette", marker = "extra == 'lab'", specifier = ">=0.46" },
-    { name = "sundials4py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sundials') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'sundials') or (platform_machine == 'x86' and sys_platform == 'win32' and extra == 'sundials') or (sys_platform == 'darwin' and extra == 'sundials')", specifier = ">=7.9.0" },
+    { name = "sundials4py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sundials' or (platform_machine == 'AMD64' or platform_machine == 'x86') and sys_platform == 'win32' and extra == 'sundials' or sys_platform == 'darwin' and extra == 'sundials'", specifier = ">=7.9.0" },
     { name = "symbtools", specifier = ">=0.4.0" },
     { name = "sympy", specifier = ">=1.13.1" },
     { name = "sympy2jax", marker = "extra == 'jax'", specifier = ">=0.0.7" },
@@ -2579,7 +2579,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12.2" },
     { name = "uvicorn", marker = "extra == 'lab'", specifier = ">=0.34" },
     { name = "wadler-lindig", specifier = ">=0.1.7" },
-    { name = "wasmtime", marker = "(platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'arm64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'native') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'native')", specifier = ">=30" },
+    { name = "wasmtime", marker = "platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and ((sys_platform == 'darwin' and extra == 'native') or (sys_platform == 'linux' and extra == 'native')) or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and ((sys_platform == 'darwin' and extra == 'native') or (sys_platform == 'win32' and extra == 'native')) or platform_machine == 'arm64' and ((sys_platform == 'linux' and extra == 'native') or (sys_platform == 'win32' and extra == 'native')) or sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'native'", specifier = ">=30" },
     { name = "wasmtime", marker = "extra == 'native-wasm'", specifier = ">=30" },
 ]
 provides-extras = ["jax", "keras", "lab", "native", "native-wasm", "sr", "sundials", "tensorflow", "torch"]
@@ -2608,18 +2608,18 @@ dev = [
 
 [[package]]
 name = "mxlpy-native"
-version = "0.17.0"
+version = "0.18.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "llvmlite" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1e/89/4eb041e176c397fb004de6b36a3e1b986f64003dff35b14be44eaf57fc19/mxlpy_native-0.17.0.tar.gz", hash = "sha256:f989ec8da60956145dcb4a60b61335652a3a0058a50d34b56e78ad8ea6d1d7d1", size = 462391, upload-time = "2026-12-16T22:24:23.039Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/20/fb/a4fc8465403b6e91b149237f283c453541836e576d13a5b6af1e2977ce62/mxlpy_native-0.18.0.tar.gz", hash = "sha256:1e36529262ca652ba80899e4ae7a1253ac8cd821b6987830743f8ef7a29ca36a", size = 462988, upload-time = "2026-12-17T17:21:03.238Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/09/ef/cb1fba42fe0564fed9aee3a09739c8a7aeeae2d431fa23a788c21ccbd0d1/mxlpy_native-0.17.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:6524c616a281969cb315565ca643851503b7b98b46c54781986006204d36fd5d", size = 353836, upload-time = "2026-12-16T22:24:14.878Z" },
-    { url = "https://files.pythonhosted.org/packages/5e/d5/d1b422af8e0b92e337fe761b89cef7cde03f7ca9950ab3728ff6708d031a/mxlpy_native-0.17.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2f34b8fe68cfef0e1a6154ac2ca71b450a497d3fe12ec90673a766e5e8467f9a", size = 1042770, upload-time = "2026-12-16T22:24:16.698Z" },
-    { url = "https://files.pythonhosted.org/packages/19/9a/297ee860191d9d54cb9d5ba34ba2fb1f605314d4984809cb6fbdf3077b97/mxlpy_native-0.17.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4227f7f8157c952a23882f2242b7f9d93fa3ac6f95b42d7d9c26ab7061f2cc1c", size = 1072880, upload-time = "2026-12-16T22:24:18.144Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/65/9101f9963fce57c6d8977cdfe84540d92c1c0d9dd42d307720f035a1848d/mxlpy_native-0.17.0-cp312-abi3-win_amd64.whl", hash = "sha256:2fb71aa2d4102d5d33fded4334572377cae3577aac3466748a1dc6e40dcf0ba7", size = 251142, upload-time = "2026-12-16T22:24:20.098Z" },
-    { url = "https://files.pythonhosted.org/packages/98/78/938b733b97fdc0174f4fb7bd7680669d0ec5be544f39865b890cf466a222/mxlpy_native-0.17.0-cp312-abi3-win_arm64.whl", hash = "sha256:fcaca00a2afb91e586367826d2b1a680aa7d5d5508be534d810b206cf6a56dc3", size = 203347, upload-time = "2026-12-16T22:24:21.55Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/99/43b8a8e6f3bf86dc1d4b455ce8e0ab2751bc63b425e39f7454f7df6a1f5d/mxlpy_native-0.18.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:91d4e8a60ac122db33fe5a72cd71e2baf8f83dd8e5bf8c1e493d662138b16e08", size = 354993, upload-time = "2026-12-17T17:20:57.276Z" },
+    { url = "https://files.pythonhosted.org/packages/91/73/051d3e658dc0ea49207faf256b371798f0dc5afebf38140d59a34f2f1269/mxlpy_native-0.18.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:59c7189432f805402ad7be23fbc30b312990de38050aaf83d4c86d6e3218423c", size = 1044706, upload-time = "2026-12-17T17:20:58.47Z" },
+    { url = "https://files.pythonhosted.org/packages/24/4f/231a7d97abf531bdf43008bba396dacb671b3b6e34155dbfe1ec2ea522fc/mxlpy_native-0.18.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a74329c0cd519fe823feec6deead6523dcc3899fd7e83093a4037d78d29c86b9", size = 1076024, upload-time = "2026-12-17T17:20:59.969Z" },
+    { url = "https://files.pythonhosted.org/packages/35/8d/87b8f0f528cfb11fe256d64b93c5a25081cd3dee7c533596cde7da265a4a/mxlpy_native-0.18.0-cp312-abi3-win_amd64.whl", hash = "sha256:1a19a98cfe662b9ed53f27b3537b1e8fd160cfc728c307ede1b677d23e4ee79b", size = 251818, upload-time = "2026-12-17T17:21:01.088Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/0e/b90c855d648bad5f4b7f7a6bb6e6d58fcb961fb13171998456ccac8b2015/mxlpy_native-0.18.0-cp312-abi3-win_arm64.whl", hash = "sha256:ebad208caa64ada137eed99d586f9404a550bcd0d0402a6f14fd7b3d0f38b56c", size = 203977, upload-time = "2026-12-17T17:21:02.168Z" },
 ]
 
 [[package]]
@@ -4328,7 +4328,7 @@ version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ptyprocess", marker = "os_name != 'nt'" },
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "tornado" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/80/1f/d0c49992ee34a211110ff0e1b3fbfbea52dac0a43774bf54690375fdf102/terminado-0.19.0.tar.gz", hash = "sha256:735bfd8122589505f79e3a4f4145b980bbcc2217fe8355afb07f157507e549a4", size = 46854, upload-time = "2026-12-09T19:03:55.263Z" }
@@ -4604,7 +4604,7 @@ version = "0.35.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt'" },
     { name = "idna" },
     { name = "outcome" },
     { name = "sniffio" },
