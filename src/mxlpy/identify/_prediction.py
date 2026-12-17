@@ -78,6 +78,9 @@ _MAX_STEP = 1e3
 # A step moving the prediction by less than this fraction of the step in z
 # made no progress: the prediction is bounded (e.g. by parameter bounds)
 _PROGRESS = 1e-2
+# Fractions of the way back to the optimum a step is retried from if its refit
+# failed at every step size
+_RESTARTS = (0.01, 0.1)
 # Predictor-corrector fits of the integrated band per time, and their
 # tolerance relative to the threshold
 _CORRECT = 4
@@ -440,7 +443,7 @@ class _Walker:
         def stalled(prev: Step, new: Step) -> bool:
             return (new.info - prev.info) * direction < _PROGRESS * abs(new.u - prev.u)
 
-        return march(
+        points, status = march(
             self.at_fn(),
             start=start,
             direction=direction,
@@ -450,7 +453,20 @@ class _Walker:
             max_steps=max_steps,
             # The pseudo data point bounds validation profiles
             stalled=None if self.validation else stalled,
+            restarts=_RESTARTS,
         )
+        if (
+            status == "threshold"
+            and not self.validation
+            and not any(
+                p.delta >= threshold and (p.info - start.info) * direction >= 0
+                for p in points
+            )
+        ):
+            # Only refits that didn't follow z beyond the optimum crossed the
+            # threshold, as the prediction moves less than the solver's error
+            status = "bound"
+        return points, status
 
 
 def _walk_task(
@@ -1045,6 +1061,9 @@ class _Band:
             if (point := at(z, start)) is None:
                 return None
             if abs(point.delta - self.threshold) < _CORRECT_TOL * self.threshold:
+                if (point.info - g0) * direction <= 0:
+                    # Saturated within the solver's error, see `_Walker.walk`
+                    return None
                 # Linear correction of the prediction to the threshold
                 g = g0 + (point.info - g0) * math.sqrt(
                     self.threshold / max(point.delta, 1e-300)

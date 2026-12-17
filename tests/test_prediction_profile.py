@@ -9,8 +9,16 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from mxlpy import Simulator, fit, identify, make_protocol, plot
-from mxlpy.fit._problem import Constraint, setup_problem
+from mxlpy import (
+    KineticModelBuilder,
+    Simulator,
+    fit,
+    fns,
+    identify,
+    make_protocol,
+    plot,
+)
+from mxlpy.fit._problem import Constraint, _Problem, setup_problem
 from mxlpy.identify._profile2d import _Axis, _repair
 from mxlpy.integrators import DefaultIntegrator
 from mxlpy.runners import KineticRunner
@@ -207,6 +215,88 @@ def test_band_methods_agree() -> None:
     assert pp.ci == pytest.approx(
         (integrated.lower.iloc[2], integrated.upper.iloc[2]), rel=1e-3
     )
+
+
+def _conversion_band(
+    method: str, times: list[float], data: pd.DataFrame
+) -> identify.PredictionBand:
+    """Band of P = 1 - exp(-k t), where k can't exceed 10."""
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"k": 3.0})
+        .add_variables({"S": 1.0, "P": 0.0})
+        .add_reaction(
+            "v", fns.mass_action_1s, args=["S", "k"], stoichiometry={"S": -1, "P": 1}
+        )
+    )
+    return identify.prediction_band(
+        model,
+        data,
+        {"k": 3.0},
+        prediction="P",
+        times=times,
+        method=method,  # type: ignore[arg-type]
+        loss_fn=fit.GaussianNll(0.05),
+        bounds={"k": (0.1, 10.0)},
+        transform="log",
+        parallel=False,
+    )
+
+
+@pytest.mark.parametrize("method", ["integrated", "pointwise"])
+def test_band_saturates_where_the_warm_start_fails(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    # Simulations can fail for parameters at their bounds, where the refits of
+    # a saturating prediction end and the next ones start
+    fit_constrained = _Problem.fit_constrained
+
+    def at_bound_fails(self, model, fixed, p0, constraint):  # noqa: ANN001, ANN202
+        if p0["k"] > 9.99:
+            return None
+        return fit_constrained(self, model, fixed, p0, constraint)
+
+    monkeypatch.setattr(_Problem, "fit_constrained", at_bound_fails)
+    band = _conversion_band(method, [0.5], pd.DataFrame({"P": [0.95]}, index=[1.0]))
+    assert band.upper_status.iloc[0] == "bound"
+    assert band.upper.iloc[0] == pytest.approx(1 - math.exp(-5), rel=1e-4)
+    assert band.lower_status.iloc[0] == "threshold"
+
+
+@pytest.mark.parametrize("method", ["integrated", "pointwise"])
+def test_band_reports_failed_refits(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    fit_constrained = _Problem.fit_constrained
+
+    def upper_fails(self, model, fixed, p0, constraint):  # noqa: ANN001, ANN202
+        if constraint.z > 0.9:
+            return None
+        return fit_constrained(self, model, fixed, p0, constraint)
+
+    monkeypatch.setattr(_Problem, "fit_constrained", upper_fails)
+    band = _conversion_band(method, [0.5], pd.DataFrame({"P": [0.95]}, index=[1.0]))
+    assert band.upper_status.iloc[0] == "failed"
+    assert band.upper.iloc[0] == math.inf
+
+
+@pytest.mark.parametrize("method", ["integrated", "pointwise"])
+def test_band_of_a_prediction_within_the_solver_error(
+    monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    # P = 1 at t = 50 whatever k is, so the refits only follow the solver's
+    # error: here they all cross the threshold with a prediction below the optimum's
+    def below(self, model, fixed, p0, constraint):  # noqa: ANN001, ANN202, ARG001
+        return 1e3, p0, 1 - 1e-6
+
+    monkeypatch.setattr(_Problem, "fit_constrained", below)
+    band = _conversion_band(
+        method, [50.0], pd.DataFrame({"P": [0.6, 0.85]}, index=[0.3, 0.6])
+    )
+    assert band.upper_status.iloc[0] == "bound"
+    assert band.upper.iloc[0] == band.value.iloc[0]
+    assert band.lower_status.iloc[0] == "threshold"
+    assert 1 - 2e-6 < band.lower.iloc[0] < band.value.iloc[0]
 
 
 def test_band_close_to_linearised_band() -> None:

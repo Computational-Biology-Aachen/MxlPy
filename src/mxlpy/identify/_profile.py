@@ -420,6 +420,7 @@ def march(
     threshold: float,
     max_steps: int,
     stalled: Callable[[Step, Step], bool] | None = None,
+    restarts: Sequence[float] = (),
 ) -> tuple[list[Step], SideStatus]:
     """Step from `start` in `direction` until the objective increases by `threshold`.
 
@@ -430,6 +431,11 @@ def march(
     increase it by more than twice that. The side ends at the threshold
     (located by a few more fits), at `limit`, after `max_steps` fits, or
     after `_STALLS` steps in a row for which `stalled(previous, new)` holds.
+
+    A fit can fail at every step size because its starting parameters can't
+    be simulated (e.g. a parameter at its bound). Before the side ends as
+    `failed`, the step is retried from the previous parameters moved by each
+    fraction in `restarts` towards those of `start`.
     """
     target = _TARGET * threshold
     points: list[Step] = []
@@ -437,6 +443,7 @@ def march(
     h, h_min, h_max = steps(prev.u)
     fits = 0
     n_stalled = 0
+    warm, h_first, n_restarts = prev.pars, h, 0
     while fits < max_steps:
         if (limit - prev.u) * direction <= 0:
             return points, "bound"
@@ -444,12 +451,17 @@ def march(
         if (limit - u) * direction < 0:
             u = limit
         fits += 1
-        point = at(u, prev.pars)
+        point = at(u, warm)
         if point is None:
             if h > h_min:
                 h /= 2
                 continue
-            return points, "failed"
+            if prev is start or n_restarts == len(restarts):
+                return points, "failed"
+            fraction = restarts[n_restarts]
+            warm = {k: v + fraction * (start.pars[k] - v) for k, v in prev.pars.items()}
+            h, n_restarts = h_first, n_restarts + 1
+            continue
         if point.delta == math.inf:
             # Edge of a prior's support: approach it, it bounds the profile
             if h > h_min:
@@ -471,7 +483,8 @@ def march(
         _, h_min, h_max = steps(prev.u)
         factor = math.sqrt(target / increase) if increase > 0 else 2.0
         h = min(max(h * min(max(factor, 0.5), 2.0), h_min), h_max)
-    return points, "max_steps"
+        warm, h_first, n_restarts = prev.pars, h, 0
+    return points, "max_steps" if n_restarts == 0 else "failed"
 
 
 def _refine(
