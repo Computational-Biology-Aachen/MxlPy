@@ -380,6 +380,16 @@ def _native(**kwargs: Any) -> Any:
     return functools.partial(native.Native, rtol=1e-10, atol=1e-12, **kwargs)
 
 
+def _empty_native_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start without code of other tests, which Native would use without sharing it.
+
+    `_CACHE` is looked up first, and equal models of other tests hit it.
+    """
+    int_native = pytest.importorskip("mxlpy.integrators.int_native")
+    for name in ("_CACHE", "_SHARED"):
+        monkeypatch.setattr(int_native, name, type(getattr(int_native, name))())
+
+
 @pytest.mark.parametrize("method", ["Radau", "LSODA"])
 def test_compiled_adjoint(method: str) -> None:
     integrator = _native(method=method)
@@ -688,7 +698,7 @@ def test_native_models_with_equal_content_share_the_code(
 
     integrator = _native(backend=backend)
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
-    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    _empty_native_caches(monkeypatch)
     w = _cotangents(["x", "d"], T)
 
     def run() -> float:
@@ -745,7 +755,7 @@ def test_discrete_adjoint_survives_natives_failed_jacobian(
 
     integrator = _native()
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
-    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    _empty_native_caches(monkeypatch)
     model = _chain()
     int_native._store(int_native._SHARED, ("jac", "llvm", content_key(model)), None)
     w = _cotangents(["x"], T)
@@ -766,7 +776,7 @@ def test_discrete_adjoint_reuses_natives_jacobian(
 ) -> None:
     integrator = _native()
     int_native = pytest.importorskip("mxlpy.integrators.int_native")
-    monkeypatch.setattr(int_native, "_SHARED", type(int_native._SHARED)())
+    _empty_native_caches(monkeypatch)
     model = _chain()
     y0 = np.array(list(model.get_initial_conditions().values()), dtype=float)
     rhs = int_native._compile(model, "llvm", 0.0, y0)
