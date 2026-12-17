@@ -243,6 +243,7 @@ def test_prior_without_sample_is_an_err() -> None:
 ###############################################################################
 
 _Y = np.array([0.7, -0.4])
+_SQRT_2PI = np.sqrt(2 * np.pi)
 
 
 @dataclass
@@ -255,7 +256,9 @@ class _Gaussian(_Posterior):
     def log_likelihoods(self, theta: np.ndarray) -> np.ndarray:
         if self.cut and theta[0] < 0:
             return np.array([-np.inf])
-        return np.array([stats.norm.logpdf(_Y, theta, self.sigma).sum()])
+        # Not scipy's logpdf: with ~10 000 calls per run it took half the time
+        z = (_Y - theta) / self.sigma
+        return np.array([-0.5 * z @ z - len(z) * np.log(self.sigma * _SQRT_2PI)])
 
 
 def _fake(**kwargs: object) -> _Gaussian:
@@ -293,11 +296,12 @@ def _run(posterior: _Posterior, n: int, seed: int) -> tuple[float, float]:
 
 def test_evidence_standard_error_matches_the_spread_over_seeds() -> None:
     # Lee & Whiteley: the single-run SE estimates the spread of log Z over runs.
-    # Measured on 2026-12-04 with 100 seeds: spread 0.159, mean SE 0.147,
-    # 94 % of |z| < 2.
+    # Measured on 2026-12-17 with 600 seeds: spread 0.227, mean SE 0.234. Over its
+    # 20 disjoint ranges of 30 seeds, the ratio below is 0.84 to 1.40 and the
+    # bias at most 0.73 of its tolerance (150 particles: 0.84 to 1.48, 0.89).
     posterior = _fake()
     analytic = stats.norm.logpdf(_Y, 0, np.sqrt(1 + 0.1**2)).sum()
-    runs = np.array([_run(posterior, 150, seed) for seed in range(30)])
+    runs = np.array([_run(posterior, 75, seed) for seed in range(30)])
     log_z, se = runs[:, 0], runs[:, 1]
     spread = log_z.std(ddof=1)
     assert 0.6 < se.mean() / spread < 1.6
