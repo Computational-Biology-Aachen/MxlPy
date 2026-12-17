@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from mxlpy import fit, select
+from mxlpy.analysis._conditions import replaced
 from mxlpy.fit.callbacks import tagged
 from mxlpy.fit.diagnostics import ResidualCheck, check_residuals
 from mxlpy.lab._core import (
@@ -173,9 +174,18 @@ def _candidates(current: Current, estimates: dict[str, float]) -> list[str]:
     Fold-changes need positive, log-scaled values, so only positive
     parameters that aren't fitted linearly qualify. Initial values, weights,
     condition-specific names and names a data set sets or already estimates
-    separately can't differ.
+    separately can't differ. A scenario computing a value from the estimate
+    itself (`k = 2 param.k`) doesn't set it in this sense.
     """
-    overridden = {k for c in current.conditions.values() for k in c.overridden}
+    overridden = {
+        k
+        for c in current.conditions.values()
+        for k in (
+            set(c.parameters or {})
+            | set(c.local or {})
+            | (set() if c.scenario is None else replaced(c.scenario, current.model))
+        )
+    }
     parameters = set(current.model.get_parameter_names())
     return [
         k

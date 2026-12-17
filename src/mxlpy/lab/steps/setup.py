@@ -17,7 +17,7 @@ import pandas as pd
 
 from mxlpy import fns, mca
 from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy.analysis._conditions import unfittable
+from mxlpy.analysis._conditions import replaced
 from mxlpy.fit.diagnostics import estimate_sigma
 from mxlpy.fit.losses import Noise
 from mxlpy.lab._core import (
@@ -33,6 +33,8 @@ from mxlpy.lab._core import (
 from mxlpy.runners import default_runner
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from mxlpy import fit
     from mxlpy.lab._core import Model
 
@@ -263,6 +265,24 @@ def _runner(model: Model, stiffness: float | None, given: Any) -> tuple[Any, str
     return default_runner(model), "default"
 
 
+def _default_candidates(
+    model: Model, conditions: Mapping[str, fit.Condition]
+) -> list[str]:
+    """Parameters that any subset of can be estimated from all data sets.
+
+    Those no scenario replaces, and not every data set sets itself. Computing
+    values from them (e.g. `k = 2 param.k`) is fine. A parameter replaced by a
+    value computed from another one could only be estimated together with it,
+    but later steps can drop either, so it has to be asked for.
+    """
+    excluded = set.intersection(*(set(c.parameters or {}) for c in conditions.values()))
+    excluded |= set(model.get_weight_names())
+    for c in conditions.values():
+        if c.scenario is not None:
+            excluded |= replaced(c.scenario, model)
+    return [k for k in model.get_parameter_names() if k not in excluded]
+
+
 def run(state: LabState) -> StepResult:
     """Prepare the model and data and seed the runtime model."""
     config = state.config
@@ -297,23 +317,7 @@ def run(state: LabState) -> StepResult:
             raise ValueError(msg)
         candidates += [k for k in added if k not in candidates]
     else:
-        set_everywhere = set.intersection(
-            *(set(c.parameters or {}) for c in conditions.values())
-        )
-        # A scenario can't override an estimate in its data set
-        by_scenarios = set().union(
-            *(
-                unfittable(c.scenario, model)
-                for c in conditions.values()
-                if c.scenario is not None
-            )
-        )
-        candidates = [
-            k
-            for k in model.get_parameter_names()
-            if k not in set_everywhere | by_scenarios
-            and k not in model.get_weight_names()
-        ]
+        candidates = _default_candidates(model, conditions)
     candidates += [k for k in renamed if k not in candidates]
     values = model.get_parameter_values() | model.get_initial_conditions()
     values |= {k: values[v] for k, v in renamed.items()}

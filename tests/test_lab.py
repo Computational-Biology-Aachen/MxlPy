@@ -742,3 +742,68 @@ def test_names_a_scenario_sets_are_no_candidates(tmp_path: Path) -> None:
     data = {"wt": fit.Condition(conditions["wt"].data, scenario=sets_k2)}
     run = lab.FittingLab(_decay(), data, tmp_path / "run", **FAST)
     assert run.step0_setup().summary["candidates"] == ["k1"]
+
+
+def _param(name: str, factor: float) -> dict[str, Any]:
+    """`factor * param.<name>` as a scenario value."""
+    return {
+        "type": "Mul",
+        "children": [
+            {"type": "Num", "value": factor},
+            {"type": "Name", "value": f"param.{name}"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("sets", "expected"),
+    [
+        # A scaling still reads the estimate
+        ({"k2": _param("k2", 2.0)}, ["k1", "k2"]),
+        # k1 is read by the value that replaces k2
+        ({"k2": _param("k1", 4.0)}, ["k1"]),
+        ({"k1": 0.5, "k2": _param("k1", 4.0)}, []),
+    ],
+)
+def test_candidates_with_values_computed_by_a_scenario(
+    tmp_path: Path, sets: dict[str, Any], expected: list[str]
+) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    conditions, sc = _scenario_data()
+    scenario = replace(sc["start"], parameters=sets)
+    data = {"wt": fit.Condition(conditions["wt"].data, scenario=scenario)}
+    run = lab.FittingLab(_decay(), data, tmp_path / "run", **FAST)
+    assert run.step0_setup().summary["candidates"] == expected
+
+
+def test_estimates_replaced_in_one_data_set_have_to_be_asked_for(
+    tmp_path: Path,
+) -> None:
+    """k2 is read by two data sets, and replaced by 4 k1 in the third."""
+    from dataclasses import replace  # noqa: PLC0415
+
+    from mxlpy.lab.steps.fit import _candidates  # noqa: PLC0415
+
+    conditions, sc = _scenario_data()
+    wt = conditions["wt"]
+    computed = replace(sc["start"], parameters={"k2": _param("k1", 4.0)})
+    scaled = replace(sc["start"], parameters={"k1": _param("k1", 1.0)})
+    data = {
+        "wt": wt,
+        "computed": fit.Condition(wt.data, scenario=computed),
+        "scaled": fit.Condition(wt.data, scenario=scaled),
+    }
+    run = lab.FittingLab(_decay(), data, tmp_path / "default", **FAST)
+    assert run.step0_setup().summary["candidates"] == ["k1"]
+
+    both = ["k1", "k2"]
+    run = lab.FittingLab(_decay(), data, tmp_path / "both", parameters=both, **FAST)
+    assert run.step0_setup().summary["candidates"] == both
+    # Only k1 can differ between all data sets
+    run.step1_select_parameters()
+    run.decide("parameters", parameters=both)
+    current = run._state().current("fit")
+    assert _candidates(current, current.estimates) == ["k1"]
+    # The fit's own check accepts them
+    assert run.step2_fit().passed

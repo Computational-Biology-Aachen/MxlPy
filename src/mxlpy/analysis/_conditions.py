@@ -74,10 +74,10 @@ __all__ = [
     "output_window",
     "overridden",
     "protocol_sensitivities",
+    "replaced",
     "sensitivities",
     "simulate",
     "start_offset",
-    "unfittable",
 ]
 
 _CACHE_SIZE = 64
@@ -198,10 +198,20 @@ def overridden(s: Scenario) -> set[str]:
     return _set_names(s) | _edit_names(s)
 
 
-def unfittable(s: Scenario, model: DynamicModel) -> set[str]:
-    """Model names a condition with scenario `s` can't fit (see `check_condition`)."""
+def replaced(s: Scenario, model: DynamicModel) -> set[str]:
+    """Parameters whose model value the chain of `s` replaces by an independent one.
+
+    Set without reading them, or edited. A scaling like `k = 2 param.k` reads
+    the model's value, so it doesn't replace it. `check_condition` accepts
+    every other parameter with `differentiable=True`, whatever else is fitted.
+    """
     ids = Ids.of(model)
-    return {ids.name(k) for k in _set_names(s) | _edit_names(s) | _parameter_refs(s)}
+    lost = {
+        k
+        for k, v, initial in _sets(s)
+        if not initial and ids.id(k) not in {ids.id(r) for r in _refs([v])}
+    }
+    return {ids.name(k) for k in lost | _edit_names(s)}
 
 
 def output_window(s: Scenario) -> tuple[float, float]:
