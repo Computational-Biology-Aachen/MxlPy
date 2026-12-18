@@ -101,11 +101,13 @@ test("the theme toggle sets the colour scheme and keeps it", async ({
   const system = await background();
   await page.getByRole("radio", { name: "Dark" }).check();
   expect(await scheme()).toBe("dark");
-  const dark = await background();
-  expect(dark).not.toBe(system);
+  // the background may still be transitioning: wait for the change, and take
+  // the settled dark colour after the reload
+  await expect.poll(background).not.toBe(system);
   await page.reload();
   expect(await scheme()).toBe("dark");
-  expect(await background()).toBe(dark);
+  const dark = await background();
+  expect(dark).not.toBe(system);
   await expect(page.getByRole("radio", { name: "Dark" })).toBeChecked();
 
   await page.getByRole("radio", { name: "Light" }).check();
