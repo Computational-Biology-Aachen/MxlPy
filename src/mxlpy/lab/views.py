@@ -2,17 +2,29 @@
 
 """Chart and table data of a lab run, for the web UI.
 
-Everything here returns plain JSON-compatible dicts, so the frontend only
-draws. Charts share one format::
+Everything here returns plain JSON-compatible dicts, so the frontend (the
+web UI and the HTML report) only draws. Charts share one format::
 
-    {"id": str, "title": str, "kind": "xy" | "category",
+    {"id": str, "title": str, "kind": "xy" | "category" | "grid",
      "x": {"label": str, "log": bool}, "y": {"label": str, "log": bool},
-     "series": [{"label": str, "type": "points" | "line" | "band" | "bar",
-                 "x": [...], "y": [...],              # "band": "lower"/"upper"
-                 "color": int, "dashed": bool}],
-     "hlines": [{"y": float, "label": str}]}
+     "series": [{"label": str,
+                 "type": "points" | "line" | "band" | "bar"
+                         | "scatter" | "hist" | "path",
+                 "x": [...], "y": [...],
+                 "color": int, "dashed": bool,
+                 # optional: "lower"/"upper" (band), "value" (scatter, the
+                 # colour of each point), "marker" (points), "hollow"
+                 }],
+     "hlines": [{"y": float, "label": str}],
+     "note": str,                                     # optional
+     "cells": [[chart | None, ...], ...]}             # "grid" only
 
-Tables are `{"id", "title", "columns": [...], "rows": [[...], ...]}`.
+`scatter` points are coloured by their `value`, a `hist` has the bin edges as
+`x` (one more than `y`), and a `path` is drawn in the given order (segments
+and outlines). A `grid` chart is a matrix of charts (e.g. a corner plot).
+
+Tables are `{"id", "title", "columns": [...], "rows": [[...], ...]}`, with
+`"flagged": [[row, column], ...]` marking cells that need attention.
 `Progress` aggregates the progress stream (`events.jsonl`) of a run into
 loss traces and multi-start waterfalls while it runs.
 """
@@ -34,19 +46,36 @@ from mxlpy.lab.store import to_json
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from mxlpy.fit import McmcResult
+    from mxlpy.identify import ProfileLikelihood2D
     from mxlpy.lab._core import StepResult
     from mxlpy.lab._lab import FittingLab
 
 __all__ = [
+    "ESS_MIN",
+    "R_HAT_MAX",
     "Progress",
     "StepProgress",
     "fit_charts",
+    "mcmc",
     "overview",
+    "profile_likelihood_2d",
     "step_view",
 ]
 
 # Points per series of a progress trace (older points are thinned out)
 _MAX_TRACE = 400
+# Points per chain of an MCMC trace
+_MAX_TRACE_DRAWS = 500
+# Draws of an MCMC corner plot
+_MAX_CORNER_DRAWS = 1000
+# Parameters of an MCMC corner plot unless chosen
+_CORNER_DEFAULT = 6
+# Bins of MCMC marginal histograms
+_BINS = 30
+# Convergence flags of MCMC diagnostics (Vehtari et al. 2021)
+R_HAT_MAX = 1.01
+ESS_MIN = 400
 
 
 ###############################################################################
@@ -77,9 +106,10 @@ def chart(
     x_log: bool = False,
     y_log: bool = False,
     hlines: list[dict[str, Any]] | None = None,
+    note: str | None = None,
 ) -> dict[str, Any]:
     """A chart in the format of this module."""
-    return {
+    out: dict[str, Any] = {
         "id": chart_id,
         "title": title,
         "kind": kind,
@@ -88,6 +118,22 @@ def chart(
         "series": series,
         "hlines": hlines or [],
     }
+    if note:
+        out["note"] = note
+    return out
+
+
+def grid_chart(
+    chart_id: str,
+    title: str,
+    cells: list[list[dict[str, Any] | None]],
+    *,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """A matrix of charts, None for empty cells (e.g. a corner plot)."""
+    out = chart(chart_id, title, [], kind="grid", note=note)
+    out["cells"] = cells
+    return out
 
 
 def series(
@@ -98,9 +144,15 @@ def series(
     kind: str = "line",
     color: int = 0,
     dashed: bool = False,
+    marker: str | None = None,
+    hollow: bool = False,
     **extra: Iterable[Any],
 ) -> dict[str, Any]:
-    """A series of a chart (`lower`/`upper` for bands)."""
+    """A series of a chart (`lower`/`upper` for bands, `value` for scatters).
+
+    `marker` is a matplotlib marker code of points (`o` by default), `hollow`
+    draws them unfilled (e.g. open boundary points).
+    """
     out: dict[str, Any] = {
         "label": label,
         "type": kind,
@@ -109,12 +161,26 @@ def series(
         "color": color,
         "dashed": dashed,
     }
+    if marker is not None:
+        out["marker"] = marker
+    if hollow:
+        out["hollow"] = True
     out |= {k: _floats(v) for k, v in extra.items()}
     return out
 
 
-def table(table_id: str, title: str, obj: Any) -> dict[str, Any] | None:
-    """A table of a DataFrame, Series, dict of dicts or list of records."""
+def table(
+    table_id: str,
+    title: str,
+    obj: Any,
+    *,
+    flagged: Iterable[tuple[int, int]] = (),
+) -> dict[str, Any] | None:
+    """A table of a DataFrame, Series, dict of dicts or list of records.
+
+    `flagged` marks cells (row, column; columns counting the index column)
+    that need attention.
+    """
     if obj is None:
         return None
     if isinstance(obj, pd.Series):
@@ -144,7 +210,40 @@ def table(table_id: str, title: str, obj: Any) -> dict[str, Any] | None:
     for idx, row in zip(df.index, df.itertuples(index=False), strict=True):
         label = " / ".join(map(str, idx)) if isinstance(idx, tuple) else str(idx)
         rows.append(([label] if keep_index else []) + [to_json(v) for v in row])
-    return {"id": table_id, "title": title, "columns": columns, "rows": rows}
+    out = {"id": table_id, "title": title, "columns": columns, "rows": rows}
+    if flags := [[int(i), int(j)] for i, j in flagged]:
+        out["flagged"] = flags
+    return out
+
+
+def _histogram(
+    label: str, values: np.ndarray, *, color: int = 0
+) -> tuple[dict[str, Any], bool]:
+    """Density histogram of finite values; log-spaced bins over decades.
+
+    Returns the series and whether its x axis is logarithmic.
+    """
+    v = values[np.isfinite(values)]
+    log = bool(v.size and v.min() > 0 and v.max() / v.min() >= 10)  # noqa: PLR2004
+    if v.size == 0:
+        return series(label, [], [], kind="hist", color=color), False
+    edges = (
+        np.geomspace(v.min(), v.max(), _BINS + 1)
+        if log
+        else np.histogram_bin_edges(v, _BINS)
+    )
+    density, edges = np.histogram(v, bins=edges, density=True)
+    return series(label, edges, density, kind="hist", color=color), log
+
+
+def _digits(values: np.ndarray, n: int = 4) -> list[float]:
+    """Values rounded to `n` significant digits (keeps draws in the views small)."""
+    return [float(f"{v:.{n}g}") for v in np.asarray(values, dtype=float).ravel()]
+
+
+def _positive(values: np.ndarray) -> bool:
+    v = values[np.isfinite(values)]
+    return bool(v.size and v.min() > 0)
 
 
 ###############################################################################
@@ -347,6 +446,14 @@ def _identifiability(result: StepResult) -> tuple[list, list]:
                     hlines=[{"y": float(profile.threshold), "label": "threshold"}],
                 )
             )
+    for label, entry in result.artifacts.get("profiles_2d", {}).items():
+        charts.append(
+            profile_likelihood_2d(
+                entry["profile"],
+                x_bounds=entry.get("x_bounds"),
+                chart_id=f"profile_2d/{label}",
+            )
+        )
     fisher = s.get("fisher", {})
     pulling = s.get("pulling", {})
     tables = [
@@ -358,38 +465,347 @@ def _identifiability(result: StepResult) -> tuple[list, list]:
     return charts, tables
 
 
-def _uncertainty(lab: FittingLab, result: StepResult) -> tuple[list, list]:
-    charts = []
-    for key, band in result.summary.get("bands", {}).items():
-        name, _, col = key.partition("/")
-        lines = [
+def _band_chart(
+    lab: FittingLab, chart_id: str, key: str, band: Mapping[str, Any], label: str
+) -> dict[str, Any]:
+    """A band (`time`, `value`, `lower`, `upper`) of `data set/column` with its data."""
+    name, _, col = key.partition("/")
+    lines = [
+        series(
+            label,
+            band["time"],
+            band["value"],
+            kind="band",
+            lower=band["lower"],
+            upper=band["upper"],
+        )
+    ]
+    cond = lab.conditions.get(name)
+    if cond is not None and col in cond.data:
+        data = cast(pd.DataFrame, cond.data)
+        lines.append(
             series(
-                "band",
-                band["time"],
-                band["value"],
-                kind="band",
-                lower=band["lower"],
-                upper=band["upper"],
+                "data",
+                np.asarray(data.index, dtype=float),
+                data[col],
+                kind="points",
+                color=1,
             )
-        ]
-        cond = lab.conditions.get(name)
-        if cond is not None and col in cond.data:
-            data = cast(pd.DataFrame, cond.data)
-            lines.append(
-                series(
-                    "data",
-                    np.asarray(data.index, dtype=float),
-                    data[col],
-                    kind="points",
-                    color=1,
-                )
-            )
-        charts.append(chart(f"band/{key}", f"{name}: {col}", lines, x="time", y=col))
+        )
+    return chart(chart_id, f"{name}: {col}", lines, x="time", y=col)
+
+
+def _uncertainty(
+    lab: FittingLab, result: StepResult, decision: Mapping[str, Any]
+) -> tuple[list, list]:
+    charts = [
+        _band_chart(lab, f"band/{key}", key, band, "band")
+        for key, band in result.summary.get("bands", {}).items()
+    ]
     tables = [
         table("estimates", "Estimates", result.summary.get("estimates")),
         table("fixed", "Fixed values", result.summary.get("fixed") or None),
     ]
+    posterior = result.artifacts.get("mcmc")
+    if posterior is not None:
+        mcmc_charts, mcmc_tables = mcmc(
+            result, parameters=list(decision.get("corner") or [])
+        )
+        for key, band in result.summary.get("mcmc", {}).get("predictive", {}).items():
+            mcmc_charts.append(
+                _band_chart(
+                    lab,
+                    f"mcmc/predictive/{key}",
+                    key,
+                    {**band, "value": band["median"]},
+                    "posterior 5-95 %",
+                )
+            )
+        charts.extend(mcmc_charts)
+        tables.extend(mcmc_tables)
     return charts, tables
+
+
+###############################################################################
+# MCMC
+###############################################################################
+
+
+def _thin(n: int, cap: int) -> np.ndarray:
+    """Indices of at most `cap` of `n` items, evenly spaced, the last included."""
+    if n <= cap:
+        return np.arange(n)
+    return np.unique(np.linspace(0, n - 1, cap).round().astype(int))
+
+
+def mcmc(
+    result: StepResult, *, parameters: Iterable[str] | None = None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Charts and tables of the posterior of a step (`artifacts["mcmc"]`).
+
+    - trace per parameter: all chains, thinned to at most 500 draws each
+    - marginal histogram per parameter
+    - corner plot of at most 1000 evenly thinned draws of `parameters`, by
+      default the first six (with a note when there are more)
+    - diagnostics: rank-normalised split R-hat and bulk ESS per parameter,
+      flagged at R-hat ≥ 1.01 or ESS < 400, and the acceptance per chain
+
+    The chains stay in the step's artifact: the views carry only thinned
+    draws. Posterior predictive bands are simulated by the step and read
+    from its summary (see `step_view`).
+
+    Parameters
+    ----------
+    result
+        Result of a step with an `McmcResult` in `artifacts["mcmc"]`
+    parameters
+        Parameters of the corner plot
+
+    """
+    res = cast("McmcResult | None", result.artifacts.get("mcmc"))
+    if res is None:
+        return [], []
+    names = list(res.parameter_names)
+    chains = np.asarray(res.chains, dtype=float)
+    n_chains, n_draws, _ = chains.shape
+    charts: list[dict[str, Any]] = []
+
+    draws = _thin(n_draws, _MAX_TRACE_DRAWS)
+    for i, name in enumerate(names):
+        values = chains[:, :, i]
+        charts.append(
+            chart(
+                f"mcmc/trace/{name}",
+                f"Trace of {name}",
+                [
+                    series(f"chain {c}", draws, _digits(values[c, draws]), color=c)
+                    for c in range(n_chains)
+                ],
+                x="draw",
+                y=name,
+                y_log=_positive(values),
+            )
+        )
+    flat = chains.reshape(n_chains * n_draws, len(names))
+    for i, name in enumerate(names):
+        hist, log = _histogram(name, flat[:, i])
+        charts.append(
+            chart(
+                f"mcmc/marginal/{name}",
+                f"Posterior of {name}",
+                [hist],
+                x=name,
+                y="density",
+                x_log=log,
+            )
+        )
+
+    chosen = [k for k in dict.fromkeys(parameters or []) if k in names]
+    note = None
+    if not chosen:
+        chosen = names[:_CORNER_DEFAULT]
+        if len(names) > len(chosen):
+            note = f"showing {len(chosen)} of {len(names)} parameters"
+    if len(chosen) >= 2:  # noqa: PLR2004
+        rows = flat[_thin(len(flat), _MAX_CORNER_DRAWS)]
+        cells: list[list[dict[str, Any] | None]] = []
+        for i, yname in enumerate(chosen):
+            row: list[dict[str, Any] | None] = []
+            yv = rows[:, names.index(yname)]
+            for j, xname in enumerate(chosen):
+                xv = rows[:, names.index(xname)]
+                if j > i:
+                    row.append(None)
+                elif j == i:
+                    hist, log = _histogram(xname, xv)
+                    row.append(
+                        chart(
+                            f"mcmc/corner/{xname}",
+                            xname,
+                            [hist],
+                            x=xname,
+                            y="density",
+                            x_log=log,
+                        )
+                    )
+                else:
+                    row.append(
+                        chart(
+                            f"mcmc/corner/{xname}/{yname}",
+                            f"{xname} vs {yname}",
+                            [series("draws", _digits(xv), _digits(yv), kind="points")],
+                            x=xname,
+                            y=yname,
+                            x_log=_positive(xv),
+                            y_log=_positive(yv),
+                        )
+                    )
+            cells.append(row)
+        charts.append(grid_chart("mcmc/corner", "Posterior draws", cells, note=note))
+
+    s = result.summary.get("mcmc", {})
+    r_hat = s.get("r_hat") or res.r_hat().to_dict()
+    ess = s.get("ess_bulk") or res.ess().to_dict()
+    diagnostics = [{"R-hat": r_hat.get(k), "bulk ESS": ess.get(k)} for k in names]
+    flagged = []
+    for i, k in enumerate(names):
+        rh, n_eff = r_hat.get(k), ess.get(k)
+        if rh is None or not math.isfinite(rh) or rh >= R_HAT_MAX:
+            flagged.append((i, 1))
+        if n_eff is None or not math.isfinite(n_eff) or n_eff < ESS_MIN:
+            flagged.append((i, 2))
+    tables = [
+        table(
+            "mcmc/diagnostics",
+            "Convergence (flagged: R-hat ≥ 1.01, bulk ESS < 400)",
+            pd.DataFrame(diagnostics, index=pd.Index(names, name="parameter")),
+            flagged=flagged,
+        ),
+        table(
+            "mcmc/acceptance",
+            "Acceptance per chain",
+            pd.DataFrame(
+                {"acceptance": np.asarray(res.acceptance_rates, dtype=float)},
+                index=pd.Index(range(n_chains), name="chain"),
+            ),
+        ),
+    ]
+    return charts, [t for t in tables if t is not None]
+
+
+###############################################################################
+# 2D profiles
+###############################################################################
+
+
+def _on_bound(value: float, bound: float | None) -> bool:
+    return bound is not None and math.isclose(value, bound, rel_tol=1e-6, abs_tol=1e-12)
+
+
+def profile_likelihood_2d(
+    profile: ProfileLikelihood2D,
+    *,
+    x_bounds: tuple[float | None, float | None] | None = None,
+    chart_id: str = "profile_2d",
+) -> dict[str, Any]:
+    """Chart of a 2D profile (`identify.profile_likelihood_2d`, slices).
+
+    Shows the evaluated points coloured by their Δ objective, the boundary
+    of the joint confidence region per slice (filled markers where the
+    profile crossed the threshold, hollow where it stopped at a parameter
+    bound or before the threshold: the region is open there), a segment per
+    slice and the optimum. A closed outline is drawn only when the region is
+    verifiably closed: every slice crossed the threshold on both sides, and
+    the outermost slices aren't on a bound of `x`.
+
+    Parameters
+    ----------
+    profile
+        The 2D profile
+    x_bounds
+        Bounds of the x parameter (None: unbounded), to tell an x profile
+        that stopped at a bound
+    chart_id
+        Id of the chart
+
+    """
+    x, y = profile.x, profile.y_name
+    points = profile.points
+    lower_bound, upper_bound = x_bounds or (None, None)
+    out: list[dict[str, Any]] = [
+        series(
+            "Δ objective",
+            points["x"],
+            points["y"],
+            kind="scatter",
+            value=points["delta"],
+        )
+    ]
+    region = profile.region() if not points.empty else pd.DataFrame()
+    closed_x: list[float] = []
+    closed_y: list[float] = []
+    open_x: list[float] = []
+    open_y: list[float] = []
+    lower_line: list[tuple[float, float]] = []
+    upper_line: list[tuple[float, float]] = []
+    closed = len(region) >= 2  # noqa: PLR2004
+    ends = region.to_dict("index")
+    slices = profile.slices
+    for i, info in zip(slices.index, slices.to_dict("records"), strict=True):
+        xv = float(info["x"])
+        ys = points.loc[points["slice"] == i, "y"].to_numpy(dtype=float)
+        if xv not in ends or ys.size == 0:
+            closed = False
+            continue
+        # An x slice on a bound of x leaves the region open towards it
+        x_open = _on_bound(xv, lower_bound) or _on_bound(xv, upper_bound)
+        segment = []
+        for side, status in (("lower", "lower_status"), ("upper", "upper_status")):
+            bound = float(ends[xv][side])
+            crossed = bool(info[status] == "threshold") and math.isfinite(bound)
+            if not crossed:
+                bound = float(ys.min() if side == "lower" else ys.max())
+            if crossed and not x_open:
+                closed_x.append(xv)
+                closed_y.append(bound)
+            else:
+                open_x.append(xv)
+                open_y.append(bound)
+                closed = False
+            segment.append(bound)
+            (lower_line if side == "lower" else upper_line).append((xv, bound))
+        out.append(
+            series("slices", [xv, xv], segment, kind="path", color=7, dashed=True)
+        )
+    if closed_x:
+        out.append(
+            series("boundary", closed_x, closed_y, kind="points", color=3, marker="o")
+        )
+    if open_x:
+        out.append(
+            series(
+                "boundary (open)",
+                open_x,
+                open_y,
+                kind="points",
+                color=3,
+                marker="o",
+                hollow=True,
+            )
+        )
+    if closed:
+        lower_line.sort()
+        upper_line.sort(reverse=True)
+        ring = [*lower_line, *upper_line, lower_line[0]]
+        out.append(
+            series(
+                "region",
+                [p[0] for p in ring],
+                [p[1] for p in ring],
+                kind="path",
+                color=3,
+            )
+        )
+    out.append(
+        series(
+            "optimum",
+            [profile.optimum[x]],
+            [profile.optimum.get(y, math.nan)],
+            kind="points",
+            color=0,
+            marker="*",
+        )
+    )
+    return chart(
+        chart_id,
+        f"{x} vs {y}",
+        out,
+        x=x,
+        y=y,
+        x_log=profile.log_x,
+        y_log=profile.log_y,
+        note=None if closed else "region not closed: open where markers are hollow",
+    )
 
 
 def overview(lab: FittingLab) -> dict[str, Any]:
@@ -463,7 +879,7 @@ def step_view(lab: FittingLab, step: str) -> dict[str, Any]:
     elif step == "identifiability":
         charts, tables = _identifiability(result)
     else:
-        charts, tables = _uncertainty(lab, result)
+        charts, tables = _uncertainty(lab, result, decision)
     out["charts"] = [c for c in charts if c is not None]
     out["tables"] = [t for t in tables if t is not None]
     return to_json(out)

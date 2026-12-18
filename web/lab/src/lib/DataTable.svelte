@@ -13,6 +13,10 @@
   import Panel from "./Panel.svelte";
 
   let { spec }: { spec: TableSpec } = $props();
+
+  let flagged = $derived(
+    new Set((spec.flagged ?? []).map(([i, j]) => `${i},${j}`)),
+  );
 </script>
 
 <Panel
@@ -34,8 +38,15 @@
           <Tr>
             {#each row as cell, j (j)}
               <Td>
-                <span class:number={typeof cell === "number"}>
+                <span
+                  class:number={typeof cell === "number"}
+                  class:flag={flagged.has(`${i},${j}`)}
+                >
                   {formatValue(cell)}
+                  {#if flagged.has(`${i},${j}`)}
+                    <span class="visually-hidden">(flagged)</span>
+                    <span aria-hidden="true">⚠</span>
+                  {/if}
                 </span>
               </Td>
             {/each}
@@ -57,6 +68,18 @@
     font-size: var(--text-callout);
     letter-spacing: 0.04em;
     text-transform: uppercase;
+  }
+  .flag {
+    color: var(--color-danger);
+    font-weight: var(--weight-medium);
+  }
+  .visually-hidden {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    white-space: nowrap;
   }
   .number {
     font-size: var(--text-body);

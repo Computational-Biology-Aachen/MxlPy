@@ -1,6 +1,7 @@
 // Chart specs of mxlpy.lab.views → props of the design system's charts.
 
 import type {
+  PlotMarker,
   PlotRule,
   PlotSeries,
 } from "@computational-biology-aachen/design/PlotChart.svelte";
@@ -28,6 +29,19 @@ export function color(i: number): string {
   return PALETTE[((i % PALETTE.length) + PALETTE.length) % PALETTE.length];
 }
 
+/**
+ * Sequential colours (viridis) of scatter points by value, low to high;
+ * readable on light and dark backgrounds.
+ */
+export const SEQUENTIAL = [
+  "rgb(68, 1, 84)",
+  "rgb(65, 68, 135)",
+  "rgb(42, 120, 142)",
+  "rgb(34, 168, 132)",
+  "rgb(122, 209, 81)",
+  "rgb(253, 231, 37)",
+];
+
 type Point = [number, number, number?, number?];
 
 function finitePoints(s: Series): Point[] {
@@ -41,11 +55,85 @@ function finitePoints(s: Series): Point[] {
       if (lo === null || lo === undefined || hi === null || hi === undefined)
         return;
       out.push([x, y, lo, hi]);
+    } else if (s.type === "scatter") {
+      const v = s.value?.[i];
+      if (v === null || v === undefined || !Number.isFinite(v)) return;
+      out.push([x, y, v]);
     } else {
       out.push([x, y]);
     }
   });
-  return out.sort((a, b) => a[0] - b[0]);
+  // A path keeps its order (outlines go back and forth in x)
+  return s.type === "path" ? out : out.sort((a, b) => a[0] - b[0]);
+}
+
+function fmt(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toPrecision(2);
+}
+
+/** Scatter points split into one series per colour level of their value. */
+export function scatterLevels(s: Series): PlotSeries[] {
+  const pts = finitePoints(s);
+  if (pts.length === 0) return [];
+  const values = pts.map((p) => p[2] as number);
+  const lo = Math.min(...values);
+  const hi = Math.max(...values);
+  const n = hi > lo ? SEQUENTIAL.length : 1;
+  const levels: Point[][] = Array.from({ length: n }, () => []);
+  for (const p of pts) {
+    const k =
+      n === 1
+        ? 0
+        : Math.min(
+            Math.floor(((p[2] as number) - lo) / ((hi - lo) / n)),
+            n - 1,
+          );
+    levels[k].push(p);
+  }
+  const step = (hi - lo) / n;
+  return levels.flatMap((level, k) =>
+    level.length === 0
+      ? []
+      : [
+          {
+            label:
+              n === 1
+                ? `${s.label} ${fmt(lo)}`
+                : `${s.label} ${fmt(lo + k * step)}–${fmt(lo + (k + 1) * step)}`,
+            x: level.map((p) => p[0]),
+            y: level.map((p) => p[1]),
+            style: "markers" as const,
+            marker: "o" as const,
+            markerSize: 3,
+            color: SEQUENTIAL[n === 1 ? 0 : k],
+            zorder: 1,
+          },
+        ],
+  );
+}
+
+/** A density histogram (bin edges `x`, heights `y`) as a filled step line. */
+export function histogramSeries(s: Series): PlotSeries | null {
+  const edges = s.x.filter((x): x is number => typeof x === "number");
+  if (edges.length < 2 || s.y.length !== edges.length - 1) return null;
+  const x: number[] = [];
+  const y: number[] = [];
+  s.y.forEach((h, i) => {
+    const v = h ?? 0;
+    x.push(edges[i], edges[i + 1]);
+    y.push(v, v);
+  });
+  const c = color(s.color);
+  return {
+    label: s.label,
+    x,
+    y,
+    fillTo: y.map(() => 0),
+    color: c,
+    alpha: 0.6,
+    lineWidth: 1,
+    zorder: 0,
+  };
 }
 
 /** Log axes only help (and get tick labels) over at least a decade. */
@@ -96,6 +184,18 @@ export function xyProps(spec: ChartSpec): XYProps {
   const series: PlotSeries[] = [];
   const labelled = new Set<string>();
   for (const s of spec.series) {
+    if (s.type === "scatter") {
+      for (const level of scatterLevels(s)) {
+        labelled.add(level.label as string);
+        series.push(level);
+      }
+      continue;
+    }
+    if (s.type === "hist") {
+      const hist = histogramSeries(s);
+      if (hist) series.push({ ...hist, label: undefined });
+      continue;
+    }
     const pts = finitePoints(s);
     if (pts.length === 0) continue;
     const c = color(s.color);
@@ -121,16 +221,18 @@ export function xyProps(spec: ChartSpec): XYProps {
         zorder: 1,
       });
     } else if (s.type === "points") {
+      const marked = s.marker !== undefined;
       series.push({
         label,
         x: pts.map((p) => p[0]),
         y: pts.map((p) => p[1]),
         style: "markers",
-        marker: "o",
-        markerSize: 3,
+        marker: (s.marker ?? "o") as PlotMarker,
+        markerSize: marked ? 5 : 3,
+        ...(s.hollow ? { markerFace: "none", markerEdge: c } : {}),
         color: c,
-        alpha: 0.7,
-        zorder: 2,
+        alpha: marked ? 1 : 0.7,
+        zorder: marked ? 3 : 2,
       });
     } else {
       series.push({

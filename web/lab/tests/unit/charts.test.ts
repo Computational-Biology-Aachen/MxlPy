@@ -4,7 +4,10 @@ import {
   barProps,
   color,
   flatLimits,
+  histogramSeries,
   PALETTE,
+  scatterLevels,
+  SEQUENTIAL,
   traceChart,
   waterfallChart,
   xyProps,
@@ -157,5 +160,125 @@ describe("flatLimits", () => {
     expect(flatLimits([0, 0])).toEqual([-1, 1]);
     expect(flatLimits([-2, Number.NaN, -2])).toEqual([-2.1, -1.9]);
     expect(flatLimits([Number.NaN])).toBeUndefined();
+  });
+});
+
+describe("chart kinds of the MCMC and 2D-profile views", () => {
+  const xy = (series: ChartSpec["series"]): ChartSpec => ({
+    ...base,
+    y: { label: "y", log: false },
+    hlines: [],
+    series,
+  });
+
+  it("colours scatter points by value, one legend entry per level", () => {
+    const levels = scatterLevels({
+      label: "Δ",
+      type: "scatter",
+      x: [0, 1, 2, 3],
+      y: [1, 1, 1, null],
+      value: [0, 5, 10, 3],
+      color: 0,
+      dashed: false,
+    });
+    // the point without y is dropped; lowest and highest value at the ends
+    expect(levels.flatMap((l) => l.x)).toHaveLength(3);
+    expect(levels[0].color).toBe(SEQUENTIAL[0]);
+    expect(levels[0].x).toEqual([0]);
+    expect(levels.at(-1)!.color).toBe(SEQUENTIAL.at(-1));
+    expect(levels.at(-1)!.x).toEqual([2]);
+    expect(levels.every((l) => l.style === "markers")).toBe(true);
+    // equal values: one level
+    const flat = scatterLevels({
+      label: "Δ",
+      type: "scatter",
+      x: [0, 1],
+      y: [1, 2],
+      value: [2, 2],
+      color: 0,
+      dashed: false,
+    });
+    expect(flat).toHaveLength(1);
+    const props = xyProps(
+      xy([
+        {
+          label: "Δ",
+          type: "scatter",
+          x: [0, 1],
+          y: [0, 1],
+          value: [0, 1],
+          color: 0,
+          dashed: false,
+        },
+      ]),
+    );
+    expect(props.series).toHaveLength(2);
+    expect(props.legend).toBe(true);
+  });
+
+  it("draws histograms as filled steps over their bin edges", () => {
+    const hist = histogramSeries({
+      label: "k1",
+      type: "hist",
+      x: [0, 1, 2],
+      y: [0.25, 0.75],
+      color: 0,
+      dashed: false,
+    })!;
+    expect(hist.x).toEqual([0, 1, 1, 2]);
+    expect(hist.y).toEqual([0.25, 0.25, 0.75, 0.75]);
+    expect(hist.fillTo).toEqual([0, 0, 0, 0]);
+    // edges and heights that don't match aren't drawn
+    expect(
+      histogramSeries({
+        label: "k1",
+        type: "hist",
+        x: [0, 1],
+        y: [1, 2],
+        color: 0,
+        dashed: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps the order of paths and draws hollow and custom markers", () => {
+    const props = xyProps(
+      xy([
+        {
+          label: "region",
+          type: "path",
+          x: [0, 1, 1, 0, 0],
+          y: [0, 0, 1, 1, 0],
+          color: 3,
+          dashed: false,
+        },
+        {
+          label: "boundary (open)",
+          type: "points",
+          x: [1],
+          y: [2],
+          marker: "o",
+          hollow: true,
+          color: 3,
+          dashed: false,
+        },
+        {
+          label: "optimum",
+          type: "points",
+          x: [0.5],
+          y: [0.5],
+          marker: "*",
+          color: 0,
+          dashed: false,
+        },
+      ]),
+    );
+    const [outline, open, optimum] = props.series;
+    expect(outline.x).toEqual([0, 1, 1, 0, 0]);
+    expect(outline.style).toBeUndefined();
+    expect(open.markerFace).toBe("none");
+    expect(open.markerEdge).toBe(PALETTE[3]);
+    expect(optimum.marker).toBe("*");
+    expect(optimum.markerFace).toBeUndefined();
   });
 });

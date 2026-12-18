@@ -67,11 +67,21 @@ export interface Axis {
 
 export interface Series {
   label: string;
-  type: "points" | "line" | "band" | "bar";
+  /**
+   * `scatter`: points coloured by `value`; `hist`: `x` are the bin edges
+   * (one more than `y`); `path`: a line in the given order (segments,
+   * outlines).
+   */
+  type: "points" | "line" | "band" | "bar" | "scatter" | "hist" | "path";
   x: (number | string | null)[];
   y: (number | null)[];
   lower?: (number | null)[];
   upper?: (number | null)[];
+  value?: (number | null)[];
+  /** matplotlib marker code of points, `o` by default */
+  marker?: string;
+  /** Unfilled markers (e.g. open boundary points) */
+  hollow?: boolean;
   color: number;
   dashed: boolean;
 }
@@ -79,11 +89,14 @@ export interface Series {
 export interface ChartSpec {
   id: string;
   title: string;
-  kind: "xy" | "category";
+  /** `grid`: a matrix of charts in `cells` (e.g. a corner plot) */
+  kind: "xy" | "category" | "grid";
   x: Axis;
   y: Axis;
   series: Series[];
   hlines: { y: number; label: string }[];
+  note?: string;
+  cells?: (ChartSpec | null)[][];
 }
 
 export interface TableSpec {
@@ -91,6 +104,8 @@ export interface TableSpec {
   title: string;
   columns: string[];
   rows: unknown[][];
+  /** Cells that need attention, as [row, column] */
+  flagged?: [number, number][];
 }
 
 export interface Option {

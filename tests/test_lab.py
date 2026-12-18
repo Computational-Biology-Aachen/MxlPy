@@ -13,7 +13,9 @@ import pytest
 
 from mxlpy import KineticModelBuilder, Simulator, fit, fns, lab
 from mxlpy.fit import diagnostics
-from mxlpy.lab._core import goodness_of_fit
+from mxlpy.identify import ProfileLikelihood2D
+from mxlpy.lab import views
+from mxlpy.lab._core import StepResult, goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
 
@@ -807,3 +809,150 @@ def test_estimates_replaced_in_one_data_set_have_to_be_asked_for(
     assert _candidates(current, current.estimates) == ["k1"]
     # The fit's own check accepts them
     assert run.step2_fit().passed
+
+
+###############################################################################
+# Views of posteriors and 2D profiles
+###############################################################################
+
+
+def _posterior(n_parameters: int, n_draws: int = 1200) -> fit.McmcResult:
+    rng = np.random.default_rng(0)
+    chains = np.exp(rng.normal(0, 0.3, (4, n_draws, n_parameters)))
+    # one chain stuck elsewhere: R-hat of p0 flagged
+    chains[0, :, 0] += 5
+    return fit.McmcResult(
+        parameter_names=[f"p{i}" for i in range(n_parameters)],
+        chains=chains,
+        log_posterior=np.zeros((4, n_draws)),
+        acceptance_rates=np.array([0.3, 0.25, 0.4, 0.2]),
+        log_likelihood=np.zeros((4, n_draws, 1)),
+        data_set_names=["data"],
+    )
+
+
+@pytest.mark.timeout(60)
+def test_mcmc_view_schema_and_caps() -> None:
+    res = _posterior(8)
+    result = StepResult("uncertainty", artifacts={"mcmc": res})
+    charts, tables = views.mcmc(result)
+    by_id = {c["id"]: c for c in charts}
+    for name in res.parameter_names:
+        trace = by_id[f"mcmc/trace/{name}"]
+        assert len(trace["series"]) == 4  # every chain
+        assert all(len(s["x"]) <= 500 for s in trace["series"])
+        assert trace["series"][0]["x"][-1] == 1199  # the last draw is kept
+        hist = by_id[f"mcmc/marginal/{name}"]["series"][0]
+        assert hist["type"] == "hist"
+        assert len(hist["x"]) == len(hist["y"]) + 1
+    corner = by_id["mcmc/corner"]
+    assert corner["kind"] == "grid"
+    assert corner["note"] == "showing 6 of 8 parameters"
+    cells = corner["cells"]
+    assert len(cells) == 6
+    assert all(len(row) == 6 for row in cells)
+    assert cells[0][1] is None  # upper triangle empty
+    assert cells[2][2]["series"][0]["type"] == "hist"
+    scatter = cells[3][1]["series"][0]
+    assert scatter["type"] == "points"
+    assert len(scatter["x"]) <= 1000
+    assert cells[3][1]["x"]["label"] == "p1"
+    assert cells[3][1]["y"]["label"] == "p3"
+    diagnostics_table, acceptance = tables
+    assert diagnostics_table["columns"] == ["parameter", "R-hat", "bulk ESS"]
+    assert [0, 1] in diagnostics_table["flagged"]
+    assert not any(cell == [1, 1] for cell in diagnostics_table["flagged"])
+    assert [row[1] for row in acceptance["rows"]] == [0.3, 0.25, 0.4, 0.2]
+    # no raw chain: at most the thinned draws
+    n_values = sum(len(s["y"]) for c in charts for s in c["series"])
+    n_values += sum(
+        len(s["y"])
+        for row in cells
+        for cell in row
+        if cell is not None
+        for s in cell["series"]
+    )
+    assert n_values < res.chains.size
+    json.dumps(to_json(charts), allow_nan=False)
+
+    # chosen parameters, in order, without a note; unknown names are ignored
+    charts, _ = views.mcmc(result, parameters=["p7", "p2", "nope"])
+    corner = next(c for c in charts if c["id"] == "mcmc/corner")
+    assert "note" not in corner
+    assert [row[i]["title"] for i, row in enumerate(corner["cells"])] == ["p7", "p2"]
+
+
+def _profile_2d(statuses: list[tuple[str, str]]) -> ProfileLikelihood2D:
+    """Profile of delta = (a - 1)² + b² on slices at a = 0, 0.5, ..., 2."""
+    xs = np.linspace(0, 2, len(statuses))
+    rows, slices = [], []
+    for i, (x, (lower, upper)) in enumerate(zip(xs, statuses, strict=True)):
+        rows.extend(
+            {"x": x, "y": y, "delta": (x - 1) ** 2 + y**2, "slice": i}
+            for y in np.linspace(-2.5, 2.5, 11)
+        )
+        slices.append(
+            {
+                "x": x,
+                "delta": (x - 1) ** 2,
+                "lower_status": lower,
+                "upper_status": upper,
+            }
+        )
+    points = pd.DataFrame(rows)
+    return ProfileLikelihood2D(
+        x="a",
+        y="b",
+        method="slices",
+        optimum={"a": 1.0, "b": 0.0},
+        objective=0.0,
+        threshold=3.0,
+        alpha=0.95,
+        log_x=False,
+        log_y=False,
+        points=points,
+        parameters=pd.DataFrame(index=points.index),
+        slices=pd.DataFrame(slices),
+        n_repaired=0,
+    )
+
+
+def test_profile_2d_view_closed_region_has_an_outline() -> None:
+    chart = views.profile_likelihood_2d(
+        _profile_2d([("threshold", "threshold")] * 5), x_bounds=(-1.0, None)
+    )
+    by_label: dict[str, list[dict[str, Any]]] = {}
+    for s in chart["series"]:
+        by_label.setdefault(s["label"], []).append(s)
+    assert by_label["Δ objective"][0]["type"] == "scatter"
+    assert len(by_label["Δ objective"][0]["value"]) == 55
+    assert len(by_label["slices"]) == 5
+    assert len(by_label["boundary"][0]["x"]) == 10
+    assert "boundary (open)" not in by_label
+    (outline,) = by_label["region"]
+    assert outline["type"] == "path"
+    assert (outline["x"][0], outline["y"][0]) == (outline["x"][-1], outline["y"][-1])
+    assert len(outline["x"]) == 11
+    assert by_label["optimum"][0]["x"] == [1.0]
+    assert "note" not in chart
+
+
+def test_profile_2d_view_region_on_a_bound_is_open() -> None:
+    # b stopped at its bound above every slice
+    chart = views.profile_likelihood_2d(
+        _profile_2d([("threshold", "bound")] * 5), x_bounds=(None, None)
+    )
+    labels = [s["label"] for s in chart["series"]]
+    assert "region" not in labels
+    (open_points,) = [s for s in chart["series"] if s["label"] == "boundary (open)"]
+    assert open_points["hollow"] is True
+    assert open_points["y"] == [2.5] * 5  # the last point of each slice
+    assert "not closed" in chart["note"]
+    # the outermost slice on the bound of a: open as well
+    chart = views.profile_likelihood_2d(
+        _profile_2d([("threshold", "threshold")] * 5), x_bounds=(0.0, None)
+    )
+    labels = [s["label"] for s in chart["series"]]
+    assert "region" not in labels
+    (open_points,) = [s for s in chart["series"] if s["label"] == "boundary (open)"]
+    assert open_points["x"] == [0.0, 0.0]
