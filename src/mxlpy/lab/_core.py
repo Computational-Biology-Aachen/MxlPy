@@ -4,8 +4,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
+import threading
+import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -22,11 +25,12 @@ from mxlpy.fit.callbacks import JsonlCallback
 from mxlpy.fit.diagnostics import GoodnessOfFit, chi2_test
 from mxlpy.fit.losses import NoiseLike, as_noise
 from mxlpy.fit.residuals import predicted
+from mxlpy.parallel import CancelToken, _active_token
 from mxlpy.simulation import _align_time, _simulation_times
 from mxlpy.simulator import Simulator
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from mxlpy.analysis import Scenario
     from mxlpy.fit._gradient import Transform
@@ -44,8 +48,11 @@ __all__ = [
     "StepName",
     "StepResult",
     "TITLES",
+    "pair_label",
     "parse_duration",
+    "parse_pair",
     "step_status",
+    "time_limit",
 ]
 
 
@@ -151,6 +158,7 @@ _STEP_SETTINGS: dict[str, tuple[str, ...]] = {
         "prediction_times",
         "mcmc",
         "mcmc_samples",
+        "timeout",
         "seed",
     ),
 }
@@ -216,6 +224,10 @@ class LabConfig:
         Whether step 5 samples the posterior (all data sets)
     mcmc_samples
         Posterior samples per chain
+    timeout
+        Seconds the optional analyses of a step may take: the posterior
+        predictive simulations of step 5 and each requested 2D profile of
+        step 4; None for no limit
     seed
         Seed of all random numbers
     parallel
@@ -248,6 +260,7 @@ class LabConfig:
     prediction_times: int = 20
     mcmc: bool = False
     mcmc_samples: int = 1000
+    timeout: float | None = 600.0
     seed: int = 0
     parallel: bool = True
     max_workers: int | None = None
@@ -583,12 +596,16 @@ class LabState:
 
 
 def simulate_conditions(
-    current: Current, values: Mapping[str, float] | None = None
+    current: Current,
+    values: Mapping[str, float] | None = None,
+    *,
+    times: Mapping[str, Any] | None = None,
 ) -> dict[str, pd.DataFrame | None]:
     """Model outputs at the data time points per data set, None if a simulation fails.
 
     `values` are estimates (default: the current ones). Condition-specific
-    (`local`) names are resolved per data set.
+    (`local`) names are resolved per data set. `times` replaces the data
+    time points of data sets (not of scenarios, which record only theirs).
     """
     values = dict(current.estimates if values is None else values)
     values |= current.fixed
@@ -601,19 +618,24 @@ def simulate_conditions(
                 name, model, cond.scenario, data, current.runner
             )
             continue
-        times = np.unique(np.asarray(data.index, dtype=float))
+        at = np.unique(
+            np.asarray(
+                data.index if times is None or name not in times else times[name],
+                dtype=float,
+            )
+        )
         integrator = getattr(current.runner, "integrator", None)
         sim = Simulator(model, integrator=integrator)
         if cond.protocol is not None:
-            sim.simulate_protocol_time_course(cond.protocol, times)
+            sim.simulate_protocol_time_course(cond.protocol, at)
         else:
-            sim.simulate_time_course(times)
+            sim.simulate_time_course(at)
         res = sim.get_result().value
         if isinstance(res, Exception):
             out[name] = None
             continue
         combined = predicted(res, list(data.columns))
-        out[name] = combined.reindex(times).loc[:, list(data.columns)]
+        out[name] = combined.reindex(at).loc[:, list(data.columns)]
     return out
 
 
@@ -760,6 +782,66 @@ def start_values(
             start[k] = float(v)
         starts.append(start)
     return starts
+
+
+_PAIR = " vs "
+
+
+def pair_label(x: str, y: str) -> str:
+    """Label of a parameter pair, e.g. of a 2D profile (`k1 vs k2`)."""
+    return f"{x}{_PAIR}{y}"
+
+
+def parse_pair(label: str) -> tuple[str, str]:
+    """The parameters of a `pair_label`."""
+    x, sep, y = label.partition(_PAIR)
+    if not sep or not x or not y:
+        msg = f"Not a parameter pair: {label!r}, use e.g. {pair_label('k1', 'k2')!r}"
+        raise ValueError(msg)
+    return x, y
+
+
+@contextlib.contextmanager
+def time_limit(seconds: float | None) -> Iterator[Callable[[], bool]]:
+    """Stop the fits and parallel work inside after `seconds` with `Cancelled`.
+
+    Yields `expired()`, whether the limit (not a cancellation of the
+    enclosing `CancelToken`, which still stops the work) raised it::
+
+        try:
+            with time_limit(60) as expired:
+                ...
+        except Cancelled:
+            if not expired():
+                raise
+    """
+    expired = threading.Event()
+    if seconds is None:
+        yield expired.is_set
+        return
+    outer = _active_token()
+    inner = CancelToken()
+    done = threading.Event()
+    end = time.monotonic() + seconds
+
+    def watch() -> None:
+        while not done.wait(0.1):
+            if outer is not None and outer.cancelled:
+                inner.cancel()
+                return
+            if time.monotonic() >= end:
+                expired.set()
+                inner.cancel()
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        with inner:
+            yield expired.is_set
+    finally:
+        done.set()
+        watcher.join()
 
 
 def safe_name(text: str) -> str:

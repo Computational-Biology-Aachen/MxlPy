@@ -17,6 +17,7 @@ from mxlpy.identify import ProfileLikelihood2D
 from mxlpy.lab import views
 from mxlpy.lab._core import StepResult, goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
+from mxlpy.lab.steps.uncertainty import _predictive
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
 
 T = np.linspace(0.25, 8, 20)
@@ -956,3 +957,64 @@ def test_profile_2d_view_region_on_a_bound_is_open() -> None:
     assert "region" not in labels
     (open_points,) = [s for s in chart["series"] if s["label"] == "boundary (open)"]
     assert open_points["x"] == [0.0, 0.0]
+
+
+@pytest.mark.timeout(300)
+def test_uncertainty_samples_posterior_predictive(tmp_path: Path) -> None:
+    run = lab.FittingLab(
+        _decay(),
+        _data(_decay(), 6),
+        tmp_path / "run",
+        **{**FAST, "mcmc": True, "mcmc_samples": 60},
+    )
+    result = run.step5_uncertainty()
+    s = result.summary["mcmc"]
+    assert (
+        set(s["r_hat"])
+        == set(s["ess_bulk"])
+        == set(result.artifacts["mcmc"].parameter_names)
+    )
+    assert len(s["acceptance"]) == s["n_chains"]
+    assert s["predictive"]
+    for band in s["predictive"].values():
+        assert band["n_draws"] <= 100
+        assert len(band["time"]) == FAST["prediction_times"]
+        assert np.all(band["lower"] <= band["median"] + 1e-12)
+        assert np.all(band["median"] <= band["upper"] + 1e-12)
+    assert result.proposal["corner"] == []
+    view = views.step_view(run, "uncertainty")
+    ids = {c["id"] for c in view["charts"]}
+    assert {"mcmc/corner", "mcmc/trace/k1"} <= ids
+    assert any(i.startswith("mcmc/predictive/") for i in ids)
+    assert "mcmc/diagnostics" in {t["id"] for t in view["tables"]}
+
+    # without time left no draw is simulated
+    again = lab.FittingLab.resume(tmp_path / "run")
+    again.config.timeout = 0.0
+    current = again._state().current("uncertainty")
+    times = next(iter(s["predictive"].values()))["time"]
+    out, n, planned = _predictive(
+        current, result.artifacts["mcmc"], {"data": np.asarray(times)}, again.config
+    )
+    assert (n, planned, out) == (0, 100, {})
+
+
+@pytest.mark.timeout(300)
+def test_profiles_2d_on_request(tmp_path: Path) -> None:
+    run = lab.FittingLab(_decay(), _data(_decay(), 6), tmp_path / "run", **FAST)
+    ident = run.step4_identifiability()
+    assert ident.proposal["profiles_2d"] == []
+    assert ident.options["profiles_2d"].choices == ("k1 vs k2",)
+    assert "profiles_2d" not in ident.artifacts
+    run.decide("identifiability", profiles_2d=["k1 vs k2"])
+    run.step5_uncertainty()
+    ident = run["identifiability"]
+    entry = ident.artifacts["profiles_2d"]["k1 vs k2"]
+    assert entry["profile"].method == "slices"
+    assert "k1 vs k2" in ident.summary["profiles_2d"]
+    # saved with the result: a resumed run has it without recomputing
+    resumed = lab.FittingLab.resume(tmp_path / "run")
+    assert "k1 vs k2" in resumed["identifiability"].artifacts["profiles_2d"]
+    view = views.step_view(resumed, "identifiability")
+    (chart,) = [c for c in view["charts"] if c["id"] == "profile_2d/k1 vs k2"]
+    assert {s["label"] for s in chart["series"]} >= {"Δ objective", "optimum"}

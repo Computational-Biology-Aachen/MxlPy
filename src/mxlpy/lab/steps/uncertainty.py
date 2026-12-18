@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -12,14 +13,21 @@ import pandas as pd
 
 from mxlpy import fit, identify
 from mxlpy.distributions import LogUniform, Uniform
-from mxlpy.lab._core import Current, LabState, StepResult
+from mxlpy.lab._core import Current, LabState, Option, StepResult, simulate_conditions
+from mxlpy.parallel import _check_cancelled
 
 if TYPE_CHECKING:
     from mxlpy.distributions import Prior
+    from mxlpy.lab._core import LabConfig
 
 __all__ = ["apply", "run"]
 
 _LOGGER = logging.getLogger(__name__)
+
+# Posterior draws simulated for the posterior predictive band
+_PREDICTIVE_DRAWS = 100
+# Quantiles of the posterior predictive band
+_PREDICTIVE_QUANTILES = (0.05, 0.5, 0.95)
 
 
 def _prediction(current: Current, condition: str, target: str) -> identify.Prediction:
@@ -47,6 +55,57 @@ def _priors(current: Current) -> dict[str, Prior]:
     return out
 
 
+def _predictive(
+    current: Current,
+    res: fit.McmcResult,
+    grids: dict[str, np.ndarray],
+    config: LabConfig,
+) -> tuple[dict[str, Any], int, int]:
+    """5 %, 50 % and 95 % quantiles of the outputs of seeded posterior draws.
+
+    Simulates up to 100 draws (without replacement, seeded by
+    `config.seed`) on the bands' time grids until `config.timeout`.
+    Returns the quantiles per `data set/column`, the number of simulated
+    and of planned draws.
+    """
+    names = list(res.parameter_names)
+    flat = np.asarray(res.chains, dtype=float).reshape(-1, len(names))
+    rng = np.random.default_rng(config.seed)
+    picked = rng.choice(
+        len(flat), size=min(_PREDICTIVE_DRAWS, len(flat)), replace=False
+    )
+    end = None if config.timeout is None else time.monotonic() + config.timeout
+    outputs: dict[str, list[pd.DataFrame]] = {}
+    n = 0
+    for k in picked:
+        if end is not None and time.monotonic() >= end:
+            break
+        _check_cancelled()
+        values = dict(current.estimates) | dict(zip(names, flat[k], strict=True))
+        try:
+            sims = simulate_conditions(current, values, times=grids)
+        except Exception:
+            _LOGGER.debug("A posterior draw failed to simulate", exc_info=True)
+            continue
+        n += 1
+        for name, df in sims.items():
+            if df is not None:
+                outputs.setdefault(name, []).append(df)
+    out: dict[str, Any] = {}
+    for name, frames in outputs.items():
+        stack = np.stack([f.to_numpy(dtype=float) for f in frames])
+        lower, median, upper = np.nanquantile(stack, _PREDICTIVE_QUANTILES, axis=0)
+        for j, col in enumerate(frames[0].columns):
+            out[f"{name}/{col}"] = {
+                "time": np.asarray(frames[0].index, dtype=float),
+                "lower": lower[:, j],
+                "median": median[:, j],
+                "upper": upper[:, j],
+                "n_draws": len(frames),
+            }
+    return out, n, len(picked)
+
+
 def run(state: LabState) -> StepResult:
     """Prediction bands per data set and observable."""
     config = state.config
@@ -55,10 +114,12 @@ def run(state: LabState) -> StepResult:
     messages: list[str] = []
     bands: dict[str, dict[str, identify.PredictionBand]] = {}
     summary_bands: dict[str, Any] = {}
+    grids: dict[str, np.ndarray] = {}
     for name, cond in current.conditions.items():
         data = cast(pd.DataFrame, cond.data)
         times = np.unique(np.asarray(data.index, dtype=float))
         grid = np.linspace(times.min(), times.max(), config.prediction_times)
+        grids[name] = grid
         bands[name] = {}
         for col in data.columns:
             try:
@@ -96,6 +157,8 @@ def run(state: LabState) -> StepResult:
         "bands": summary_bands,
     }
     artifacts: dict[str, Any] = {"bands": bands}
+    proposal: dict[str, Any] = {}
+    options: dict[str, Option] = {}
 
     if config.mcmc:
         res = fit.mcmc(
@@ -114,13 +177,33 @@ def run(state: LabState) -> StepResult:
             messages.append(f"MCMC failed: {res}")
         else:
             artifacts["mcmc"] = res
-            summary["mcmc"] = {"summary": str(res)}
+            predictive, n, planned = _predictive(current, res, grids, config)
+            summary["mcmc"] = {
+                "n_chains": int(res.chains.shape[0]),
+                "n_samples": int(res.chains.shape[1]),
+                "r_hat": res.r_hat().to_dict(),
+                "ess_bulk": res.ess().to_dict(),
+                "acceptance": [float(a) for a in res.acceptance_rates],
+                "predictive": predictive,
+            }
             messages.append("Posterior sampled with MCMC")
+            if n < planned:
+                messages.append(
+                    f"Posterior predictive band from {n} of {planned} draws "
+                    "(time limit or failed simulations)"
+                )
+            proposal["corner"] = []
+            options["corner"] = Option(
+                "subset",
+                tuple(res.parameter_names),
+                "Parameters of the posterior's corner plot (default: the first six)",
+            )
     return StepResult(
         step="uncertainty",
         passed=None,
         summary=summary,
-        proposal={},
+        proposal=proposal,
+        options=options,
         messages=messages,
         artifacts=artifacts,
     )

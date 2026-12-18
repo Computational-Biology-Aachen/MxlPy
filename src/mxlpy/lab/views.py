@@ -447,6 +447,8 @@ def _identifiability(result: StepResult) -> tuple[list, list]:
                 )
             )
     for label, entry in result.artifacts.get("profiles_2d", {}).items():
+        if entry is None:
+            continue
         charts.append(
             profile_likelihood_2d(
                 entry["profile"],
