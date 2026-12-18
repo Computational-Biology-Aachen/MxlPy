@@ -123,6 +123,8 @@ class _Entry:
     # The output names, for the compiled simulation outputs
     names: list[str] = field(default_factory=list)
     _compiled: _Compiled | None = None
+    # Its `_SHARED` key, refreshed by `_CACHE` hits
+    shared: Hashable | None = None
 
     @property
     def compiled(self) -> _Compiled:
@@ -212,6 +214,27 @@ def _shared_hit(
     return entry
 
 
+def _cache_hit(key: Hashable) -> _Cached:
+    """A `_CACHE` entry, keeping its shared code from being evicted as unused.
+
+    Code already evicted from `_SHARED` isn't shared again, which would
+    restart reused pools.
+    """
+    with _LOCK:
+        _CACHE.move_to_end(key)
+        entry = _CACHE[key]
+        if entry is not None and entry.shared is not None and entry.shared in _SHARED:
+            _SHARED.move_to_end(entry.shared)
+        return entry
+
+
+def _cache(key: Hashable, entry: _Cached, shared: Hashable | None) -> None:
+    """Store `entry` in `_CACHE`, with its `_SHARED` key."""
+    if entry is not None and shared is not None:
+        entry.shared = shared
+    _store(_CACHE, key, entry)
+
+
 def _export() -> (
     list[tuple[Hashable, tuple[str, bytes, list[str], list[str]] | None]] | None
 ):
@@ -291,7 +314,7 @@ def _compile(model: Any, backend: str, t: float, y0: Array) -> _Entry:
     key = (backend, fingerprint(model))
     with _LOCK:
         if (hit := _CACHE.get(key)) is not None:
-            _CACHE.move_to_end(key)
+            _cache_hit(key)
             return hit
         shared = None if (c := content_key(model)) is None else ("rhs", backend, c)
         entry = _shared_hit(
@@ -305,7 +328,7 @@ def _compile(model: Any, backend: str, t: float, y0: Array) -> _Entry:
             entry = _Entry(backend, compiled.blob, low.par_names, _compiled=compiled)
             if shared is not None:
                 _share(shared, entry)
-        _store(_CACHE, key, entry)
+        _cache(key, entry, shared)
         return entry
 
 
@@ -474,8 +497,7 @@ def _compile_jacobian(
 
     key = ("jac", backend, fingerprint(model))
     if key in _CACHE:
-        _CACHE.move_to_end(key)
-        return _CACHE[key]
+        return _cache_hit(key)
     shared = None if (c := content_key(model)) is None else ("jac", backend, c)
 
     def check(entry: _Entry) -> None:
@@ -498,7 +520,7 @@ def _compile_jacobian(
         _LOGGER.debug("Native uses finite-difference Jacobians: %s", e)
         if shared is not None:
             _share(shared, None)
-    _store(_CACHE, key, entry)
+    _cache(key, entry, shared)
     return entry
 
 
@@ -541,8 +563,7 @@ def _compile_outputs(
     """Compile every reportable value of a model, or return None if that's not possible."""
     key = ("outputs", backend, fingerprint(model))
     if key in _CACHE:
-        _CACHE.move_to_end(key)
-        return _CACHE[key]
+        return _cache_hit(key)
     shared = None if (c := content_key(model)) is None else ("outputs", backend, c)
     names: list[str] = []
 
@@ -568,7 +589,7 @@ def _compile_outputs(
         _LOGGER.debug("Native falls back to Python for simulation outputs: %s", e)
         if shared is not None:
             _share(shared, None)
-    _store(_CACHE, key, entry)
+    _cache(key, entry, shared)
     return entry
 
 

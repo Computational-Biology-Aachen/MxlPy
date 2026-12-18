@@ -1012,6 +1012,30 @@ def test_shared_code_is_bounded_in_bytes(monkeypatch: pytest.MonkeyPatch) -> Non
         assert list(int_native._SHARED) == ["d"]
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_cache_hits_keep_shared_code(
+    backend: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("_CACHE", "_SHARED"):
+        monkeypatch.setattr(int_native, name, type(getattr(int_native, name))())
+    model = chain()
+    y0 = np.array([5.0, 0.0])
+    first = int_native._compile(model, backend, 0.0, y0)
+    key = ("rhs", backend, content_key(model))
+    with int_native._LOCK:
+        int_native._share("newer", _blob_entry(1))
+        version = int_native._version()
+    assert list(int_native._SHARED)[-1] == "newer"
+    assert int_native._compile(model, backend, 0.0, y0) is first
+    assert list(int_native._SHARED)[-1] == key
+    # Evicted code isn't shared again, which would restart pools
+    with int_native._LOCK:
+        del int_native._SHARED[key]
+    assert int_native._compile(model, backend, 0.0, y0) is first
+    assert key not in int_native._SHARED
+    assert int_native._version() == version
+
+
 def _shared_keys(model: Model) -> tuple[set, str | None]:
     from mxlpy.integrators import int_native
 
