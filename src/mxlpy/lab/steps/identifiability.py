@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import time
 import warnings
 from copy import deepcopy
 from dataclasses import replace
@@ -25,11 +26,16 @@ from mxlpy.lab._core import (
 from mxlpy.parallel import Cancelled
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
 
     from mxlpy.lab._core import LabConfig
 
-__all__ = ["apply", "run"]
+__all__ = ["ON_REQUEST", "apply", "extend", "pending", "run"]
+
+# Gate options computed on request (`extend`): they change no later step
+ON_REQUEST = ("profiles_2d",)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -202,47 +208,85 @@ def _profile_2d(
             return None
 
 
-def _profiles_2d(
-    current: Current, result: StepResult, pairs: list[str], state: LabState
-) -> None:
-    """2D profiles (slices) of the requested pairs, each under `config.timeout`.
+def pending(
+    result: StepResult, decision: dict[str, Any], config: LabConfig
+) -> list[str]:
+    """Requested 2D profiles not computed yet.
 
-    Cached in the step's result (`artifacts["profiles_2d"]`, None for a
-    failed one), which is saved again, as every later step replays the gates.
+    A pair stopped at the time limit counts as computed only under the same
+    `config.timeout`.
+    """
+    cache = result.artifacts.get("profiles_2d", {})
+    return [
+        label
+        for label in dict.fromkeys(decision.get("profiles_2d") or [])
+        if label not in cache
+        or (
+            cache[label] is not None
+            and cache[label]["profile"] is None
+            and cache[label]["timeout"] != config.timeout
+        )
+    ]
+
+
+def extend(
+    result: StepResult,
+    decision: dict[str, Any],
+    state: LabState,
+    save: Callable[[StepResult], None],
+) -> None:
+    """Compute the requested 2D profiles (slices), each under `config.timeout`.
+
+    Cached in the step's result (`artifacts["profiles_2d"]`: None for a
+    failed one, `{"profile": None, "timeout": ...}` for one stopped at the
+    time limit), which `save` gets after every pair as a new result, so
+    readers of the old one never see it change.
     """
     config = state.config
-    cache = result.artifacts.setdefault("profiles_2d", {})
-    todo = [p for p in dict.fromkeys(pairs) if p not in cache]
-    if not todo:
-        return
-    summary = result.summary.setdefault("profiles_2d", {})
+    current = state.current("identifiability")
     callback = state.callback("identifiability")
-    for label in todo:
+    for label in pending(result, decision, config):
+        t0 = time.perf_counter()
         x, y = parse_pair(label)
-        if x not in current.estimates or y not in current.estimates:
-            cache[label] = None
-            continue
-        try:
-            profile = _profile_2d(current, config, callback, x, y)
-        except Exception as e:  # noqa: BLE001
-            cache[label] = None
-            result.messages.append(f"2D profile {label} failed: {e}")
-            continue
-        if profile is None:
-            cache[label] = None
-            result.messages.append(
-                f"2D profile {label}: stopped at the time limit ({config.timeout:.0f} s)"
-            )
-            continue
-        x_bounds = _range(
-            profile.optimum[x], current.bounds(config).get(x), log=profile.log_x
+        entry: dict[str, Any] | None = None
+        summary: dict[str, Any] | None = None
+        message: str | None = None
+        if x in current.estimates and y in current.estimates:
+            try:
+                profile = _profile_2d(current, config, callback, x, y)
+            except Exception as e:  # noqa: BLE001
+                message = f"2D profile {label} failed: {e}"
+            else:
+                if profile is None:
+                    entry = {"profile": None, "timeout": config.timeout}
+                    message = (
+                        f"2D profile {label}: stopped at the time limit "
+                        f"({config.timeout:.0f} s)"
+                    )
+                else:
+                    x_bounds = _range(
+                        profile.optimum[x],
+                        current.bounds(config).get(x),
+                        log=profile.log_x,
+                    )
+                    entry = {"profile": profile, "x_bounds": x_bounds}
+                    summary = {
+                        "region": profile.region(),
+                        "n_points": len(profile.points),
+                    }
+                    message = f"2D profile {label}: {len(profile.points)} points"
+        summaries = dict(result.summary.get("profiles_2d", {}))
+        if summary is not None:
+            summaries[label] = summary
+        result = replace(
+            result,
+            artifacts=result.artifacts
+            | {"profiles_2d": result.artifacts.get("profiles_2d", {}) | {label: entry}},
+            summary=result.summary | {"profiles_2d": summaries},
+            messages=[*result.messages, *([message] if message else [])],
+            duration=result.duration + time.perf_counter() - t0,
         )
-        cache[label] = {"profile": profile, "x_bounds": x_bounds}
-        summary[label] = {"region": profile.region(), "n_points": len(profile.points)}
-        result.messages.append(f"2D profile {label}: {len(profile.points)} points")
-    directory = state.store.step_dir("identifiability")
-    state.store.write_pickle(directory / "result.pkl", result)
-    state.store.write_json(directory / "result.json", result.to_dict())
+        save(result)
 
 
 def apply(
@@ -251,10 +295,8 @@ def apply(
     decision: dict[str, Any],
     state: LabState,
 ) -> Current:
-    """Compute requested 2D profiles; fix the decided estimates, and refit the others."""
+    """Fix the decided estimates, and refit the others."""
     assert current is not None  # noqa: S101
-    if pairs := list(decision.get("profiles_2d") or []):
-        _profiles_2d(current, result, pairs, state)
     fix = [k for k in decision.get("fix", []) if k in current.estimates]
     if not fix:
         return current

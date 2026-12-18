@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy.fit._mcmc import _ESS_MIN, _R_HAT_MAX
 from mxlpy.lab._core import STEPS, TITLES, Current, simulate_conditions, step_status
 from mxlpy.lab.store import to_json
 
@@ -52,8 +53,6 @@ if TYPE_CHECKING:
     from mxlpy.lab._lab import FittingLab
 
 __all__ = [
-    "ESS_MIN",
-    "R_HAT_MAX",
     "Progress",
     "StepProgress",
     "fit_charts",
@@ -73,9 +72,6 @@ _MAX_CORNER_DRAWS = 1000
 _CORNER_DEFAULT = 6
 # Bins of MCMC marginal histograms
 _BINS = 30
-# Convergence flags of MCMC diagnostics (Vehtari et al. 2021)
-R_HAT_MAX = 1.01
-ESS_MIN = 400
 
 
 ###############################################################################
@@ -446,8 +442,8 @@ def _identifiability(result: StepResult) -> tuple[list, list]:
                     hlines=[{"y": float(profile.threshold), "label": "threshold"}],
                 )
             )
-    for label, entry in result.artifacts.get("profiles_2d", {}).items():
-        if entry is None:
+    for label, entry in dict(result.artifacts.get("profiles_2d", {})).items():
+        if entry is None or entry["profile"] is None:
             continue
         charts.append(
             profile_likelihood_2d(
@@ -652,14 +648,14 @@ def mcmc(
     flagged = []
     for i, k in enumerate(names):
         rh, n_eff = r_hat.get(k), ess.get(k)
-        if rh is None or not math.isfinite(rh) or rh >= R_HAT_MAX:
+        if rh is None or not math.isfinite(rh) or rh >= _R_HAT_MAX:
             flagged.append((i, 1))
-        if n_eff is None or not math.isfinite(n_eff) or n_eff < ESS_MIN:
+        if n_eff is None or not math.isfinite(n_eff) or n_eff < _ESS_MIN:
             flagged.append((i, 2))
     tables = [
         table(
             "mcmc/diagnostics",
-            "Convergence (flagged: R-hat ≥ 1.01, bulk ESS < 400)",
+            f"Convergence (flagged: R-hat ≥ {_R_HAT_MAX}, bulk ESS < {_ESS_MIN})",
             pd.DataFrame(diagnostics, index=pd.Index(names, name="parameter")),
             flagged=flagged,
         ),
@@ -698,7 +694,8 @@ def profile_likelihood_2d(
     bound or before the threshold: the region is open there), a segment per
     slice and the optimum. A closed outline is drawn only when the region is
     verifiably closed: every slice crossed the threshold on both sides, and
-    the outermost slices aren't on a bound of `x`.
+    the profile of `x` crossed it beyond the outermost slices (its
+    `x_status`; unknown counts as open), which aren't on a bound of `x`.
 
     Parameters
     ----------
@@ -733,14 +730,24 @@ def profile_likelihood_2d(
     closed = len(region) >= 2  # noqa: PLR2004
     ends = region.to_dict("index")
     slices = profile.slices
+    # The outermost slices close the region in x only where the profile of x
+    # crossed the threshold beyond them
+    x_lower, x_upper = profile.x_status or ("unknown", "unknown")
+    xs = slices["x"].to_numpy(dtype=float) if not slices.empty else np.array([])
+    x_min = float(xs.min()) if xs.size else math.nan
+    x_max = float(xs.max()) if xs.size else math.nan
     for i, info in zip(slices.index, slices.to_dict("records"), strict=True):
         xv = float(info["x"])
         ys = points.loc[points["slice"] == i, "y"].to_numpy(dtype=float)
         if xv not in ends or ys.size == 0:
             closed = False
             continue
-        # An x slice on a bound of x leaves the region open towards it
-        x_open = _on_bound(xv, lower_bound) or _on_bound(xv, upper_bound)
+        x_open = (
+            _on_bound(xv, lower_bound)
+            or _on_bound(xv, upper_bound)
+            or (xv == x_min and x_lower != "threshold")
+            or (xv == x_max and x_upper != "threshold")
+        )
         segment = []
         for side, status in (("lower", "lower_status"), ("upper", "upper_status")):
             bound = float(ends[xv][side])

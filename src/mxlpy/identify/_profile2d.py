@@ -95,6 +95,10 @@ class ProfileLikelihood2D:
         rows)
     n_repaired
         Number of points improved by refitting from a neighbour
+    x_status
+        Why the profile of `x` that places the slices stopped below / above
+        the optimum (`threshold`, `bound`, `max_steps`, `failed`), None if
+        unknown
 
     """
 
@@ -111,6 +115,7 @@ class ProfileLikelihood2D:
     parameters: pd.DataFrame
     slices: pd.DataFrame
     n_repaired: int
+    x_status: tuple[str, str] | None = None
 
     @property
     def y_name(self) -> str:
@@ -833,4 +838,5 @@ def profile_likelihood_2d(
             parameters=pd.DataFrame([r["pars"] for r in rows], columns=list(optimum)),
             slices=pd.DataFrame(slice_rows),
             n_repaired=n_repaired,
+            x_status=(profiles[(x, -1)][1], profiles[(x, 1)][1]),
         )

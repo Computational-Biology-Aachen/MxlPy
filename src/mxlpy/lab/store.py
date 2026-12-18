@@ -127,13 +127,17 @@ class RunStore:
 
     # JSON ####################################################################
 
-    def write_json(self, path: Path, data: Any) -> None:
-        """Write JSON atomically (unique temporary file, then rename)."""
+    def write_text(self, path: Path, text: str) -> None:
+        """Write text atomically (unique temporary file, then rename)."""
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(to_json(data), indent=1))
+            f.write(text)
         Path(tmp).replace(path)
+
+    def write_json(self, path: Path, data: Any) -> None:
+        """Write JSON atomically (unique temporary file, then rename)."""
+        self.write_text(path, json.dumps(to_json(data), indent=1))
 
     @staticmethod
     def read_json(path: Path, default: Any = None) -> Any:

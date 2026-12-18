@@ -823,6 +823,9 @@ def time_limit(seconds: float | None) -> Iterator[Callable[[], bool]]:
     inner = CancelToken()
     done = threading.Event()
     end = time.monotonic() + seconds
+    if seconds <= 0:
+        expired.set()
+        inner.cancel()
 
     def watch() -> None:
         while not done.wait(0.1):

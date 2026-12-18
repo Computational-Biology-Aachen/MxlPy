@@ -53,6 +53,9 @@ from mxlpy.types import AnyModel
 # Relative spread of the chains' starting points around x0
 _START_JITTER = 0.1
 _START_ATTEMPTS = 100
+# Converged: R-hat below and bulk ESS at least (Vehtari et al. 2021)
+_R_HAT_MAX = 1.01
+_ESS_MIN = 400
 
 
 ###############################################################################
@@ -343,14 +346,14 @@ class McmcResult:
         return q
 
     def r_hat(self) -> pd.Series:
-        """Rank-normalised split R-hat per parameter; below ~1.01 suggests convergence."""
+        """Rank-normalised split R-hat per parameter; below 1.01 suggests convergence."""
         return pd.Series(
             [_r_hat(self.chains[:, :, i]) for i in range(len(self.parameter_names))],
             index=self.parameter_names,
         )
 
     def ess(self) -> pd.Series:
-        """Bulk effective sample size per parameter."""
+        """Bulk effective sample size per parameter; at least 400 for reliable estimates."""
         return pd.Series(
             [_ess(self.chains[:, :, i]) for i in range(len(self.parameter_names))],
             index=self.parameter_names,

@@ -26,7 +26,7 @@ from mxlpy.lab._core import (
 )
 from mxlpy.lab.report import write_report
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
-from mxlpy.lab.steps import RUNNERS
+from mxlpy.lab.steps import RUNNERS, extend, on_request, pending
 from mxlpy.lab.store import RunLockedError, RunStore
 from mxlpy.parallel import Cancelled, CancelToken, _n_workers, _reusing, content_hash
 
@@ -498,14 +498,15 @@ class FittingLab:
 
     def _hash(self, step: StepName) -> str:
         decisions = self.decisions()
-        upstream = [
-            (
-                s,
-                self.results[s].input_hash if s in self.results else None,
-                decisions.get(s, {}).get("values"),
+        upstream = []
+        for s in STEPS[: STEPS.index(step)]:
+            values = decisions.get(s, {}).get("values")
+            if values is not None:
+                # Options computed on request don't change later steps
+                values = {k: v for k, v in values.items() if k not in on_request(s)}
+            upstream.append(
+                (s, self.results[s].input_hash if s in self.results else None, values)
             )
-            for s in STEPS[: STEPS.index(step)]
-        ]
         return content_hash(
             step, self._inputs_hash, self.config.settings_of(step), upstream
         )
@@ -534,6 +535,7 @@ class FittingLab:
                 self._execute(s)
             if self.decision(s) is None:
                 self._record(s, dict(self.results[s].proposal), source)
+            self._extend(s)
 
     def _skip(self, step: StepName) -> StepResult:
         result = StepResult(step=step, skipped=True, messages=["Not needed"])
@@ -585,6 +587,56 @@ class FittingLab:
             r = plan[step]
             return Estimate(r["low"], r["typical"], r["high"]), p
         return None, p
+
+    def _extend(self, step: StepName) -> StepResult | None:
+        """Compute what the step's decision requests (e.g. 2D profiles), as part of it.
+
+        Shown as another run of the step; its time adds to the step's
+        duration. Returns the step's result.
+        """
+        result = self.results.get(step)
+        decision = self.decision(step)
+        if (
+            result is None
+            or decision is None
+            or not pending(step, result, decision, self.config)
+        ):
+            return result
+        self.store.append_event(
+            {"source": "lab", "kind": "step_started", "step": step, "expected": None}
+        )
+        self._notify(LabEvent(step=step, kind="started"))
+        t0 = time.perf_counter()
+        n_parameters = self._expected(step)[1]
+        with _Monitor(self, step, None, n_parameters) as monitor:
+            try:
+                extend(step, result, decision, self._state(), self._save)
+            except Cancelled:
+                self.store.append_event(
+                    {"source": "lab", "kind": "step_stopped", "step": step}
+                )
+                self._notify(LabEvent(step=step, kind="stopped"))
+                raise
+        result = self.results[step]
+        self.store.append_event(
+            {
+                "source": "lab",
+                "kind": "step_finished",
+                "step": step,
+                "passed": result.passed,
+                "duration": result.duration,
+            }
+        )
+        self._notify(
+            LabEvent(
+                step=step,
+                kind="finished",
+                best_loss=monitor.best,
+                n_evaluations=monitor.n,
+                elapsed=time.perf_counter() - t0,
+            )
+        )
+        return result
 
     def _execute(self, step: StepName) -> StepResult:
         input_hash = self._hash(step)
@@ -749,6 +801,9 @@ class FittingLab:
                 cancel.reset()
             try:
                 last = self._step(step, source="auto")
+                if auto and self.decision(step) is None:
+                    self._record(step, dict(last.proposal), "auto")
+                last = self._extend(step) or last
             except Cancelled:
                 # The step stays current and runs again from the start
                 if cancel is not None:
@@ -758,9 +813,7 @@ class FittingLab:
                 self.pause()
                 return last, "paused"
             if self.decision(step) is None:
-                if not auto:
-                    return last, step
-                self._record(step, dict(last.proposal), "auto")
+                return last, step
         return last, None
 
     def run(

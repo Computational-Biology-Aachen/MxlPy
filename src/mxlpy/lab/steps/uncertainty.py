@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -13,8 +12,15 @@ import pandas as pd
 
 from mxlpy import fit, identify
 from mxlpy.distributions import LogUniform, Uniform
-from mxlpy.lab._core import Current, LabState, Option, StepResult, simulate_conditions
-from mxlpy.parallel import _check_cancelled
+from mxlpy.lab._core import (
+    Current,
+    LabState,
+    Option,
+    StepResult,
+    simulate_conditions,
+    time_limit,
+)
+from mxlpy.parallel import Cancelled, _check_cancelled
 
 if TYPE_CHECKING:
     from mxlpy.distributions import Prior
@@ -74,23 +80,27 @@ def _predictive(
     picked = rng.choice(
         len(flat), size=min(_PREDICTIVE_DRAWS, len(flat)), replace=False
     )
-    end = None if config.timeout is None else time.monotonic() + config.timeout
     outputs: dict[str, list[pd.DataFrame]] = {}
     n = 0
-    for k in picked:
-        if end is not None and time.monotonic() >= end:
-            break
-        _check_cancelled()
-        values = dict(current.estimates) | dict(zip(names, flat[k], strict=True))
+    with time_limit(config.timeout) as expired:
         try:
-            sims = simulate_conditions(current, values, times=grids)
-        except Exception:
-            _LOGGER.debug("A posterior draw failed to simulate", exc_info=True)
-            continue
-        n += 1
-        for name, df in sims.items():
-            if df is not None:
-                outputs.setdefault(name, []).append(df)
+            for k in picked:
+                _check_cancelled()
+                values = dict(current.estimates) | dict(
+                    zip(names, flat[k], strict=True)
+                )
+                try:
+                    sims = simulate_conditions(current, values, times=grids)
+                except Exception:
+                    _LOGGER.debug("A posterior draw failed to simulate", exc_info=True)
+                    continue
+                n += 1
+                for name, df in sims.items():
+                    if df is not None:
+                        outputs.setdefault(name, []).append(df)
+        except Cancelled:
+            if not expired():
+                raise
     out: dict[str, Any] = {}
     for name, frames in outputs.items():
         stack = np.stack([f.to_numpy(dtype=float) for f in frames])

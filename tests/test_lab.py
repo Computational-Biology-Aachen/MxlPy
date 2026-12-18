@@ -20,6 +20,7 @@ from mxlpy.lab import report as report_module
 from mxlpy.lab import views
 from mxlpy.lab._core import STEPS, StepResult, goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
+from mxlpy.lab.steps import identifiability
 from mxlpy.lab.steps.uncertainty import _predictive
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
 
@@ -992,7 +993,10 @@ def test_mcmc_view_schema_and_caps() -> None:
     assert [row[i]["title"] for i, row in enumerate(corner["cells"])] == ["p7", "p2"]
 
 
-def _profile_2d(statuses: list[tuple[str, str]]) -> ProfileLikelihood2D:
+def _profile_2d(
+    statuses: list[tuple[str, str]],
+    x_status: tuple[str, str] | None = ("threshold", "threshold"),
+) -> ProfileLikelihood2D:
     """Profile of delta = (a - 1)² + b² on slices at a = 0, 0.5, ..., 2."""
     xs = np.linspace(0, 2, len(statuses))
     rows, slices = [], []
@@ -1024,6 +1028,7 @@ def _profile_2d(statuses: list[tuple[str, str]]) -> ProfileLikelihood2D:
         parameters=pd.DataFrame(index=points.index),
         slices=pd.DataFrame(slices),
         n_repaired=0,
+        x_status=x_status,
     )
 
 
@@ -1066,6 +1071,23 @@ def test_profile_2d_view_region_on_a_bound_is_open() -> None:
     assert "region" not in labels
     (open_points,) = [s for s in chart["series"] if s["label"] == "boundary (open)"]
     assert open_points["x"] == [0.0, 0.0]
+
+
+def test_profile_2d_view_region_open_in_x_has_no_outline() -> None:
+    # the profile of a stopped before the threshold above the last slice
+    chart = views.profile_likelihood_2d(
+        _profile_2d([("threshold", "threshold")] * 5, ("threshold", "max_steps"))
+    )
+    labels = [s["label"] for s in chart["series"]]
+    assert "region" not in labels
+    (open_points,) = [s for s in chart["series"] if s["label"] == "boundary (open)"]
+    assert open_points["x"] == [2.0, 2.0]
+    assert "not closed" in chart["note"]
+    # unknown x statuses (older profiles) aren't verifiably closed either
+    chart = views.profile_likelihood_2d(
+        _profile_2d([("threshold", "threshold")] * 5, None)
+    )
+    assert "region" not in [s["label"] for s in chart["series"]]
 
 
 @pytest.mark.timeout(300)
@@ -1115,11 +1137,17 @@ def test_profiles_2d_on_request(tmp_path: Path) -> None:
     assert ident.proposal["profiles_2d"] == []
     assert ident.options["profiles_2d"].choices == ("k1 vs k2",)
     assert "profiles_2d" not in ident.artifacts
+    run.step5_uncertainty()
+    duration = run["identifiability"].duration
     run.decide("identifiability", profiles_2d=["k1 vs k2"])
+    # computed as part of step 4: step 5 stays current
+    assert run.is_current("uncertainty")
     run.step5_uncertainty()
     ident = run["identifiability"]
+    assert ident.duration > duration
     entry = ident.artifacts["profiles_2d"]["k1 vs k2"]
     assert entry["profile"].method == "slices"
+    assert entry["profile"].x_status is not None
     assert "k1 vs k2" in ident.summary["profiles_2d"]
     # saved with the result: a resumed run has it without recomputing
     resumed = lab.FittingLab.resume(tmp_path / "run")
@@ -1127,3 +1155,20 @@ def test_profiles_2d_on_request(tmp_path: Path) -> None:
     view = views.step_view(resumed, "identifiability")
     (chart,) = [c for c in view["charts"] if c["id"] == "profile_2d/k1 vs k2"]
     assert {s["label"] for s in chart["series"]} >= {"Δ objective", "optimum"}
+
+
+def test_profiles_2d_stopped_at_the_time_limit_retry_with_another() -> None:
+    result = StepResult(
+        "identifiability",
+        artifacts={
+            "profiles_2d": {
+                "a vs b": {"profile": None, "timeout": 5.0},
+                "a vs c": None,
+            }
+        },
+    )
+    decision = {"profiles_2d": ["a vs b", "a vs c", "b vs c"]}
+    config = lab.LabConfig(timeout=5.0)
+    assert identifiability.pending(result, decision, config) == ["b vs c"]
+    config.timeout = 60.0
+    assert identifiability.pending(result, decision, config) == ["a vs b", "b vs c"]

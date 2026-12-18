@@ -168,6 +168,7 @@ pl2d = identify.profile_likelihood_2d(model, data, res, x="k1", y="k2",   # y ma
 pl2d.points              # DataFrame x, y, delta, slice (+ z for a prediction y)
 pl2d.parameters          # refitted parameters per point
 pl2d.slices              # per x slice: x, delta, lower_status, upper_status ("grid" for grid rows)
+pl2d.x_status            # (lower, upper): why the profile of x placing the slices stopped (threshold/bound/max_steps/failed)
 pl2d.region()            # DataFrame lower/upper of y per x slice; region(alpha=...) only narrower for slices
 pl2d.n_repaired          # points refitted from a neighbour (kinks > threshold/2 above a neighbour)
 fig, ax = plot.profile_likelihood_2d(pl2d)   # filled Δ contours + threshold isoline (log10 axes for log parameters)

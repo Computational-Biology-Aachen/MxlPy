@@ -164,5 +164,5 @@ def write_report(lab: FittingLab, *, html: bool = True) -> Path:
     )
     path = store.root / "report.html"
     if html:
-        path.write_text(render_report(data), encoding="utf-8")
+        store.write_text(path, render_report(data))
     return path
