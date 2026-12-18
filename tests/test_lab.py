@@ -1,7 +1,9 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import ast
 import json
 import math
+import re
 import threading
 import time
 from pathlib import Path
@@ -14,8 +16,9 @@ import pytest
 from mxlpy import KineticModelBuilder, Simulator, fit, fns, lab
 from mxlpy.fit import diagnostics
 from mxlpy.identify import ProfileLikelihood2D
+from mxlpy.lab import report as report_module
 from mxlpy.lab import views
-from mxlpy.lab._core import StepResult, goodness_of_fit
+from mxlpy.lab._core import STEPS, StepResult, goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.steps.uncertainty import _predictive
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
@@ -387,15 +390,121 @@ def test_diagnose_missing_delay(tmp_path: Path) -> None:
     assert "P_delay1" in current.model.get_variable_names()
 
 
+_EXTERNAL = (
+    re.compile(
+        r"""(?:src|href|action|srcset)\s*=\s*["']?\s*(?:https?:)?//""", re.IGNORECASE
+    ),
+    re.compile(r"""url\(\s*["']?\s*(?:https?:)?//""", re.IGNORECASE),
+    re.compile(r"@import", re.IGNORECASE),
+    re.compile(r"<link\b", re.IGNORECASE),
+    re.compile(r"<script[^>]*\bsrc=", re.IGNORECASE),
+)
+_DATA = re.compile(
+    r'<script type="application/json" id="report-data">(.*?)</script>', re.DOTALL
+)
+# A typical lab report, bundle and views, stays below this (bytes)
+_REPORT_BUDGET = 2_000_000
+
+
+def _assert_self_contained(page: str) -> None:
+    for pattern in _EXTERNAL:
+        assert not pattern.search(page), pattern.pattern
+
+
+@pytest.mark.timeout(300)
 def test_report(tmp_path: Path) -> None:
     run = lab.FittingLab(_decay(), _data(_decay(), 6), tmp_path / "run", **FAST)
-    run.step2_fit()
+    run.run(auto=True)
     path = run.report()
-    page = path.read_text()
-    assert "2 · Fit" in page
-    assert "data:image/png;base64" in page
+    page = path.read_text(encoding="utf-8")
+    _assert_self_contained(page)
+    assert 'style="color-scheme: light"' in page  # light also in a dark OS
+    match = _DATA.search(page)
+    assert match is not None
+    data = json.loads(match.group(1))
+    assert [v["step"] for v in data["steps"]] == list(STEPS)
+    fit_view = data["steps"][2]
+    assert [c["id"] for c in fit_view["charts"]][-1] == "waterfall"
+    # report.json carries the same views
     report = json.loads((tmp_path / "run" / "report.json").read_text())
     assert set(report["steps"]) >= {"setup", "parameters", "fit"}
+    assert report["views"] == data
+    # without JavaScript: the findings and tables
+    noscript = page[page.index("<noscript>") : page.index("</noscript>")]
+    assert "2 · Fit" in noscript
+    assert "<table>" in noscript
+    bundle = sum(
+        (report_module.BUNDLE / f).stat().st_size for f in ("report.js", "report.css")
+    )
+    print(  # noqa: T201
+        f"report.html: {len(page.encode()) / 1e3:.0f} kB "
+        f"(bundle {bundle / 1e3:.0f} kB, views {len(match.group(1)) / 1e3:.0f} kB), "
+        f"budget {_REPORT_BUDGET / 1e3:.0f} kB"
+    )
+    assert len(page.encode()) <= _REPORT_BUDGET
+    # only report.json
+    path.unlink()
+    assert run.report(html=False) == path
+    assert not path.exists()
+    assert (tmp_path / "run" / "report.json").exists()
+
+
+def test_report_escapes_script_and_non_finite_values() -> None:
+    nasty = "</script><!-- <script>alert(1)</script>"
+    data = {
+        "run_dir": nasty,
+        "overview": {"active_time": 1.0, "time_budget": None, "steps": []},
+        "steps": [
+            {
+                "step": "fit",
+                "number": 2,
+                "title": "Fit",
+                "status": "done",
+                "current": True,
+                "decision": None,
+                "result": {"messages": [nasty], "skipped": False, "duration": 1.0},
+                "charts": [
+                    views.chart(
+                        "c", nasty, [views.series(nasty, [0, 1], [math.nan, 1.0])]
+                    )
+                ],
+                "tables": [
+                    {
+                        "id": "t",
+                        "title": nasty,
+                        "columns": ["a"],
+                        "rows": [[math.inf], [-math.inf], [math.nan]],
+                    }
+                ],
+            }
+        ],
+    }
+    page = report_module.render_report(data)
+    _assert_self_contained(page)
+    # the data block and the bundle end only where they should
+    assert page.count("</script") == 2
+    assert "<!--" not in page
+    assert "<script>alert" not in page
+    match = _DATA.search(page)
+    assert match is not None
+    parsed = json.loads(match.group(1))
+    assert parsed["run_dir"] == nasty
+    assert parsed["steps"][0]["charts"][0]["series"][0]["y"] == [None, 1.0]
+    assert parsed["steps"][0]["tables"][0]["rows"] == [[None], [None], [None]]
+
+
+def test_report_needs_no_matplotlib() -> None:
+    source = Path(report_module.__file__).read_text(encoding="utf-8")
+    imported = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+            imported |= {f"{node.module}.{a.name}" for a in node.names}
+    assert "matplotlib" not in imported
+    assert not any(name.startswith("mxlpy.plot") for name in imported)
+    assert "mxlpy.plot" not in imported
 
 
 ###############################################################################

@@ -47,3 +47,30 @@ test("decide the gates of a run in the browser", async ({ page }) => {
 
   expect(errors).toEqual([]);
 });
+
+test("the report renders from its inlined views, light in a dark OS", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.emulateMedia({ colorScheme: "dark" });
+  const res = await page.request.get("/api/report", {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  });
+  expect(res.ok()).toBe(true);
+  const html = await res.text();
+  // nothing to load: the page is rendered from its own content
+  await page.route("**/*", (route) => route.abort());
+  await page.setContent(html);
+  await expect(page.getByRole("heading", { name: "0 · Setup" })).toBeVisible();
+  await expect(page.locator("canvas").first()).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Observables" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => getComputedStyle(document.documentElement).colorScheme,
+    ),
+  ).toBe("light");
+  expect(errors).toEqual([]);
+});

@@ -1,15 +1,13 @@
 <script lang="ts">
   import { page } from "$app/state";
   import { api, formatSeconds, stepBadge, type StepView } from "#lib/api.js";
-  import Chart from "#lib/Chart.svelte";
-  import DataTable from "#lib/DataTable.svelte";
   import GatePanel from "#lib/GatePanel.svelte";
   import LabLayout from "#lib/LabLayout.svelte";
   import LiveProgress from "#lib/LiveProgress.svelte";
-  import Panel from "#lib/Panel.svelte";
   import { run } from "#lib/run.svelte.js";
   import StatusBadge from "#lib/StatusBadge.svelte";
   import StepList from "#lib/StepList.svelte";
+  import StepViews from "#lib/StepViews.svelte";
 
   let step = $derived(page.params.step ?? "");
   let view = $state<StepView | null>(null);
@@ -77,33 +75,9 @@
       <LiveProgress step={view.step} />
     {/if}
     {#if view.result && !view.result.skipped}
-      {#if view.result.messages.length > 0}
-        <Panel
-          title="Summary"
-          titleId="summary-title"
-        >
-          <ul class="messages">
-            {#each view.result.messages as message, i (i)}
-              <li>{message}</li>
-            {/each}
-          </ul>
-        </Panel>
-      {/if}
-      <GatePanel view={view} />
-      {#if view.charts.length > 0}
-        <div class="charts">
-          {#each view.charts as spec (spec.id)}
-            <Chart spec={spec} />
-          {/each}
-        </div>
-      {/if}
-      {#if view.tables.length > 0}
-        <div class="tables">
-          {#each view.tables as spec (spec.id)}
-            <DataTable spec={spec} />
-          {/each}
-        </div>
-      {/if}
+      <StepViews view={view}>
+        <GatePanel view={view} />
+      </StepViews>
     {:else if view.result?.skipped}
       <p class="muted">Not needed in this run.</p>
     {:else if !running}
@@ -130,24 +104,6 @@
     margin: 0;
     color: var(--color-text-muted);
     font-size: var(--text-sm);
-  }
-  .messages {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-    margin: 0;
-    padding-left: var(--space-4);
-  }
-  .charts {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr));
-    gap: var(--space-4);
-  }
-  .tables {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 28rem), 1fr));
-    align-items: start;
-    gap: var(--space-4);
   }
   .muted {
     color: var(--color-text-muted);

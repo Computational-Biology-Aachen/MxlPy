@@ -19,7 +19,7 @@ API (all under `/api`, JSON):
     POST   pause | unpause                pause before the next step
     POST   stop-step                      stop the running step and pause
     POST   run                            (re)start driving: {"auto": bool}
-    GET    report                         the HTML report (`FittingLab.report`)
+    GET    report                         the self-contained HTML report (`FittingLab.report`)
     GET    events                         Server-Sent Events: progress events
 
 Requests need the access token (`?token=` once, then a cookie, or an
@@ -178,7 +178,6 @@ class _State:
         self.lock = threading.Lock()
         self._tail_lock = threading.Lock()
         self._live_lock = threading.Lock()
-        self.report_lock = threading.Lock()
         self.stop = threading.Event()
         self.cancel = CancelToken()
         self.driver: threading.Thread | None = None
@@ -426,13 +425,7 @@ def create_app(
 
     async def get_report(_: Request) -> Response:
         try:
-
-            def report() -> Path:
-                # pyplot isn't thread-safe: one report at a time
-                with state.report_lock:
-                    return lab.report()
-
-            path = await run_in_threadpool(report)
+            path = await run_in_threadpool(lab.report)
         except Exception as e:  # noqa: BLE001
             return _error(e, 500)
         return FileResponse(

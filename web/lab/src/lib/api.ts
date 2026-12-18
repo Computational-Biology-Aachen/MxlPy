@@ -140,6 +140,13 @@ export interface StepView {
   tables: TableSpec[];
 }
 
+/** Views of a whole run, inlined into the HTML report (mxlpy.lab.report). */
+export interface ReportData {
+  run_dir: string;
+  overview: Pick<Overview, "run_dir" | "active_time" | "time_budget" | "steps">;
+  steps: StepView[];
+}
+
 export interface Live {
   group: string;
   best: number;

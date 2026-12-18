@@ -24,6 +24,7 @@ from mxlpy.lab._core import (
     parse_duration,
     step_status,
 )
+from mxlpy.lab.report import write_report
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.steps import RUNNERS
 from mxlpy.lab.store import RunLockedError, RunStore
@@ -901,9 +902,12 @@ class FittingLab:
         return sum(r.duration for r in list(self.results.values()))
 
     def report(self, *, html: bool = True) -> Path:
-        """Write `report.html` (and always `report.json`), returns the HTML path."""
-        from mxlpy.lab.report import write_report  # noqa: PLC0415 (matplotlib)
+        """Write `report.html` (and always `report.json`), returns the HTML path.
 
+        `report.html` is one self-contained file with the charts and tables of
+        the web UI, readable offline; `report.json` holds the results,
+        decisions and these views.
+        """
         return write_report(self, html=html)
 
     def __repr__(self) -> str:

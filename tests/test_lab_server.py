@@ -262,7 +262,13 @@ def test_api(finished: Path, tmp_path: Path) -> None:
 
     report = client.get("/api/report")
     assert report.status_code == 200
-    assert "Fitting lab" in report.text
+    assert report.headers["content-type"].startswith("text/html")
+    assert "attachment" in report.headers["content-disposition"]
+    assert '<script type="application/json" id="report-data">' in report.text
+    assert "<link" not in report.text
+    assert "data:image/png" not in report.text
+    # the same file the lab writes
+    assert report.text == (run.store.root / "report.html").read_text(encoding="utf-8")
 
 
 def test_static_files(finished: Path, tmp_path: Path) -> None:

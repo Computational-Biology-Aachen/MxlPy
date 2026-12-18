@@ -5,5 +5,11 @@
     "module": "es2022",
     "allowSyntheticDefaultImports": true
   },
-  "include": ["src", "tests", "vite.config.ts", "playwright.config.ts"]
+  "include": [
+    "src",
+    "tests",
+    "vite.config.ts",
+    "vite.report.config.ts",
+    "playwright.config.ts"
+  ]
 }

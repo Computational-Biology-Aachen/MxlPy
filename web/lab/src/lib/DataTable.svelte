@@ -12,7 +12,8 @@
   import { formatValue, type TableSpec } from "./api.js";
   import Panel from "./Panel.svelte";
 
-  let { spec }: { spec: TableSpec } = $props();
+  let { spec, idPrefix = "" }: { spec: TableSpec; idPrefix?: string } =
+    $props();
 
   let flagged = $derived(
     new Set((spec.flagged ?? []).map(([i, j]) => `${i},${j}`)),
@@ -21,7 +22,7 @@
 
 <Panel
   title={spec.title}
-  titleId={`table-${spec.id}`}
+  titleId={`table-${idPrefix}${spec.id}`}
   level={3}
 >
   <div class="table">
