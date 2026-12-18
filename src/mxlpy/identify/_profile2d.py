@@ -15,11 +15,12 @@ import pandas as pd
 
 from mxlpy.fit._problem import Constraint, Prediction, _Problem, start_values
 from mxlpy.identify._prediction import (
-    _SIGMA,
     _setup,
     _Walker,
+    integrator_atol,
     predicted_values,
     prediction_scale,
+    pseudo_sigma,
 )
 from mxlpy.identify._profile import (
     SideStatus,
@@ -651,7 +652,9 @@ def profile_likelihood_2d(
                     log=setup.log,
                 )[0]
             )
-            sigma = _SIGMA * scale
+            sigma = pseudo_sigma(
+                scale, float(value[0]), integrator_atol(problem.runner)
+            )
         axis = _Axis(problem=problem, x=x, y=y, objective=setup.objective, sigma=sigma)
 
         walk_fn = partial(

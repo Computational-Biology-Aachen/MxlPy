@@ -299,6 +299,23 @@ def test_band_of_a_prediction_within_the_solver_error(
     assert 1 - 2e-6 < band.lower.iloc[0] < band.value.iloc[0]
 
 
+def test_profile_of_a_saturated_prediction() -> None:
+    # P = 1 at t = 50 whatever k is: s ~ 1e-10, so sigma = s / 2 only weighed
+    # solver noise, which gave a delta of -25878
+    band = _conversion_band(
+        "pointwise", [0.5, 50.0], pd.DataFrame({"P": [0.6, 0.85]}, index=[0.3, 0.6])
+    )
+    assert band.profiles is not None
+    saturated = band.profiles[50.0]
+    assert saturated.degenerate
+    assert saturated.sigma >= 1e-6
+    assert np.isfinite(saturated.delta).all()
+    assert saturated.delta.min() > -0.1 * saturated.threshold
+    resolved = band.profiles[0.5]
+    assert not resolved.degenerate
+    assert resolved.sigma < 0.1
+
+
 def test_band_close_to_linearised_band() -> None:
     # Nearly linear for small noise: close to the delta-method band
     data = _decay_data()

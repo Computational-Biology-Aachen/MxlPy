@@ -43,7 +43,9 @@ from mxlpy.identify._profile import (
     resolve_threshold,
     side_crossing,
 )
+from mxlpy.integrators import DefaultIntegrator
 from mxlpy.parallel import _pool_scope, parallelise
+from mxlpy.runners import _IntegratingRunner
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -71,6 +73,12 @@ __all__ = [
 # linearised standard deviation s of the prediction, so the prediction moves
 # about 1 / (1 + 0.5²) = 80% of the way to z
 _SIGMA = 0.5
+# Lower limit of that sigma relative to the prediction (plus the integrator's
+# atol): with a smaller one the pseudo data point only weighs solver noise
+_SIGMA_FLOOR = 1e-6
+# A prediction whose s is below this fraction of its value barely depends on
+# the parameters (e.g. saturated): its profile is degenerate
+_DEGENERATE = 1e-3
 # Steps in z relative to s (or sqrt(s² + sigma²) for validation profiles)
 _FIRST_STEP = 0.5
 _MIN_STEP = _FIRST_STEP / 64
@@ -149,6 +157,10 @@ class PredictionProfile:
     lower_status, upper_status
         Why the profile stopped below / above the optimum. `bound` means
         the prediction can't move further within the bounds of the fit
+    degenerate
+        Whether the prediction barely depends on the parameters (its
+        linearised standard deviation is below 1e-3 of its value, e.g. a
+        saturated prediction), so the profile mostly follows solver noise
 
     """
 
@@ -162,6 +174,7 @@ class PredictionProfile:
     parameters: pd.DataFrame
     lower_status: SideStatus
     upper_status: SideStatus
+    degenerate: bool = False
 
     @property
     def ci_lower(self) -> float:
@@ -397,6 +410,34 @@ def prediction_scale(
     return np.where(np.isfinite(s), np.maximum(s, 1e-9 * fallback), fallback)
 
 
+def integrator_atol(runner: object) -> float:
+    """Absolute tolerance of the runner's integrator, 0 if it has none."""
+    if not isinstance(runner, _IntegratingRunner):
+        return 0.0
+    integrator: Any = (
+        DefaultIntegrator if runner.integrator is None else runner.integrator
+    )
+    if isinstance(integrator, partial):
+        if "atol" in integrator.keywords:
+            return float(integrator.keywords["atol"])
+        integrator = integrator.func
+    atol = getattr(integrator, "atol", None)
+    return float(atol) if isinstance(atol, int | float) else 0.0
+
+
+def pseudo_sigma(scale: float, value: float, atol: float) -> float:
+    """Sigma of the pseudo data point of a prediction profile.
+
+    `_SIGMA` times the linearised standard deviation `scale` of the
+    prediction, but at least what the solver can resolve.
+    """
+    return max(_SIGMA * scale, _SIGMA_FLOOR * abs(value) + atol)
+
+
+def _is_degenerate(scale: float, value: float) -> bool:
+    return scale < _DEGENERATE * abs(value)
+
+
 @dataclass(frozen=True, kw_only=True)
 class _Walker:
     """Refits with a pseudo data point of one prediction."""
@@ -407,6 +448,7 @@ class _Walker:
     sigma: float
     validation: bool
     fixed: dict[str, float]
+    degenerate: bool = False
 
     def at_fn(self) -> Any:
         """`at(z, p0)` of `march`, with models owned by the returned function."""
@@ -535,6 +577,7 @@ def _prediction_profile(
         parameters=parameters,
         lower_status=lower_status,
         upper_status=upper_status,
+        degenerate=walker.degenerate,
     )
 
 
@@ -639,15 +682,19 @@ def _profile_sides(
             log=setup.log,
         )[0]
     )
+    g = float(value[0])
     walker = _Walker(
         problem=problem,
         prediction=prediction,
         objective=setup.objective,
-        sigma=_SIGMA * s if sigma is None else sigma,
+        sigma=pseudo_sigma(s, g, integrator_atol(problem.runner))
+        if sigma is None
+        else sigma,
         validation=sigma is not None,
         fixed={},
+        degenerate=sigma is None and _is_degenerate(s, g),
     )
-    start = Step(float(value[0]), 0.0, optimum, info=float(value[0]))
+    start = Step(g, 0.0, optimum, info=g)
     sides = dict(
         parallelise(
             partial(
@@ -711,8 +758,10 @@ def prediction_profile(
     The best fit `θ*` with the pseudo data point is the best fit among all
     parameters predicting `g(θ*)`, so each refit gives an exact point
     `(g(θ*), objective(θ*))` of the profile. `sigma` is half the linearised
-    standard deviation of the prediction, which only sets how closely the
-    prediction follows `z`. A side stops at the threshold, after `max_steps`
+    standard deviation of the prediction, but at least `1e-6·|g| + atol` of
+    the integrator, which only sets how closely the prediction follows `z`.
+    A prediction that barely depends on the parameters gives a
+    `degenerate` profile. A side stops at the threshold, after `max_steps`
     fits or when the prediction stops moving (e.g. parameters at their
     bounds), then the most extreme prediction found bounds the interval.
 
@@ -1002,15 +1051,18 @@ class _Band:
     scales: Array
     threshold: float
     max_steps: int
+    atol: float
 
     def walker(self, k: int) -> _Walker:
+        s, g = float(self.scales[k]), float(self.values[k])
         return _Walker(
             problem=self.problem,
             prediction=self.prediction.at(self.times[k]),
             objective=self.objective,
-            sigma=_SIGMA * float(self.scales[k]),
+            sigma=pseudo_sigma(s, g, self.atol),
             validation=False,
             fixed={},
+            degenerate=_is_degenerate(s, g),
         )
 
     def start(self, k: int) -> Step:
@@ -1265,6 +1317,7 @@ def prediction_band(
             scales=scales,
             threshold=setup.threshold,
             max_steps=max_steps,
+            atol=integrator_atol(problem.runner),
         )
         index = pd.Index(times, name="time")
 
