@@ -8,10 +8,27 @@ import type {
 import type { ChartSpec, Series } from "./api.js";
 
 /**
- * RWTH palette, starting with the design's chart colours --color-c1..c4
- * (petrol, violet, blue, magenta); index 7 is neutral (e.g. parameters that
- * stay fixed).
+ * RWTH palette as design tokens, starting with the design's chart colours
+ * --color-c1..c4 (petrol, violet, blue, magenta); index 7 is neutral (e.g.
+ * parameters that stay fixed) and the same in both schemes. The tokens are
+ * light-dark() pairs (darker RWTH colours on light backgrounds, lighter
+ * variants on dark ones); canvas can't read them, so `chartPalette`
+ * (palette.svelte.ts) resolves them to rgb() at the chart.
  */
+export const PALETTE_TOKENS = [
+  "var(--rwth-petrol)",
+  "var(--rwth-violet)",
+  "var(--rwth-blue)",
+  "var(--rwth-magenta)",
+  "var(--rwth-orange)",
+  "var(--rwth-green)",
+  "var(--rwth-bordeaux)",
+  "rgb(148, 163, 184)",
+  "var(--rwth-turquoise)",
+  "var(--rwth-lilac)",
+];
+
+/** The light values of `PALETTE_TOKENS`: the palette outside a page. */
 export const PALETTE = [
   "rgb(0, 97, 101)",
   "rgb(97, 33, 88)",
@@ -25,8 +42,8 @@ export const PALETTE = [
   "rgb(122, 111, 172)",
 ];
 
-export function color(i: number): string {
-  return PALETTE[((i % PALETTE.length) + PALETTE.length) % PALETTE.length];
+export function color(i: number, palette: string[] = PALETTE): string {
+  return palette[((i % palette.length) + palette.length) % palette.length];
 }
 
 /**
@@ -113,7 +130,10 @@ export function scatterLevels(s: Series): PlotSeries[] {
 }
 
 /** A density histogram (bin edges `x`, heights `y`) as a filled step line. */
-export function histogramSeries(s: Series): PlotSeries | null {
+export function histogramSeries(
+  s: Series,
+  palette: string[] = PALETTE,
+): PlotSeries | null {
   const edges = s.x.filter((x): x is number => typeof x === "number");
   if (edges.length < 2 || s.y.length !== edges.length - 1) return null;
   const x: number[] = [];
@@ -123,7 +143,7 @@ export function histogramSeries(s: Series): PlotSeries | null {
     x.push(edges[i], edges[i + 1]);
     y.push(v, v);
   });
-  const c = color(s.color);
+  const c = color(s.color, palette);
   return {
     label: s.label,
     x,
@@ -180,7 +200,7 @@ export interface XYProps {
   legend: boolean;
 }
 
-export function xyProps(spec: ChartSpec): XYProps {
+export function xyProps(spec: ChartSpec, palette: string[] = PALETTE): XYProps {
   const series: PlotSeries[] = [];
   const labelled = new Set<string>();
   for (const s of spec.series) {
@@ -192,13 +212,13 @@ export function xyProps(spec: ChartSpec): XYProps {
       continue;
     }
     if (s.type === "hist") {
-      const hist = histogramSeries(s);
+      const hist = histogramSeries(s, palette);
       if (hist) series.push({ ...hist, label: undefined });
       continue;
     }
     const pts = finitePoints(s);
     if (pts.length === 0) continue;
-    const c = color(s.color);
+    const c = color(s.color, palette);
     // One legend entry per label (data and prediction share a colour)
     const label = labelled.has(s.label) ? undefined : s.label;
     labelled.add(s.label);
@@ -277,7 +297,10 @@ export interface BarProps {
   yLabel: string;
 }
 
-export function barProps(spec: ChartSpec): BarProps {
+export function barProps(
+  spec: ChartSpec,
+  palette: string[] = PALETTE,
+): BarProps {
   const categories: string[] = [];
   for (const s of spec.series) {
     for (const x of s.x) {
@@ -290,7 +313,7 @@ export function barProps(spec: ChartSpec): BarProps {
       const i = s.x.findIndex((x) => String(x) === cat);
       return i < 0 ? 0 : (s.y[i] ?? 0);
     });
-    return { label: s.label, values, color: color(s.color) };
+    return { label: s.label, values, color: color(s.color, palette) };
   });
   return { categories, stacks, yLabel: spec.y.label };
 }

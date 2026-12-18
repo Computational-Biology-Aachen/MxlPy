@@ -6,6 +6,7 @@ import {
   flatLimits,
   histogramSeries,
   PALETTE,
+  PALETTE_TOKENS,
   scatterLevels,
   SEQUENTIAL,
   traceChart,
@@ -280,5 +281,30 @@ describe("chart kinds of the MCMC and 2D-profile views", () => {
     expect(open.markerEdge).toBe(PALETTE[3]);
     expect(optimum.marker).toBe("*");
     expect(optimum.markerFace).toBeUndefined();
+  });
+});
+
+describe("palette", () => {
+  it("has one light value per token and colours series from a given palette", () => {
+    expect(PALETTE_TOKENS).toHaveLength(PALETTE.length);
+    const dark = PALETTE.map((_, i) => `rgb(${i}, ${i}, ${i})`);
+    expect(color(3, dark)).toBe(dark[3]);
+    const props = xyProps(
+      {
+        ...base,
+        series: [
+          {
+            label: "x",
+            type: "line",
+            x: [0, 1],
+            y: [1, 2],
+            color: 2,
+            dashed: false,
+          },
+        ],
+      },
+      dark,
+    );
+    expect(props.series[0].color).toBe(dark[2]);
   });
 });

@@ -10,12 +10,17 @@
   import type { ChartSpec } from "./api.js";
   import Chart from "./Chart.svelte";
   import { barProps, xyProps } from "./charts.js";
+  import { chartPalette } from "./palette.svelte.js";
 
   let { spec, compact = false }: { spec: ChartSpec; compact?: boolean } =
     $props();
 
-  let xy = $derived(spec.kind === "xy" ? xyProps(spec) : null);
-  let bars = $derived(spec.kind === "category" ? barProps(spec) : null);
+  // Series colours follow the colour scheme (dark RWTH variants in dark mode)
+  let palette = $derived(chartPalette());
+  let xy = $derived(spec.kind === "xy" ? xyProps(spec, palette) : null);
+  let bars = $derived(
+    spec.kind === "category" ? barProps(spec, palette) : null,
+  );
   let cells = $derived(spec.kind === "grid" ? (spec.cells ?? []) : null);
 </script>
 

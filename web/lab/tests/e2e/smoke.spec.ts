@@ -122,3 +122,40 @@ test("the theme toggle sets the colour scheme and keeps it", async ({
     await page.evaluate(() => localStorage.getItem("mxlpy-lab-theme")),
   ).toBeNull();
 });
+
+test("chart series switch to the dark RWTH variants in dark mode", async ({
+  page,
+}) => {
+  // exact pixels of the first palette colours (lines are drawn opaque)
+  const LIGHT = ["0,97,101", "97,33,88", "0,84,159", "227,0,102"];
+  const DARK = ["70,147,151", "156,87,144", "43,114,192", "254,61,126"];
+  const counts = () =>
+    page.evaluate(
+      ([light, dark]) => {
+        const n = { light: 0, dark: 0 };
+        for (const canvas of document.querySelectorAll("canvas")) {
+          const { data } = canvas
+            .getContext("2d")!
+            .getImageData(0, 0, canvas.width, canvas.height);
+          for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] !== 255) continue;
+            const rgb = `${data[i]},${data[i + 1]},${data[i + 2]}`;
+            if (light.includes(rgb)) n.light++;
+            else if (dark.includes(rgb)) n.dark++;
+          }
+        }
+        return n;
+      },
+      [LIGHT, DARK],
+    );
+  await page.goto(`/?token=${TOKEN}`);
+  await page.getByRole("radio", { name: "Light" }).check();
+  await page.getByRole("link", { name: /Review the results/ }).click();
+  await expect(page.locator("canvas").first()).toBeVisible();
+  await expect.poll(async () => (await counts()).light).toBeGreaterThan(0);
+  expect((await counts()).dark).toBe(0);
+
+  await page.getByRole("radio", { name: "Dark" }).check();
+  await expect.poll(async () => (await counts()).dark).toBeGreaterThan(0);
+  expect((await counts()).light).toBe(0);
+});
