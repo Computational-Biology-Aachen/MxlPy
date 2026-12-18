@@ -200,7 +200,8 @@ def table(
         if any(n is not None for n in df.index.names)
         else ""
     )
-    keep_index = not isinstance(df.index, pd.RangeIndex)
+    # a bare 0..n index is a row number; a named one (e.g. "chain") is data
+    keep_index = not isinstance(df.index, pd.RangeIndex) or df.index.name is not None
     columns = ([index_name] if keep_index else []) + [str(c) for c in df.columns]
     rows = []
     for idx, row in zip(df.index, df.itertuples(index=False), strict=True):
