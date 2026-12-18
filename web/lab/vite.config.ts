@@ -7,6 +7,10 @@ import { defineConfig } from "vite";
 // (mxlpy.lab.server). `npm run dev` proxies the API to a running
 // `mxlpy lab serve --no-token <run_dir>`.
 const out = "../../src/mxlpy/lab/static";
+// Browsers with light-dark() (Baseline 2024-05): an older target makes
+// lightningcss lower it to variables switched only by prefers-color-scheme,
+// which ignores the color-scheme the theme toggle and the report set
+const cssTarget = ["chrome123", "edge123", "firefox120", "safari17.5"];
 
 export default defineConfig({
   plugins: [
@@ -27,6 +31,7 @@ export default defineConfig({
     }),
   ],
   optimizeDeps: { exclude: ["@computational-biology-aachen/design"] },
+  build: { cssTarget },
   server: {
     proxy: { "/api": "http://127.0.0.1:8765" },
   },

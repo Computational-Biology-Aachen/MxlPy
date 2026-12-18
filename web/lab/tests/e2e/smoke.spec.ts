@@ -72,6 +72,16 @@ test("the report renders from its inlined views, light in a dark OS", async ({
       () => getComputedStyle(document.documentElement).colorScheme,
     ),
   ).toBe("light");
+  // the colours follow color-scheme, not only the OS: light here, dark when
+  // the page asks for it
+  const light = await page.evaluate(
+    () => getComputedStyle(document.body).backgroundColor,
+  );
+  const dark = await page.evaluate(() => {
+    document.documentElement.style.colorScheme = "dark";
+    return getComputedStyle(document.body).backgroundColor;
+  });
+  expect(dark).not.toBe(light);
   expect(errors).toEqual([]);
 });
 
@@ -80,20 +90,28 @@ test("the theme toggle sets the colour scheme and keeps it", async ({
 }) => {
   const scheme = () =>
     page.evaluate(() => document.documentElement.style.colorScheme);
+  const background = () =>
+    page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   await page.goto(`/?token=${TOKEN}`);
   await expect(page).toHaveURL(/\/$/);
   expect(await scheme()).toBe("light dark");
   await expect(page.getByRole("radio", { name: "System" })).toBeChecked();
 
+  // a light OS: the toggle alone switches the resolved colours
+  const system = await background();
   await page.getByRole("radio", { name: "Dark" }).check();
   expect(await scheme()).toBe("dark");
+  const dark = await background();
+  expect(dark).not.toBe(system);
   await page.reload();
   expect(await scheme()).toBe("dark");
+  expect(await background()).toBe(dark);
   await expect(page.getByRole("radio", { name: "Dark" })).toBeChecked();
 
   await page.getByRole("radio", { name: "Light" }).check();
   await page.reload();
   expect(await scheme()).toBe("light");
+  expect(await background()).toBe(system);
 
   await page.getByRole("radio", { name: "System" }).check();
   await page.reload();
