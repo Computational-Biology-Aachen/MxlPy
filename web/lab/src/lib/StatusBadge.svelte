@@ -38,13 +38,21 @@
     content: "";
   }
   .passed {
-    --badge-color: color-mix(in srgb, var(--rwth-green) 65%, black);
+    --badge-color: color-mix(
+      in srgb,
+      var(--rwth-green) 65%,
+      light-dark(black, white)
+    );
   }
   .failed {
     --badge-color: var(--color-danger);
   }
   .waiting {
-    --badge-color: color-mix(in srgb, var(--color-accent) 55%, black);
+    --badge-color: color-mix(
+      in srgb,
+      var(--color-accent) 55%,
+      light-dark(black, white)
+    );
     background: rgb(from var(--color-accent) r g b / 22%);
   }
   @keyframes pulse {

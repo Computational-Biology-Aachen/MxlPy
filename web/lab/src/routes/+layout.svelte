@@ -7,6 +7,7 @@
   import { api, formatSeconds, type Tone } from "#lib/api.js";
   import { run } from "#lib/run.svelte.js";
   import StatusBadge from "#lib/StatusBadge.svelte";
+  import ThemeToggle from "#lib/ThemeToggle.svelte";
 
   let { children } = $props();
 
@@ -59,6 +60,7 @@
     {#if overview && !run.connected}
       <StatusBadge tone="neutral">reconnecting</StatusBadge>
     {/if}
+    <ThemeToggle />
   </div>
 </Navbar>
 

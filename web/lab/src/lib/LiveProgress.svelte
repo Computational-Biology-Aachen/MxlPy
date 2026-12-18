@@ -146,7 +146,7 @@
 <style>
   .bar {
     border-radius: var(--radius-full);
-    background: var(--slate-50);
+    background: var(--color-border);
     height: 0.5rem;
     overflow: hidden;
   }

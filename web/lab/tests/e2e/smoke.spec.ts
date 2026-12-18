@@ -74,3 +74,31 @@ test("the report renders from its inlined views, light in a dark OS", async ({
   ).toBe("light");
   expect(errors).toEqual([]);
 });
+
+test("the theme toggle sets the colour scheme and keeps it", async ({
+  page,
+}) => {
+  const scheme = () =>
+    page.evaluate(() => document.documentElement.style.colorScheme);
+  await page.goto(`/?token=${TOKEN}`);
+  await expect(page).toHaveURL(/\/$/);
+  expect(await scheme()).toBe("light dark");
+  await expect(page.getByRole("radio", { name: "System" })).toBeChecked();
+
+  await page.getByRole("radio", { name: "Dark" }).check();
+  expect(await scheme()).toBe("dark");
+  await page.reload();
+  expect(await scheme()).toBe("dark");
+  await expect(page.getByRole("radio", { name: "Dark" })).toBeChecked();
+
+  await page.getByRole("radio", { name: "Light" }).check();
+  await page.reload();
+  expect(await scheme()).toBe("light");
+
+  await page.getByRole("radio", { name: "System" }).check();
+  await page.reload();
+  expect(await scheme()).toBe("light dark");
+  expect(
+    await page.evaluate(() => localStorage.getItem("mxlpy-lab-theme")),
+  ).toBeNull();
+});

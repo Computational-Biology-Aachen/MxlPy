@@ -1,5 +1,11 @@
 @import "@computational-biology-aachen/design/tokens.css";
 
+/* The system's scheme without JavaScript; app.html and the theme toggle
+   set the chosen one on :root (the report pins light). */
+:root {
+  color-scheme: light dark;
+}
+
 body {
   margin: 0;
   background: var(--color-bg);
