@@ -1439,3 +1439,371 @@ def test_zero_delay_is_bit_identical_to_default() -> None:
     t_b, v_b = run(explicit)
     assert np.array_equal(t_a, t_b)
     assert np.array_equal(v_a, v_b)
+
+
+# ---------------------------------------------------------------------------
+# Priority, condition, initial-time firing, chaining (SBML event semantics)
+# ---------------------------------------------------------------------------
+
+
+def set_two_c() -> float:
+    return 2.0
+
+
+def set_twenty() -> float:
+    return 20.0
+
+
+def time_ge_zero(t: float) -> bool:
+    return t >= 0.0
+
+
+def time_gt_zero(t: float) -> bool:
+    return t > 0.0
+
+
+def plus_one(x: float) -> float:
+    return x + 1.0
+
+
+def never_crosses(t: float) -> float:
+    return t + 1.0
+
+
+def _c_at(model: Model, t: float, t_end: float = 10) -> float:
+    c = _sim_x(model, t_end=t_end)["c"]
+    return float(c[c.index <= t + 1e-9].iloc[-1])
+
+
+def _at_t5(model: Model, name: str, fn: Any, target: str = "c", **kwargs: Any) -> Model:
+    return model.add_event(
+        name,
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={target: Derived(fn=fn, args=[])},
+        direction="rising",
+        **kwargs,
+    )
+
+
+def test_priority_runs_higher_first() -> None:
+    model = _at_t5(_ramp_model(), "a", set_one, priority=1.0)
+    model = _at_t5(model, "b", set_two_c, priority=2.0)
+    # b (priority 2) runs first, a last: c=1.
+    assert _c_at(model, 6.0) == 1.0
+
+
+def test_priority_reevaluated_after_each_execution() -> None:
+    model = _at_t5(_ramp_model(), "a", set_ten, priority=Derived(fn=echo_x, args=["y"]))
+    model = _at_t5(model, "b", set_twenty, priority=0.5)
+    model = _at_t5(model, "lift", set_two_c, target="y", priority=1.0)
+    # lift (1) runs first and raises a's priority to y=2 > 0.5: a, then b.
+    # Without re-evaluation a (0) would run after b (0.5) and leave c=10.
+    assert _c_at(model, 6.0) == 20.0
+
+
+def test_no_priority_runs_after_prioritised() -> None:
+    model = _at_t5(_ramp_model(), "a", set_one)
+    model = _at_t5(model, "b", set_two_c, priority=-5.0)
+    assert _c_at(model, 6.0) == 1.0
+
+
+def test_equal_priority_runs_in_declaration_order() -> None:
+    model = _at_t5(_ramp_model(), "a", set_one, priority=1.0)
+    model = _at_t5(model, "b", set_two_c, priority=1.0)
+    assert _c_at(model, 6.0) == 2.0
+
+
+def test_simultaneity_follows_tie_tolerance() -> None:
+    """Events count as simultaneous when their triggers tie within atol * 100."""
+
+    def build(offset: float) -> Model:
+        def late(t: float) -> float:
+            return t - 5.0 - offset
+
+        return _at_t5(_ramp_model(), "b", set_two_c).add_event(
+            "a",
+            late,
+            trigger_args=["time"],
+            assignments={"c": Derived(fn=set_one, args=[])},
+            direction="rising",
+            priority=2.0,
+        )
+
+    # Within the tie tolerance (1e-6 at atol=1e-8): one instant, a first.
+    assert _c_at(build(1e-9), 6.0) == 2.0
+    # Beyond it: b at t=5, a at t=5.001.
+    assert _c_at(build(1e-3), 6.0) == 1.0
+
+
+def _initial_event(condition: Any, **kwargs: Any) -> Model:
+    return _ramp_model().add_event(
+        "init",
+        never_crosses,
+        trigger_args=["time"],
+        assignments={"c": Derived(fn=plus_one, args=["c"])},
+        direction="rising",
+        condition=Derived(fn=condition, args=["time"]),
+        fire_at_initial_time=True,
+        **kwargs,
+    )
+
+
+def test_fire_at_initial_time_uses_exact_condition() -> None:
+    c = _sim_x(_initial_event(time_ge_zero), t_end=5)["c"]
+    assert _rows_near(c, 0.0)[0] == 0.0
+    assert float(c.iloc[-1]) == 1.0
+    # `time > 0` is false at t0, so it doesn't fire there.
+    assert float(_sim_x(_initial_event(time_gt_zero), t_end=5)["c"].iloc[-1]) == 0.0
+
+
+def test_initial_value_true_does_not_fire_at_t0() -> None:
+    c = _sim_x(
+        _ramp_model().add_event(
+            "init",
+            never_crosses,
+            trigger_args=["time"],
+            assignments={"c": Derived(fn=plus_one, args=["c"])},
+            direction="rising",
+            condition=Derived(fn=time_ge_zero, args=["time"]),
+        ),
+        t_end=5,
+    )["c"]
+    assert float(c.iloc[-1]) == 0.0
+
+
+def test_fire_at_initial_time_not_on_continuation() -> None:
+    sim = Simulator(_initial_event(time_ge_zero), integrator=Scipy)
+    sim.simulate(t_end=5)
+    sim.update_variable("y", 3.0)  # integrator rebuild is not a reset
+    sim.simulate(t_end=10)
+    c = sim.get_result().unwrap_or_err().get_variables()["c"]
+    assert float(c.iloc[-1]) == 1.0
+
+
+def test_fire_at_initial_time_in_steady_state() -> None:
+    """The steady-state search restarts at t0, so it fires the event once there."""
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_variable("c", 0.0)
+        .add_parameter("k", 1.0)
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1})
+        .add_event(
+            "init",
+            never_crosses,
+            trigger_args=["time"],
+            assignments={"c": Derived(fn=plus_one, args=["c"])},
+            direction="rising",
+            condition=Derived(fn=time_ge_zero, args=["time"]),
+            fire_at_initial_time=True,
+        )
+    )
+    sim = Simulator(model, integrator=Scipy)
+    sim.simulate(t_end=5)
+    sim.simulate_to_steady_state()
+    c = sim.get_result().unwrap_or_err().get_variables()["c"]
+    assert float(c.iloc[-1]) == 1.0
+    sim2 = Simulator(model, integrator=Scipy).simulate_to_steady_state()
+    c2 = sim2.get_result().unwrap_or_err().get_variables()["c"]
+    assert float(c2.iloc[-1]) == 1.0
+
+
+def test_chaining_fires_newly_true_trigger_at_same_instant() -> None:
+    model = _at_t5(_ramp_model(), "lift", set_one, target="y").add_event(
+        "chained",
+        trigger_a_crosses_half,
+        trigger_args=["y"],
+        assignments={"c": Derived(fn=set_ten, args=[])},
+        direction="rising",
+    )
+    c = _sim_x(model)["c"]
+    assert _rows_near(c, 5.0)[-1] == 10.0
+
+
+def test_values_at_trigger_ignores_earlier_executions_at_same_instant() -> None:
+    model = _at_t5(_ramp_model(), "lift", set_ten, target="y", priority=1.0)
+    model = model.add_event(
+        "copy",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"c": Derived(fn=echo_x, args=["y"])},
+        direction="rising",
+    )
+    assert _c_at(model, 6.0) == 0.0
+    model.remove_event("copy")
+    model.add_event(
+        "copy",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"c": Derived(fn=echo_x, args=["y"])},
+        direction="rising",
+        values_at="execution",
+    )
+    assert _c_at(model, 6.0) == 10.0
+
+
+def test_values_at_execution_with_delay() -> None:
+    model = _ramp_model().add_event(
+        "bump",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=add_ten, args=["x"])},
+        delay=2.0,
+        values_at="execution",
+    )
+    x = _sim_x(model)["x"]
+    # Fire-time x=7 -> 17.
+    assert _rows_near(x, 7.0)[-1] == pytest.approx(17.0, rel=1e-6)
+
+
+def test_derived_delay_evaluated_at_trigger_time() -> None:
+    model = (
+        _ramp_model()
+        .add_parameter("d", 2.0)
+        .add_event(
+            "reset",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            delay=Derived(fn=echo_x, args=["d"]),
+        )
+    )
+    x = _sim_x(model)["x"]
+    assert _rows_near(x, 7.0)[-1] == 0.0
+    assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+    assert "d" not in model.get_unused_parameters()
+
+
+def test_negative_derived_delay_raises_at_trigger_time() -> None:
+    model = (
+        _ramp_model()
+        .add_parameter("d", -1.0)
+        .add_event(
+            "reset",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            delay=Derived(fn=echo_x, args=["d"]),
+        )
+    )
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        Simulator(model, integrator=Scipy).simulate(t_end=10)
+
+
+def test_derived_delay_blocks_steady_state() -> None:
+    model = _ramp_model().add_event(
+        "reset",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=set_zero, args=[])},
+        delay=Derived(fn=set_zero, args=[]),
+    )
+    with pytest.raises(NotImplementedError, match="delayed"):
+        Simulator(model, integrator=Scipy).simulate_to_steady_state()
+
+
+def _flip_k(value: float) -> Any:
+    def fn() -> float:
+        return value
+
+    return fn
+
+
+def _x_dip_model(*, persistent_trigger: bool) -> Model:
+    """x crosses 5 at t=5, dips below 5 on t in (7, 8), crosses again at t=8."""
+
+    def x_minus_5(x: float) -> float:
+        return x - 5.0
+
+    def at(t0: float) -> Any:
+        def fn(t: float) -> float:
+            return t - t0
+
+        return fn
+
+    return (
+        _ramp_model()
+        .add_event(
+            "watch",
+            x_minus_5,
+            trigger_args=["x"],
+            assignments={"c": Derived(fn=plus_one, args=["c"])},
+            direction="rising",
+            delay=3.5,
+            persistent_trigger=persistent_trigger,
+        )
+        .add_event(
+            "down",
+            at(6.0),
+            trigger_args=["time"],
+            assignments={"k": Derived(fn=_flip_k(-1.0), args=[])},
+            direction="rising",
+        )
+        .add_event(
+            "up",
+            at(7.5),
+            trigger_args=["time"],
+            assignments={"k": Derived(fn=_flip_k(1.0), args=[])},
+            direction="rising",
+        )
+    )
+
+
+def test_persistent_trigger_false_cancels_pending_execution() -> None:
+    # Triggered at t=5 (fires at 8.5). The trigger is false on (7, 8) and
+    # true again at 8.5, so only the dip in between can cancel it.
+    assert _c_at(_x_dip_model(persistent_trigger=True), 9.0) == 1.0
+    assert _c_at(_x_dip_model(persistent_trigger=False), 9.0) == 0.0
+
+
+def x_above_4_after_t5(t: float, x: float) -> bool:
+    return t >= 5.0 and x > 4.0
+
+
+def test_persistent_trigger_false_cancels_same_instant_execution() -> None:
+    def build(*, persistent_trigger: bool) -> Model:
+        model = _at_t5(_ramp_model(), "drop", set_zero, target="x", priority=2.0)
+        return model.add_event(
+            "guarded",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"c": Derived(fn=set_one, args=[])},
+            direction="rising",
+            condition=Derived(fn=x_above_4_after_t5, args=["time", "x"]),
+            priority=1.0,
+            persistent_trigger=persistent_trigger,
+        )
+
+    assert _c_at(build(persistent_trigger=True), 6.0) == 1.0
+    assert _c_at(build(persistent_trigger=False), 6.0) == 0.0
+
+
+def test_add_events_passes_new_fields() -> None:
+    cond = Derived(fn=time_ge_zero, args=["time"])
+    event = Event(
+        trigger_fn=trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=set_zero, args=[])},
+        condition=cond,
+        priority=3.0,
+        fire_at_initial_time=True,
+        values_at="execution",
+        persistent_trigger=False,
+    )
+    got = _ramp_model().add_events({"e": event}).get_raw_events(as_copy=False)["e"]
+    assert got.condition is cond
+    assert got.priority == 3.0
+    assert got.fire_at_initial_time
+    assert got.values_at == "execution"
+    assert not got.persistent_trigger
+
+
+def test_invalid_values_at_raises() -> None:
+    with pytest.raises(ValueError, match="values_at"):
+        Event(
+            trigger_fn=trigger_at_t5,
+            trigger_args=["time"],
+            assignments={},
+            values_at="later",  # type: ignore[arg-type]
+        )

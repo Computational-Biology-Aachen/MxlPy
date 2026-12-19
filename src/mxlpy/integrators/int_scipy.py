@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 # the same 1e-6 threshold used before this became configurable).
 _TIE_TRIGGER_ATOL_FACTOR = 100
 
+# Executions at one instant before a chaining cascade counts as runaway.
+_MAX_INSTANT_EXECUTIONS = 10_000
+
 
 __all__ = [
     "Scipy",
@@ -35,18 +38,26 @@ __all__ = [
 _DIRECTION: dict[str, int] = {"rising": 1, "falling": -1, "both": 0}
 
 
+def _priority_key(priority: float | None, decl_index: int) -> tuple[int, float, int]:
+    """Execution order at one instant: higher priority first, None last, then declaration."""
+    if priority is None:
+        return (1, 0.0, decl_index)
+    return (0, -priority, decl_index)
+
+
 class _PendingExecution(NamedTuple):
     """A triggered delayed event waiting for its fire time.
 
     ``updates`` are the assignment values computed from the trigger-time
-    state; they are applied unchanged at ``fire_time`` (absolute model time).
+    state, applied unchanged at ``fire_time`` (absolute model time); None
+    for ``values_at="execution"``, whose values are computed at fire time.
     """
 
     fire_time: float
     trigger_time: float
     decl_index: int
     name: str
-    updates: dict[str, float]
+    updates: dict[str, float] | None
 
     def order(self) -> tuple[float, float, int]:
         """Execution order of pending executions due at the same time."""
@@ -97,6 +108,10 @@ class Scipy(AbstractIntegrator):
     # like _fired_names: kept across integrate()/simulate() calls and
     # integrator rebuilds, cleared only by reset().
     _pending: list[_PendingExecution] = field(default_factory=list)
+    # Whether the initial-time events (fire_at_initial_time) were handled.
+    # Carried like _fired_names, cleared only by reset(), so a simulate()
+    # continuation or the steady-state search never fires them again.
+    _t0_done: bool = False
 
     def __post_init__(self) -> None:
         """Create copy of initial state."""
@@ -108,6 +123,7 @@ class Scipy(AbstractIntegrator):
         self.y0 = self._y0_orig
         self._fired_names = set()
         self._pending = []
+        self._t0_done = False
 
     def _build_scipy_event(self, event: Event) -> Callable[[float, Array], float]:
         """Build a scipy-compatible event callable from an Event.
@@ -164,11 +180,179 @@ class Scipy(AbstractIntegrator):
                 )
                 raise RuntimeError(msg)
 
-    def _fire_pending(self, due: list[_PendingExecution], y: Array) -> None:
-        """Apply ``due`` pending executions to ``y`` in execution order and dequeue them."""
-        for p in sorted(due, key=_PendingExecution.order):
+    def _fire_initial_events(
+        self, t: float, y: Array, suppressed_once: set[str]
+    ) -> Array | None:
+        """Fire the ``fire_at_initial_time`` events whose condition holds at ``t``.
+
+        Only on the first integration after ``reset()``. Returns the
+        post-event state, or None if nothing changed it.
+        """
+        if self._t0_done:
+            return None
+        self._t0_done = True
+        get_dependent = self._get_dependent
+        assert get_dependent is not None  # noqa: S101
+        args = get_dependent(t, y)
+        triggered = [
+            name
+            for name, ev in self._events.items()
+            if ev.fire_at_initial_time
+            and name not in self._fired_names
+            and ev.evaluate_condition(args)
+        ]
+        if not triggered:
+            return None
+        y_post = np.array(y, dtype=float)
+        jumped = self._execute_instant(
+            t, y_post, triggered, self._fired_names, suppressed_once
+        )
+        return y_post if jumped else None
+
+    def _build_cancel_root(self, event: Event) -> Callable[[float, Array], float]:
+        """Root of ``event``'s trigger turning false, for pending-execution cancellation."""
+        get_dependent = self._get_dependent
+        assert get_dependent is not None  # noqa: S101
+
+        def cancel_root(t: float, y: Array) -> float:
+            return event.evaluate_trigger(get_dependent(t, y))
+
+        cancel_root.terminal = True  # type: ignore[attr-defined]
+        cancel_root.direction = -_DIRECTION[event.direction]  # type: ignore[attr-defined]
+        return cancel_root
+
+    def _cancel_candidates(self) -> list[str]:
+        """Events with a pending execution that their trigger turning false cancels."""
+        return list(
+            dict.fromkeys(
+                p.name
+                for p in self._pending
+                if not self._events[p.name].persistent_trigger
+            )
+        )
+
+    def _execute_instant(
+        self,
+        t: float,
+        y: Array,
+        triggered: list[str],
+        fired_names: set[str],
+        suppressed_once: set[str],
+        *,
+        due: list[_PendingExecution] | None = None,
+    ) -> bool:
+        """Execute everything happening at the instant ``t``, updating ``y`` in place.
+
+        1. Due pending executions run first, in ``(fire_time, trigger_time,
+           decl_index)`` order. One with ``persistent_trigger=False`` is
+           dropped if its event's condition is false now; one with
+           ``values_at="execution"`` computes its values now.
+        2. The ``triggered`` events are queued with a snapshot of the
+           post-pending state (their trigger-time values).
+        3. The queue runs in priority order (higher first, re-evaluated after
+           every execution, events without a priority last, ties in
+           declaration order). After each execution, an event whose condition
+           turned true is queued (chaining) and a queued one with
+           ``persistent_trigger=False`` whose condition turned false is
+           dropped. A delayed event is moved to the pending queue instead of
+           executing.
+
+        Returns whether the state jumped (any assignment applied).
+        """
+        get_dependent = self._get_dependent
+        assert get_dependent is not None  # noqa: S101
+        events = self._events
+        decl_index = {name: i for i, name in enumerate(events)}
+
+        args = get_dependent(t, y)
+        cond0 = {name: ev.evaluate_condition(args) for name, ev in events.items()}
+        firing = set(triggered)
+
+        def holds(name: str, cur: dict[str, float]) -> bool:
+            # Events triggered by a root may sit a hair short of their exact
+            # condition (the root finder lands on either side), so for them
+            # only a change of the condition by an assignment counts.
+            now = events[name].evaluate_condition(cur)
+            if name in firing and now == cond0[name]:
+                return True
+            return now
+
+        jumped = False
+        for p in sorted(due or [], key=_PendingExecution.order):
             self._pending.remove(p)
-            self._apply_updates(p.updates, y)
+            event = events[p.name]
+            if not event.persistent_trigger and not holds(p.name, args):
+                continue
+            updates = (
+                p.updates if p.updates is not None else event.apply_assignments(args)
+            )
+            self._apply_updates(updates, y)
+            args = get_dependent(t, y)
+            jumped = True
+
+        # (name, trigger-time snapshot); not a dict, an event can be queued
+        # again after it executed.
+        queue: list[tuple[str, dict[str, float]]] = [
+            (name, args) for name in sorted(triggered, key=decl_index.__getitem__)
+        ]
+        prev = {name: holds(name, args) or name in firing for name in events}
+
+        for _ in range(_MAX_INSTANT_EXECUTIONS):
+            if not queue:
+                return jumped
+            i_next = min(
+                range(len(queue)),
+                key=lambda i: _priority_key(
+                    events[queue[i][0]].evaluate_priority(args),
+                    decl_index[queue[i][0]],
+                ),
+            )
+            name, snapshot = queue.pop(i_next)
+            event = events[name]
+            if not event.persistent_trigger and not holds(name, args):
+                continue
+
+            if event.once:
+                fired_names.add(name)
+            else:
+                suppressed_once.add(name)
+
+            delay = event.evaluate_delay(snapshot)
+            if delay > 0:
+                self._pending.append(
+                    _PendingExecution(
+                        fire_time=t + delay,
+                        trigger_time=t,
+                        decl_index=decl_index[name],
+                        name=name,
+                        updates=(
+                            event.apply_assignments(snapshot)
+                            if event.values_at == "trigger"
+                            else None
+                        ),
+                    )
+                )
+                continue
+
+            source = snapshot if event.values_at == "trigger" else args
+            self._apply_updates(event.apply_assignments(source), y)
+            args = get_dependent(t, y)
+            jumped = True
+
+            now = {n: holds(n, args) for n in events}
+            queued = {n for n, _ in queue}
+            for n, ev in events.items():
+                if not prev[n] and now[n] and n not in fired_names and n not in queued:
+                    queue.append((n, args))
+                elif prev[n] and not now[n] and not ev.persistent_trigger:
+                    queue = [(m, s) for m, s in queue if m != n]
+            prev = now
+
+        msg = (
+            f"Event cascade at t={t} did not terminate after "
+            f"{_MAX_INSTANT_EXECUTIONS} executions"
+        )
+        raise RuntimeError(msg)
 
     def _apply_tied_events(
         self,
@@ -180,6 +364,7 @@ class Scipy(AbstractIntegrator):
         t_seg_start: float,
         y_seg_start: Array,
         pending: list[_PendingExecution] | None = None,
+        cancel: list[str] | None = None,
     ) -> tuple[float, Array, bool] | None:
         """Apply the winning event plus any other active event tied at the same instant.
 
@@ -191,26 +376,23 @@ class Scipy(AbstractIntegrator):
         detected by comparing scipy's per-event root arrays (there is only
         ever one populated), but by evaluating every *other* active event's
         trigger directly at the winning event's `(t_event, y_at_event)`
-        state: a near-zero value there means it crossed at the same instant.
-        A candidate is only accepted as tied if that crossing is actually
-        consistent with its own declared ``direction`` (checked by comparing
-        sign at the segment start against the near-zero value at the event) -
-        otherwise a same-magnitude-but-wrong-direction event would be forced
-        to fire even though scipy would never have reported it standalone.
-        All tied events are then applied together via `Event.apply_assignments`,
-        which chains through a shared ``args`` dict (later assignments see
-        earlier ones' new values); tied events are applied in declaration
-        order (not the arbitrary order scipy happened to report the winning
-        root in) so that chaining is deterministic and matches the order the
-        user wrote them in.
+        state: a near-zero value there (``atol * _TIE_TRIGGER_ATOL_FACTOR``)
+        means it crossed at the same instant. A candidate is only accepted
+        as tied if that crossing is actually consistent with its own declared
+        ``direction`` (checked by comparing sign at the segment start against
+        the near-zero value at the event) - otherwise a
+        same-magnitude-but-wrong-direction event would be forced to fire even
+        though scipy would never have reported it standalone. The tied events
+        then execute together through `_execute_instant` (priority order,
+        declaration order for equal priorities).
 
         Pending delayed executions take part as pseudo-roots (appended after
-        the model events in ``res.t_events``). Every pending execution due
-        within the tie tolerance of the winning time is applied **first**, in
-        ``(fire_time, trigger_time, decl_index)`` order; the model events'
-        triggers are then re-checked, and their assignments computed, from
-        the post-pending state. A tied model event with ``delay > 0`` is
-        queued with its trigger-time values instead of being applied.
+        the model events in ``res.t_events``), followed by the cancellation
+        roots of events with ``persistent_trigger=False`` pending executions.
+        Every pending execution due within the tie tolerance of the winning
+        time runs **first**; a pending execution with
+        ``persistent_trigger=False`` whose condition is false (or whose
+        cancellation root won) is dropped.
 
         Parameters
         ----------
@@ -233,16 +415,20 @@ class Scipy(AbstractIntegrator):
         pending
             Pending executions whose pseudo-roots follow the model events in
             ``res.t_events``, in the same order.
+        cancel
+            Event names whose cancellation roots follow the pending roots.
 
         Returns
         -------
         tuple[float, Array, bool] | None
             ``(t_event, y_post, jumped)`` to resume integration from, where
-            ``jumped`` is False when the only thing that happened was queueing
-            delayed executions (no state jump to record), or None if no event
-            fired in this segment.
+            ``jumped`` is False when nothing changed the state (only queueing
+            or cancelling delayed executions), or None if no event fired in
+            this segment.
 
         """
+        pending = pending or []
+        cancel = cancel or []
         event_names = list(active.keys())
         t_event = float("inf")
         fired_idx = -1
@@ -258,23 +444,31 @@ class Scipy(AbstractIntegrator):
         get_dependent = self._get_dependent
         assert get_dependent is not None  # noqa: S101
         tie_atol = self.atol * _TIE_TRIGGER_ATOL_FACTOR
-
-        y_post = y_at_event.copy()
-        due = [p for p in pending or [] if p.fire_time - t_event < tie_atol]
-        if due:
-            self._fire_pending(due, y_post)
-            args: dict[str, float] = get_dependent(t_event, y_post)
-        else:
-            args = get_dependent(t_event, y_at_event)
+        args = get_dependent(t_event, y_at_event)
         args_start: dict[str, float] = get_dependent(t_seg_start, y_seg_start)
 
-        # Without due pending executions the winner is a model event and is
-        # applied unconditionally (as before delays existed); after pending
-        # executions changed the state, every model event - winner included -
-        # is re-checked against the post-pending state.
-        tied_idxs = set() if due else {fired_idx}
+        n_model = len(event_names)
+        winner_model = fired_idx < n_model
+        cancelled = (
+            {cancel[fired_idx - n_model - len(pending)]}
+            if fired_idx >= n_model + len(pending)
+            else set()
+        )
+        cancelled |= {
+            name for name in cancel if not self._events[name].evaluate_condition(args)
+        }
+        if cancelled:
+            self._pending = [p for p in self._pending if p.name not in cancelled]
+
+        due = [
+            p
+            for p in pending
+            if p.fire_time - t_event < tie_atol and p.name not in cancelled
+        ]
+
+        triggered = [event_names[fired_idx]] if winner_model else []
         for i, name in enumerate(event_names):
-            if i == fired_idx and not due:
+            if winner_model and i == fired_idx:
                 continue
             candidate = active[name]
             if abs(candidate.evaluate_trigger(args)) >= tie_atol:
@@ -289,34 +483,12 @@ class Scipy(AbstractIntegrator):
                 continue
             if candidate.direction == "falling" and trigger_start < 0:
                 continue
-            tied_idxs.add(i)
+            triggered.append(name)
 
-        jumped = bool(due)
-        decl_names = list(self._events)
-        for idx in sorted(tied_idxs):
-            name = event_names[idx]
-            fired_event = active[name]
-            updates = fired_event.apply_assignments(args)
-            if fired_event.delay > 0:
-                self._pending.append(
-                    _PendingExecution(
-                        fire_time=t_event + fired_event.delay,
-                        trigger_time=t_event,
-                        decl_index=decl_names.index(name),
-                        name=name,
-                        updates=updates,
-                    )
-                )
-            else:
-                self._apply_updates(updates, y_post)
-                args.update(updates)
-                jumped = True
-
-            if fired_event.once:
-                fired_names.add(name)
-            else:
-                suppressed_once.add(name)
-
+        y_post = y_at_event.copy()
+        jumped = self._execute_instant(
+            t_event, y_post, triggered, fired_names, suppressed_once, due=due
+        )
         return t_event, y_post, jumped
 
     def _integrate_with_events(self, time_points: Array) -> Result[TimeCourse]:
@@ -347,6 +519,12 @@ class Scipy(AbstractIntegrator):
         # of the simulation when it is the only active event.
         suppressed_once: set[str] = set()
 
+        y_t0 = self._fire_initial_events(t_current, y_current, suppressed_once)
+        if y_t0 is not None:
+            all_t.extend([np.array([t_current]), np.array([t_current])])
+            all_y.extend([y_current[np.newaxis, :], y_t0[np.newaxis, :]])
+            y_current = y_t0
+
         while t_current < t_end - 1e-12:
             # scipy never reports a root at the segment start, so pending
             # executions already due here (delay below the restart eps, fire
@@ -358,13 +536,16 @@ class Scipy(AbstractIntegrator):
                 if p.fire_time <= t_current + 1e-10 * max(t_end - t_current, 1.0)
             ]
             if due:
-                if not all_t:
+                y_due = y_current.copy()
+                if self._execute_instant(
+                    t_current, y_due, [], fired_names, suppressed_once, due=due
+                ):
+                    if not all_t:
+                        all_t.append(np.array([t_current], dtype=float))
+                        all_y.append(y_current[np.newaxis, :])
                     all_t.append(np.array([t_current], dtype=float))
-                    all_y.append(y_current[np.newaxis, :])
-                y_current = y_current.copy()
-                self._fire_pending(due, y_current)
-                all_t.append(np.array([t_current], dtype=float))
-                all_y.append(y_current[np.newaxis, :])
+                    all_y.append(y_due[np.newaxis, :])
+                    y_current = y_due
 
             active = {
                 name: ev
@@ -374,6 +555,10 @@ class Scipy(AbstractIntegrator):
             scipy_events = [self._build_scipy_event(ev) for ev in active.values()]
             pending = list(self._pending)
             scipy_events.extend(self._build_pending_root(p.fire_time) for p in pending)
+            cancel = self._cancel_candidates()
+            scipy_events.extend(
+                self._build_cancel_root(self._events[n]) for n in cancel
+            )
 
             is_buffer_step = bool(suppressed_once)
             seg_end = (
@@ -443,6 +628,7 @@ class Scipy(AbstractIntegrator):
                 t_seg_start=seg_t_start,
                 y_seg_start=seg_y_start,
                 pending=pending,
+                cancel=cancel,
             )
             if fired is None:
                 break
@@ -585,7 +771,7 @@ class Scipy(AbstractIntegrator):
             Integration result containing the steady-state time and values.
 
         """
-        if self._pending or any(ev.delay > 0 for ev in self._events.values()):
+        if self._pending or any(ev.is_delayed for ev in self._events.values()):
             # The steady-state loop doesn't handle the pending queue, and a
             # re-firing delayed event would never drain it.
             msg = "simulate_to_steady_state does not support delayed events"
@@ -594,6 +780,8 @@ class Scipy(AbstractIntegrator):
         # un-fire `once` events - that guarantee is Simulator-lifetime
         # state, only meant to be cleared by an explicit reset() call from the
         # caller, not as a side effect of this internal one.
+        # The search restarts at t0 from the initial state, so the initial-
+        # time events fire again there (reset() clears _t0_done).
         fired_names = self._fired_names
         self.reset()
         self._fired_names = fired_names
@@ -672,6 +860,12 @@ class Scipy(AbstractIntegrator):
         y1 = np.array(self.y0, dtype=float)
         t0 = self.t0
         fired_names = self._fired_names
+        # Initial-time events fire before the first increment, whose buffer
+        # window they then start.
+        suppressed_t0: set[str] = set()
+        y_t0 = self._fire_initial_events(t0, y1, suppressed_t0)
+        if y_t0 is not None:
+            y1 = y_t0
 
         for _ in range(max_steps):
             t_end = t0 + step_size
@@ -680,7 +874,8 @@ class Scipy(AbstractIntegrator):
             hist_t: list[Array] = []
             hist_y: list[Array] = []
             # A buffer window must never survive past an increment boundary.
-            suppressed_once: set[str] = set()
+            suppressed_once: set[str] = suppressed_t0
+            suppressed_t0 = set()
 
             while t_current < t_end - 1e-12:
                 active = {

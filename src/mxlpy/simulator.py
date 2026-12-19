@@ -186,15 +186,17 @@ class Simulator(Generic[M]):
             jac_fn = self._get_jacobian(model)
 
         # update_variable(s)/clear_results() rebuild the integrator (new y0)
-        # without being a "reset" - fired_names and the pending delayed
-        # executions must survive them, since they're only meant to be
+        # without being a "reset" - fired_names, the pending delayed
+        # executions and the initial-time-events flag must survive them, since they're only meant to be
         # cleared by an explicit integrator.reset().
         previous_fired_names: set[str] = set()
         previous_pending: list[_PendingExecution] = []
+        previous_t0_done = False
         if (
             old_integrator := getattr(self, "integrator", None)
         ) is not None and isinstance(old_integrator, Scipy):
             previous_fired_names = old_integrator._fired_names  # noqa: SLF001
+            previous_t0_done = old_integrator._t0_done  # noqa: SLF001
             # The rebuilt integrator's clock restarts at 0 (the elapsed time
             # moves into _time_shift), so pending fire times are shifted
             # into the new clock: each keeps its remaining time to fire.
@@ -229,6 +231,7 @@ class Simulator(Generic[M]):
             self.integrator._param_update_callback = _update_param  # noqa: SLF001
             self.integrator._fired_names = previous_fired_names  # noqa: SLF001
             self.integrator._pending = previous_pending  # noqa: SLF001
+            self.integrator._t0_done = previous_t0_done  # noqa: SLF001
 
     def _get_jacobian(
         self, model: KineticModelBuilder | OdeModelBuilder

@@ -723,6 +723,13 @@ class Term:
         return cast(float, self.fn(*(args[arg] for arg in self.args)))
 
 
+def _check_delay(delay: float) -> float:
+    if not np.isfinite(delay) or delay < 0:
+        msg = f"Event delay must be finite and non-negative, got {delay!r}"
+        raise ValueError(msg)
+    return delay
+
+
 @dataclass(kw_only=True, slots=True)
 class Event:
     """Zero-crossing trigger with state/parameter assignments.
@@ -745,18 +752,51 @@ class Event:
         simulation (until the integrator's ``reset()``).
     delay
         Time between the trigger and the execution of the assignments
-        (default ``0.0``: applied at the trigger instant). The assignment
-        values are computed from the state at **trigger** time and applied
-        unchanged ``delay`` time units later (SBML
-        ``useValuesFromTriggerTime=true``). A repeating event that triggers
-        again while an earlier execution is still pending queues both; a
-        ``once`` event is consumed when it triggers, so it cannot
-        queue a second execution. Pending executions survive repeated
-        ``Simulator.simulate()`` calls (fire times are absolute model times)
-        and are dropped by the integrator's ``reset()``. A delay shorter than
-        the integrator's restart step (``~1e-10`` relative) executes at the
-        restart time. Supported by the Scipy integrator only, and not in
-        ``simulate_to_steady_state``. Must be finite and non-negative.
+        (default ``0.0``: applied at the trigger instant). Either a number or
+        a :class:`Derived`, which is always evaluated at **trigger** time and
+        must then be finite and non-negative (a ``ValueError`` is raised at
+        trigger time otherwise). A repeating event that triggers again while
+        an earlier execution is still pending queues both; a ``once`` event
+        is consumed when it triggers, so it cannot queue a second execution.
+        Pending executions survive repeated ``Simulator.simulate()`` calls
+        (fire times are absolute model times) and are dropped by the
+        integrator's ``reset()``. A delay shorter than the integrator's
+        restart step (``~1e-10`` relative) executes at the restart time.
+        Supported by the Scipy integrator only, and not in
+        ``simulate_to_steady_state`` (a :class:`Derived` delay counts as
+        delayed there even if it evaluates to 0).
+    condition
+        Exact boolean form of the trigger (a :class:`Derived` returning a
+        bool), used for state checks only: firing at the initial time,
+        ``persistent_trigger`` cancellation and chaining (an event whose
+        condition turns true through another event's assignments fires at the
+        same instant). Root finding always uses *trigger_fn*. Defaults to
+        ``trigger_fn(...) > 0`` (``< 0`` for ``direction="falling"``). Needed
+        where ``>`` and ``>=`` differ at the boundary, e.g. ``time > 0`` must
+        not hold at ``t = 0``.
+    priority
+        Execution order of events executing at the same instant: higher runs
+        first. A :class:`Derived` is re-evaluated after every execution at
+        that instant. Events without a priority run after all prioritised
+        ones; equal priorities run in declaration order (deterministic, unlike
+        SBML's random order). Which events count as "the same instant" is
+        decided by the tie tolerance ``atol * 100`` on their trigger values.
+    fire_at_initial_time
+        If ``True`` the event fires at the initial time when its *condition*
+        holds there (SBML ``initialValue=false``). Only on the first
+        integration after the integrator's ``reset()``, never on
+        ``Simulator.simulate()`` continuations.
+    values_at
+        ``"trigger"`` (default): the assignment values are computed from the
+        state at trigger time, so neither a delay nor higher-priority events
+        executed earlier at the same instant change them. ``"execution"``:
+        they are computed when the assignments execute (SBML
+        ``useValuesFromTriggerTime=false``).
+    persistent_trigger
+        If ``False``, an execution that is pending (delayed, or queued behind
+        higher-priority events at the same instant) is cancelled when the
+        *condition* becomes false before it executes (SBML
+        ``persistent=false``). Default ``True``: it executes regardless.
 
     Examples
     --------
@@ -777,13 +817,57 @@ class Event:
     assignments: dict[str, Derived]
     direction: Literal["rising", "falling", "both"] = "both"
     once: bool = False
-    delay: float = 0.0
+    delay: float | Derived = 0.0
+    condition: Derived | None = None
+    priority: float | Derived | None = None
+    fire_at_initial_time: bool = False
+    values_at: Literal["trigger", "execution"] = "trigger"
+    persistent_trigger: bool = True
 
     def __post_init__(self) -> None:
-        """Validate the delay."""
-        if not np.isfinite(self.delay) or self.delay < 0:
-            msg = f"Event delay must be finite and non-negative, got {self.delay!r}"
+        """Validate the delay and values_at."""
+        if not isinstance(self.delay, Derived):
+            _check_delay(self.delay)
+        if self.values_at not in ("trigger", "execution"):
+            msg = (
+                "Event values_at must be 'trigger' or 'execution', "
+                f"got {self.values_at!r}"
+            )
             raise ValueError(msg)
+
+    @property
+    def is_delayed(self) -> bool:
+        """Whether the event may execute after its trigger time."""
+        return isinstance(self.delay, Derived) or self.delay > 0
+
+    def evaluate_delay(self, args: dict[str, Any]) -> float:
+        """Evaluate the delay at trigger time; raise if negative or not finite."""
+        if isinstance(self.delay, Derived):
+            return _check_delay(float(self.delay.calculate(args)))
+        return self.delay
+
+    def evaluate_priority(self, args: dict[str, Any]) -> float | None:
+        """Evaluate the priority, or None if the event has none."""
+        if isinstance(self.priority, Derived):
+            return float(self.priority.calculate(args))
+        return self.priority
+
+    def evaluate_condition(self, args: dict[str, Any]) -> bool:
+        """Evaluate the exact boolean condition (default: sign of the trigger)."""
+        if self.condition is not None:
+            return bool(self.condition.calculate(args))
+        value = self.evaluate_trigger(args)
+        return value < 0 if self.direction == "falling" else value > 0
+
+    def iter_args(self) -> list[str]:
+        """Every model name the event reads (trigger, condition, delay, priority, assignments)."""
+        args = list(self.trigger_args)
+        for derived in (self.condition, self.delay, self.priority):
+            if isinstance(derived, Derived):
+                args.extend(derived.args)
+        for assignment in self.assignments.values():
+            args.extend(assignment.args)
+        return args
 
     def __repr__(self) -> str:
         """Return default representation."""

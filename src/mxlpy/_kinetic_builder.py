@@ -487,6 +487,11 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             for target, assignment in event.assignments.items():
                 if not _check_function_arity(assignment.fn, len(assignment.args)):
                     raise ArityMismatchError(target, assignment.fn, assignment.args)
+            for derived in (event.condition, event.delay, event.priority):
+                if isinstance(derived, Derived) and not _check_function_arity(
+                    derived.fn, len(derived.args)
+                ):
+                    raise ArityMismatchError(event_name, derived.fn, derived.args)
 
         # Sort derived & reactions
         available = (
@@ -1196,9 +1201,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         for term in self._terms.values():
             args.update(term.args)
         for event in self._events.values():
-            args.update(event.trigger_args)
-            for assignment in event.assignments.values():
-                args.update(assignment.args)
+            args.update(event.iter_args())
 
         return set(self._parameters).difference(args)
 
@@ -2506,6 +2509,9 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         # Trigger args and assignment targets/args of events
         for event in self._events.values():
             event.trigger_args = rename_args(event.trigger_args)
+            for derived in (event.condition, event.delay, event.priority):
+                if isinstance(derived, Derived):
+                    derived.args = rename_args(derived.args)
             renamed_assignments: dict[str, Derived] = {}
             for target, assignment in event.assignments.items():
                 assignment.args = rename_args(assignment.args)
@@ -2735,7 +2741,12 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         assignments: dict[str, Derived],
         direction: Literal["rising", "falling", "both"] = "both",
         once: bool = False,
-        delay: float = 0.0,
+        delay: float | Derived = 0.0,
+        condition: Derived | None = None,
+        priority: float | Derived | None = None,
+        fire_at_initial_time: bool = False,
+        values_at: Literal["trigger", "execution"] = "trigger",
+        persistent_trigger: bool = True,
     ) -> Self:
         """Add an event to the model.
 
@@ -2773,11 +2784,24 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             If ``True`` the event fires only once (until the integrator's
             ``reset()``); by default it fires on every crossing.
         delay
-            Time between trigger and execution (default ``0.0``). Assignment
-            values are computed at trigger time and applied ``delay`` later;
-            see :class:`Event` for the stacking / fire-once semantics. Scipy
-            integrator only; ``simulate_to_steady_state`` raises for models
-            with delayed events.
+            Time between trigger and execution (default ``0.0``), a number or
+            a :class:`Derived` evaluated at trigger time; see :class:`Event`
+            for the stacking / fire-once semantics. Scipy integrator only;
+            ``simulate_to_steady_state`` raises for models with delayed events.
+        condition
+            Exact boolean form of the trigger, for state checks (initial time,
+            ``persistent_trigger``, chaining); see :class:`Event`.
+        priority
+            Execution order at the same instant (higher first); see
+            :class:`Event`.
+        fire_at_initial_time
+            Fire at the initial time if *condition* holds there.
+        values_at
+            Compute assignment values at ``"trigger"`` (default) or
+            ``"execution"`` time.
+        persistent_trigger
+            If ``False``, a pending execution is cancelled when *condition*
+            becomes false before it executes.
 
         Returns
         -------
@@ -2803,6 +2827,11 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             direction=direction,
             once=once,
             delay=delay,
+            condition=condition,
+            priority=priority,
+            fire_at_initial_time=fire_at_initial_time,
+            values_at=values_at,
+            persistent_trigger=persistent_trigger,
         )
         self._insert_id(name=name, ctx="event")
         self._events[name] = event
@@ -2835,6 +2864,11 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 direction=event.direction,
                 once=event.once,
                 delay=event.delay,
+                condition=event.condition,
+                priority=event.priority,
+                fire_at_initial_time=event.fire_at_initial_time,
+                values_at=event.values_at,
+                persistent_trigger=event.persistent_trigger,
             )
         return self
 
