@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
@@ -586,7 +586,7 @@ def test_apply_tied_events_applies_in_declaration_order() -> None:
     )
 
     assert fired is not None
-    _, y_post = fired
+    _, y_post, _ = fired
     result_idx = integrator._var_names.index("result")
     assert float(y_post[result_idx]) == pytest.approx(10.0)
 
@@ -1078,3 +1078,345 @@ def test_add_event_assignment_arity_mismatch_raises() -> None:
     )
     with pytest.raises(ArityMismatchError):
         Simulator(model, integrator=Scipy)
+
+
+# ---------------------------------------------------------------------------
+# Tests: delayed events
+# ---------------------------------------------------------------------------
+# Base model: x(t) = t (dx/dt = k = 1), y and c constant unless assigned.
+
+
+def echo_time(t: float) -> float:
+    return t
+
+
+def add_ten(x: float) -> float:
+    return x + 10.0
+
+
+def set_one() -> float:
+    return 1.0
+
+
+def echo_x(x: float) -> float:
+    return x
+
+
+def trigger_t2_and_t4(t: float) -> float:
+    # Crosses zero at t=2 (falling) and t=4 (rising).
+    return (t - 2.0) * (t - 4.0)
+
+
+def _ramp_model() -> Model:
+    return (
+        Model()
+        .add_variable("x", 0.0)
+        .add_variable("y", 0.0)
+        .add_variable("c", 0.0)
+        .add_parameter("k", 1.0)
+        .add_reaction("v", constant_rate, args=["k"], stoichiometry={"x": 1})
+    )
+
+
+def _ramp_with_delayed_reset(delay: float = 2.0) -> Model:
+    """At t=5, reset x to 0 after `delay`."""
+    return _ramp_model().add_event(
+        "reset",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=set_zero, args=[])},
+        delay=delay,
+    )
+
+
+def _rows_near(series: Any, t: float, atol: float = 1e-8) -> np.ndarray:
+    return series[np.isclose(series.index, t, rtol=0.0, atol=atol)].to_numpy()
+
+
+def _sim_x(model: Model, **kwargs: Any) -> Any:
+    sim = Simulator(model, integrator=Scipy)
+    if "time_points" in kwargs:
+        sim.simulate_time_course(kwargs["time_points"])
+    else:
+        sim.simulate(t_end=kwargs.get("t_end", 10))
+    return sim.get_result().unwrap_or_err().get_variables()
+
+
+def test_delayed_variable_reset_fires_at_trigger_plus_delay() -> None:
+    x = _sim_x(_ramp_with_delayed_reset())["x"]
+    # No jump (and no extra row) at the trigger time.
+    assert len(_rows_near(x, 5.0)) <= 1
+    assert float(x[x.index < 7].iloc[-1]) < 7.0 + 1e-6
+    assert float(x[x.index < 7 - 1e-6].iloc[-1]) > 6.0
+    # The fire time gets the post-assignment row.
+    assert _rows_near(x, 7.0)[-1] == 0.0
+    assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+
+
+def test_delayed_parameter_assignment() -> None:
+    model = _ramp_model().add_event(
+        "stop",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"k": Derived(fn=set_zero, args=[])},
+        delay=2.0,
+    )
+    x = _sim_x(model)["x"]
+    assert float(x.iloc[-1]) == pytest.approx(7.0, rel=1e-6)
+
+
+def test_delayed_assignment_uses_trigger_time_values() -> None:
+    model = _ramp_model().add_event(
+        "bump",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=add_ten, args=["x"])},
+        delay=2.0,
+    )
+    x = _sim_x(model)["x"]
+    # Trigger-time x=5 -> 15 at t=7 (fire-time state would give 17).
+    assert _rows_near(x, 7.0)[-1] == pytest.approx(15.0, rel=1e-6)
+    assert float(x.iloc[-1]) == pytest.approx(18.0, rel=1e-6)
+
+
+def test_retrigger_while_pending_stacks_executions() -> None:
+    model = _ramp_model().add_event(
+        "mark",
+        trigger_t2_and_t4,
+        trigger_args=["time"],
+        assignments={"c": Derived(fn=echo_time, args=["time"])},
+        delay=3.0,
+    )
+    c = _sim_x(model, t_end=8)["c"]
+    assert float(c[c.index < 5 - 1e-6].iloc[-1]) == 0.0
+    assert _rows_near(c, 5.0)[-1] == pytest.approx(2.0, rel=1e-6)
+    assert float(c[(c.index > 5.1) & (c.index < 6.9)].iloc[0]) == pytest.approx(
+        2.0, rel=1e-6
+    )
+    assert _rows_near(c, 7.0)[-1] == pytest.approx(4.0, rel=1e-6)
+    assert float(c.iloc[-1]) == pytest.approx(4.0, rel=1e-6)
+
+
+def test_fire_once_delayed_event_is_consumed_at_trigger_time() -> None:
+    model = _ramp_model().add_event(
+        "mark",
+        trigger_t2_and_t4,
+        trigger_args=["time"],
+        assignments={"c": Derived(fn=echo_time, args=["time"])},
+        delay=3.0,
+        persistent=False,
+    )
+    sim = Simulator(model, integrator=Scipy)
+    sim.simulate(t_end=3)
+    integrator = sim.integrator
+    assert isinstance(integrator, Scipy)
+    assert "mark" in integrator._fired_names
+    assert len(integrator._pending) == 1
+    sim.simulate(t_end=8)
+    assert integrator._pending == []
+    c = sim.get_result().unwrap_or_err().get_variables()["c"]
+    # Only the t=2 trigger executes (at t=5); the crossing at t=4 queues nothing.
+    assert float(c.iloc[-1]) == pytest.approx(2.0, rel=1e-6)
+
+
+def test_pending_execution_carries_across_simulate_calls() -> None:
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim.simulate(t_end=6)
+    integrator = sim.integrator
+    assert isinstance(integrator, Scipy)
+    assert [p.fire_time for p in integrator._pending] == [pytest.approx(7.0)]
+    sim.simulate(t_end=10)
+    x = sim.get_result().unwrap_or_err().get_variables()["x"]
+    rows = _rows_near(x, 7.0)
+    assert rows[-1] == 0.0
+    assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+
+
+def test_reset_clears_pending_executions() -> None:
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim.simulate(t_end=6)
+    integrator = sim.integrator
+    assert isinstance(integrator, Scipy)
+    assert len(integrator._pending) == 1
+    integrator.reset()
+    assert integrator._pending == []
+
+
+def test_update_variable_keeps_pending_executions() -> None:
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim.simulate(t_end=6)
+    sim.update_variable("y", 1.0)
+    integrator = sim.integrator
+    assert isinstance(integrator, Scipy)
+    assert len(integrator._pending) == 1
+    sim.simulate(t_end=10)
+    x = sim.get_result().unwrap_or_err().get_variables()["x"]
+    assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+
+
+def test_delayed_fire_between_output_points() -> None:
+    x = _sim_x(_ramp_with_delayed_reset(), time_points=[0.0, 6.5, 7.5, 10.0])["x"]
+    assert float(x[7.5]) == pytest.approx(0.5, rel=1e-6)
+    assert float(x[10.0]) == pytest.approx(3.0, rel=1e-6)
+
+
+def test_delayed_fire_at_requested_output_point() -> None:
+    x = _sim_x(_ramp_with_delayed_reset(), time_points=[0.0, 7.0, 10.0])["x"]
+    rows = _rows_near(x, 7.0)
+    assert len(rows) >= 1
+    assert rows[-1] == 0.0
+    assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+
+
+@pytest.mark.parametrize("delay", [5.0, 5.0 - 5e-13])
+def test_delayed_fire_at_t_end(delay: float) -> None:
+    sim = Simulator(_ramp_with_delayed_reset(delay), integrator=Scipy)
+    sim.simulate(t_end=10)
+    x = sim.get_result().unwrap_or_err().get_variables()["x"]
+    integrator = sim.integrator
+    assert isinstance(integrator, Scipy)
+    assert integrator._pending == []
+    assert float(x.iloc[-1]) == 0.0
+
+
+def test_pending_times_closer_than_eps_both_fire_in_order() -> None:
+    model = (
+        _ramp_model()
+        .add_event(
+            "first",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={
+                "x": Derived(fn=set_one, args=[]),
+                "y": Derived(fn=set_one, args=[]),
+            },
+            delay=2.0,
+        )
+        .add_event(
+            "second",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_two, args=[])},
+            delay=2.0 + 1e-12,
+        )
+    )
+    v = _sim_x(model)
+    assert float(v["y"].iloc[-1]) == 1.0
+    # "second" fires last, so x restarts from 2 at t~7.
+    assert float(v["x"].iloc[-1]) == pytest.approx(5.0, rel=1e-6)
+
+
+def test_delay_below_restart_eps_fires_at_restart_time() -> None:
+    x = _sim_x(_ramp_with_delayed_reset(1e-13))["x"]
+    assert float(x.iloc[-1]) == pytest.approx(5.0, rel=1e-6)
+
+
+def test_pending_time_inside_buffer_window() -> None:
+    model = (
+        _ramp_model()
+        .add_event(
+            "mark",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"y": Derived(fn=set_one, args=[])},
+        )
+        .add_event(
+            "reset",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            delay=1e-7,
+        )
+    )
+    v = _sim_x(model)
+    assert float(v["y"].iloc[-1]) == 1.0
+    assert float(v["x"].iloc[-1]) == pytest.approx(5.0, rel=1e-6)
+
+
+def test_root_tied_with_pending_sees_post_pending_state() -> None:
+    def trigger_at_t7(t: float) -> float:
+        return t - 7.0
+
+    model = _ramp_with_delayed_reset().add_event(  # x -> 0 at t=7
+        "copy",
+        trigger_at_t7,
+        trigger_args=["time"],
+        assignments={"y": Derived(fn=echo_x, args=["x"])},
+    )
+    v = _sim_x(model)
+    # Pending reset is applied first, so the root's assignment sees x=0.
+    assert float(v["y"].iloc[-1]) == 0.0
+    assert float(v["x"].iloc[-1]) == pytest.approx(3.0, rel=1e-6)
+
+
+@pytest.mark.parametrize("delay", [-1.0, math.nan, math.inf])
+def test_invalid_delay_raises(delay: float) -> None:
+    with pytest.raises(ValueError, match="delay"):
+        Event(
+            trigger_fn=trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            delay=delay,
+        )
+    model = Model().add_variable("x", 1.0)
+    with pytest.raises(ValueError, match="delay"):
+        model.add_event(
+            "ev",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            delay=delay,
+        )
+    assert model.get_event_names() == []
+    # The name was not registered, so it can still be used.
+    model.add_event(
+        "ev",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=set_zero, args=[])},
+    )
+
+
+def test_add_events_passes_delay() -> None:
+    model = _ramp_model().add_events(
+        {
+            "reset": Event(
+                trigger_fn=trigger_at_t5,
+                trigger_args=["time"],
+                assignments={"x": Derived(fn=set_zero, args=[])},
+                delay=2.0,
+            )
+        }
+    )
+    assert model.get_raw_events()["reset"].delay == 2.0
+
+
+def test_steady_state_with_delayed_event_raises() -> None:
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    with pytest.raises(NotImplementedError, match="delayed"):
+        sim.simulate_to_steady_state()
+
+
+def test_zero_delay_is_bit_identical_to_default() -> None:
+    def run(model: Model) -> tuple[np.ndarray, np.ndarray]:
+        v = _sim_x(model, t_end=10)
+        return v.index.to_numpy(), v.to_numpy()
+
+    default = _decay_model_with_dose()
+    explicit = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_parameter("k", 0.1)
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1})
+        .add_event(
+            "dose",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_two, args=[])},
+            delay=0.0,
+        )
+    )
+    t_a, v_a = run(default)
+    t_b, v_b = run(explicit)
+    assert np.array_equal(t_a, t_b)
+    assert np.array_equal(v_a, v_b)

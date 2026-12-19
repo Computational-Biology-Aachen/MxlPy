@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mxlpy.integrators import IntegratorProtocol, IntegratorType
+    from mxlpy.integrators.int_scipy import _PendingExecution
     from mxlpy.types import ArrayLike
 
 _LOGGER = logging.getLogger(__name__)
@@ -185,13 +186,26 @@ class Simulator(Generic[M]):
             jac_fn = self._get_jacobian(model)
 
         # update_variable(s)/clear_results() rebuild the integrator (new y0)
-        # without being a "reset" - fired_names must survive them, since it's
-        # only meant to be cleared by an explicit integrator.reset().
+        # without being a "reset" - fired_names and the pending delayed
+        # executions must survive them, since they're only meant to be
+        # cleared by an explicit integrator.reset().
         previous_fired_names: set[str] = set()
+        previous_pending: list[_PendingExecution] = []
         if (
             old_integrator := getattr(self, "integrator", None)
         ) is not None and isinstance(old_integrator, Scipy):
             previous_fired_names = old_integrator._fired_names  # noqa: SLF001
+            # The rebuilt integrator's clock restarts at 0 (the elapsed time
+            # moves into _time_shift), so pending fire times are shifted
+            # into the new clock: each keeps its remaining time to fire.
+            shift = float(old_integrator.t0)
+            previous_pending = [
+                p._replace(
+                    fire_time=p.fire_time - shift,
+                    trigger_time=p.trigger_time - shift,
+                )
+                for p in old_integrator._pending  # noqa: SLF001
+            ]
 
         y0 = self.y0
         self.integrator = self._integrator_type(
@@ -214,6 +228,7 @@ class Simulator(Generic[M]):
             self.integrator._get_dependent = model.get_dependent  # noqa: SLF001
             self.integrator._param_update_callback = _update_param  # noqa: SLF001
             self.integrator._fired_names = previous_fired_names  # noqa: SLF001
+            self.integrator._pending = previous_pending  # noqa: SLF001
 
     def _get_jacobian(
         self, model: KineticModelBuilder | OdeModelBuilder

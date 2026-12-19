@@ -742,6 +742,20 @@ class Event:
     persistent
         If ``True`` the event fires every time the trigger crosses zero.
         If ``False`` it fires once and is disabled for the rest of the simulation.
+    delay
+        Time between the trigger and the execution of the assignments
+        (default ``0.0``: applied at the trigger instant). The assignment
+        values are computed from the state at **trigger** time and applied
+        unchanged ``delay`` time units later (SBML
+        ``useValuesFromTriggerTime=true``). A persistent event that triggers
+        again while an earlier execution is still pending queues both; a
+        non-persistent event is consumed when it triggers, so it cannot
+        queue a second execution. Pending executions survive repeated
+        ``Simulator.simulate()`` calls (fire times are absolute model times)
+        and are dropped by the integrator's ``reset()``. A delay shorter than
+        the integrator's restart step (``~1e-10`` relative) executes at the
+        restart time. Supported by the Scipy integrator only, and not in
+        ``simulate_to_steady_state``. Must be finite and non-negative.
 
     Examples
     --------
@@ -762,6 +776,13 @@ class Event:
     assignments: dict[str, Derived]
     direction: Literal["rising", "falling", "both"] = "both"
     persistent: bool = True
+    delay: float = 0.0
+
+    def __post_init__(self) -> None:
+        """Validate the delay."""
+        if not np.isfinite(self.delay) or self.delay < 0:
+            msg = f"Event delay must be finite and non-negative, got {self.delay!r}"
+            raise ValueError(msg)
 
     def __repr__(self) -> str:
         """Return default representation."""

@@ -2735,6 +2735,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         assignments: dict[str, Derived],
         direction: Literal["rising", "falling", "both"] = "both",
         persistent: bool = True,
+        delay: float = 0.0,
     ) -> Self:
         """Add an event to the model.
 
@@ -2770,6 +2771,12 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             or ``"both"``.
         persistent
             If ``True`` the event can fire multiple times.
+        delay
+            Time between trigger and execution (default ``0.0``). Assignment
+            values are computed at trigger time and applied ``delay`` later;
+            see :class:`Event` for the stacking / fire-once semantics. Scipy
+            integrator only; ``simulate_to_steady_state`` raises for models
+            with delayed events.
 
         Returns
         -------
@@ -2786,14 +2793,18 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 )
                 raise KeyError(msg)
 
-        self._insert_id(name=name, ctx="event")
-        self._events[name] = Event(
+        # Built before _insert_id so an invalid delay doesn't leave the name
+        # registered without an event.
+        event = Event(
             trigger_fn=trigger_fn,
             trigger_args=trigger_args,
             assignments=assignments,
             direction=direction,
             persistent=persistent,
+            delay=delay,
         )
+        self._insert_id(name=name, ctx="event")
+        self._events[name] = event
         return self
 
     def add_events(self, events: Mapping[str, Event]) -> Self:
@@ -2822,6 +2833,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 assignments=event.assignments,
                 direction=event.direction,
                 persistent=event.persistent,
+                delay=event.delay,
             )
         return self
 
