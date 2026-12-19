@@ -574,6 +574,9 @@ def test_apply_tied_events_applies_in_declaration_order() -> None:
             trigger_fn=always_zero,
             trigger_args=[],
             assignments={"result": Derived(fn=echo_shared, args=["shared"])},
+            # With the default values_at="trigger" it would read the
+            # trigger-time `shared` whatever the order (SBML semantics).
+            values_at="execution",
         ),
     }
 
@@ -586,6 +589,7 @@ def test_apply_tied_events_applies_in_declaration_order() -> None:
     integrator = Scipy(rhs=dummy_rhs, y0=(0.0, 0.0))
     integrator._var_names = ["shared", "result"]
     integrator._get_dependent = get_dependent
+    integrator._events = events
 
     class _FakeRes:
         def __init__(self) -> None:
@@ -1551,7 +1555,8 @@ def _initial_event(condition: Any, **kwargs: Any) -> Model:
 
 def test_fire_at_initial_time_uses_exact_condition() -> None:
     c = _sim_x(_initial_event(time_ge_zero), t_end=5)["c"]
-    assert _rows_near(c, 0.0)[0] == 0.0
+    # It fires before the integration starts: t0 reports the post-event value.
+    assert _rows_near(c, 0.0)[-1] == 1.0
     assert float(c.iloc[-1]) == 1.0
     # `time > 0` is false at t0, so it doesn't fire there.
     assert float(_sim_x(_initial_event(time_gt_zero), t_end=5)["c"].iloc[-1]) == 0.0
@@ -1807,3 +1812,32 @@ def test_invalid_values_at_raises() -> None:
             assignments={},
             values_at="later",  # type: ignore[arg-type]
         )
+
+
+def _y_above_half(y: float) -> float:
+    return y - 0.5
+
+
+def test_delayed_execution_triggers_chained_event() -> None:
+    """An event a delayed assignment sets off fires at the same instant."""
+    model = (
+        _ramp_model()
+        .add_event(
+            "raise_y",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"y": Derived(fn=set_one, args=[])},
+            delay=2.0,
+        )
+        .add_event(
+            "follow",
+            _y_above_half,
+            trigger_args=["y"],
+            assignments={"c": Derived(fn=set_one, args=[])},
+            direction="rising",
+        )
+    )
+    c = _sim_x(model)["c"]
+    assert float(c[c.index < 7 - 1e-6].iloc[-1]) == 0.0
+    assert _rows_near(c, 7.0)[-1] == 1.0
+    assert float(c.iloc[-1]) == 1.0

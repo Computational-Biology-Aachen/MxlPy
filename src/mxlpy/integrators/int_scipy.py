@@ -295,7 +295,19 @@ class Scipy(AbstractIntegrator):
         queue: list[tuple[str, dict[str, float]]] = [
             (name, args) for name in sorted(triggered, key=decl_index.__getitem__)
         ]
-        prev = {name: holds(name, args) or name in firing for name in events}
+        # An event whose condition a due pending execution turned true is
+        # queued too: the integration restarts with its trigger already past
+        # zero, so no root would report it.
+        now = {name: holds(name, args) for name in events}
+        queue.extend(
+            (name, args)
+            for name in events
+            if now[name]
+            and not cond0[name]
+            and name not in firing
+            and name not in fired_names
+        )
+        prev = {name: now[name] or name in firing for name in events}
 
         for _ in range(_MAX_INSTANT_EXECUTIONS):
             if not queue:

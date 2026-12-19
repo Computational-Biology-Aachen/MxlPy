@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Generic, Self, cast, overload
 
 import numpy as np
@@ -173,9 +174,13 @@ class Simulator(Generic[M]):
     def _initialise_integrator(self) -> None:
         events = self.model._events  # noqa: SLF001
         integrator_type = self._integrator_type
-        supports_events = isinstance(integrator_type, type) and issubclass(
-            integrator_type, Scipy
+        # Unwrap partial(Scipy, atol=..., ...) to the class it configures
+        base_type = (
+            integrator_type.func
+            if isinstance(integrator_type, partial)
+            else integrator_type
         )
+        supports_events = isinstance(base_type, type) and issubclass(base_type, Scipy)
         if events and not supports_events:
             msg = "Events require the Scipy integrator; switch with integrator=Scipy"
             raise NotImplementedError(msg)

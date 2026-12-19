@@ -110,10 +110,11 @@ def trigger_to_root(trigger: sympy.Basic) -> tuple[sympy.Expr, sympy.Basic]:
         zero; ``condition`` is the exact boolean.
 
     """
+    # A Symbol is both an Expr and a Boolean; a numeric trigger is any Expr
     cond = (
-        trigger
-        if isinstance(trigger, sympy.logic.boolalg.Boolean)
-        else sympy.Ne(trigger, 0)
+        sympy.Ne(trigger, 0)
+        if isinstance(trigger, sympy.Expr)
+        else cast(sympy.logic.boolalg.Boolean, trigger)
     )
     root = _continuous_root(cond)
     if root is None:
@@ -139,8 +140,7 @@ def _convert_event(
         if target not in model.variables and target not in model.parameters:
             msg = (
                 f"Event {name!r} assigns to {target!r}, which is not a variable "
-                "or parameter (e.g. a species-reference stoichiometry); not "
-                "supported"
+                "or parameter; not supported"
             )
             raise NotImplementedError(msg)
     root, cond = trigger_to_root(event.trigger)

@@ -155,9 +155,14 @@ def test_read_event_matches_hand_built_model(tmp_path: Path) -> None:
     assert got[-1] == pytest.approx(5.0 * math.exp(-2.0), rel=1e-5)
 
 
-def test_read_event_stoichiometry_target_raises(tmp_path: Path) -> None:
-    with pytest.raises(NotImplementedError, match="sr1"):
-        read(_write_sbml(tmp_path, "sr1"), via_temp_file=False)
+def test_read_event_stoichiometry_target(tmp_path: Path) -> None:
+    # pysbml turns a non-constant speciesReference into a variable the
+    # stoichiometry reads, so an event can assign it like any variable.
+    model = read(_write_sbml(tmp_path, "sr1"), via_temp_file=False)
+    assert list(model.get_raw_events()["dose"].assignments) == ["sr1"]
+    stoich = model.get_raw_reactions()["decay"].stoichiometry["S1"]
+    assert isinstance(stoich, Derived)
+    assert stoich.args == ["sr1"]
 
 
 def test_write_model_with_events_raises(tmp_path: Path) -> None:
