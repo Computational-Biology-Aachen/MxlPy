@@ -287,8 +287,8 @@ def test_direction_rising_only() -> None:
     assert float(x.iloc[-1]) > 0.4
 
 
-def test_persistent_false_fires_once() -> None:
-    """A non-persistent event fires at most once."""
+def test_once_fires_once() -> None:
+    """A `once` event fires at most once."""
 
     def trigger_growing(x: float) -> float:
         return x - 0.3
@@ -310,7 +310,7 @@ def test_persistent_false_fires_once() -> None:
             trigger_args=["x"],
             # Reset to small positive so growth can resume; x=0 stays at 0.
             assignments={"x": Derived(fn=set_small, args=[])},
-            persistent=False,
+            once=True,
         )
     )
     sim = Simulator(model, integrator=Scipy)
@@ -319,9 +319,28 @@ def test_persistent_false_fires_once() -> None:
     x = variables["x"]
 
     # After first reset (x→0.01), x grows again and will pass 0.3 again.
-    # Because persistent=False the event does NOT fire a second time,
+    # Because once=True the event does NOT fire a second time,
     # so x keeps growing past 0.3 and should be >> 0.3 at t=10.
     assert float(x.iloc[-1]) > 0.3
+
+
+def test_old_persistent_kwarg_raises() -> None:
+    """The removed `persistent=` kwarg fails loudly instead of changing meaning."""
+    with pytest.raises(TypeError):
+        Model().add_variable("x", 0.0).add_event(
+            "e",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=set_zero, args=[])},
+            persistent=False,  # type: ignore[call-arg]
+        )
+    with pytest.raises(TypeError):
+        Event(
+            trigger_fn=trigger_at_t5,
+            trigger_args=["time"],
+            assignments={},
+            persistent=False,  # type: ignore[call-arg]
+        )
 
 
 def test_non_scipy_integrator_with_events_raises() -> None:
@@ -755,7 +774,7 @@ def test_event_trigger_can_reference_dynamic_derived_variable() -> None:
             trigger_ratio_above_5,
             trigger_args=["r"],
             assignments={"x": Derived(fn=set_half, args=[])},
-            persistent=False,
+            once=True,
         )
     )
     sim = Simulator(model, integrator=Scipy)
@@ -768,7 +787,7 @@ def test_event_trigger_can_reference_dynamic_derived_variable() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Regression tests: persistent refiring and cross-call one-shot suppression
+# Regression tests: repeating-event refiring and cross-call one-shot suppression
 # ---------------------------------------------------------------------------
 
 
@@ -784,8 +803,8 @@ def increment(count: float) -> float:
     return count + 1.0
 
 
-def test_persistent_event_refires_as_sole_active_event() -> None:
-    """A persistent event must keep refiring even when it is the only event.
+def test_repeating_event_refires_as_sole_active_event() -> None:
+    """A repeating event must keep refiring even when it is the only event.
 
     x(t) = sin(2t)/2 has rising zero-crossings at t = 0, pi, 2*pi, 3*pi, ...
     Over [0, 10] that is 3 rising crossings after t=0 (~3.14, ~6.28, ~9.42).
@@ -810,7 +829,7 @@ def test_persistent_event_refires_as_sole_active_event() -> None:
     assert float(fire_count.iloc[-1]) >= 3
 
 
-def test_persistent_false_stays_fired_across_simulate_calls() -> None:
+def test_once_stays_fired_across_simulate_calls() -> None:
     """A one-shot event fired in one simulate() call must stay fired in the next."""
 
     def trigger_growing(x: float) -> float:
@@ -833,7 +852,7 @@ def test_persistent_false_stays_fired_across_simulate_calls() -> None:
                 trigger_growing,
                 trigger_args=["x"],
                 assignments={"x": Derived(fn=set_small, args=[])},
-                persistent=False,
+                once=True,
             )
         )
 
@@ -852,13 +871,13 @@ def test_persistent_false_stays_fired_across_simulate_calls() -> None:
     assert x_split == pytest.approx(x_single, rel=1e-4)
 
 
-def test_persistent_false_stays_fired_into_steady_state_call() -> None:
+def test_once_stays_fired_into_steady_state_call() -> None:
     """A one-shot event fired during simulate() must stay fired for a later
     simulate_to_steady_state() call on the same Simulator.
 
     integrate_to_steady_state() resets the integrator's y0/t0 back to their
     original values before searching, but that internal reset must not also
-    un-fire non-persistent events - that guarantee is Simulator-lifetime
+    un-fire `once` events - that guarantee is Simulator-lifetime
     state, only meant to be cleared by an explicit reset() call.
     """
 
@@ -879,7 +898,7 @@ def test_persistent_false_stays_fired_into_steady_state_call() -> None:
             trigger_args=["x"],
             assignments={"k": Derived(fn=set_zero, args=[])},
             direction="falling",
-            persistent=False,
+            once=True,
         )
     )
     sim = Simulator(model, integrator=Scipy)
@@ -899,7 +918,7 @@ def test_requested_point_inside_post_event_buffer_window_is_kept() -> None:
     """A requested output point landing inside the tiny post-event suppression
     buffer window must appear in the results, not be silently dropped.
 
-    After "capture" fires at t=5 (persistent=True, the default), the
+    After "capture" fires at t=5 (once=False, the default), the
     segment-restart loop takes a short buffer sub-step of size
     ~1e-6 * t_event before re-arming the event. A time point requested just
     inside that window used to be neither part of the buffer sub-step's
@@ -934,7 +953,7 @@ def test_requested_point_inside_post_event_buffer_window_is_kept() -> None:
 def test_update_variable_preserves_fired_names_across_calls() -> None:
     """update_variable()/update_variables() rebuild the integrator to pick up
     the new y0, but that rebuild must not be treated as a reset: a
-    persistent=False event that already fired must stay fired afterwards.
+    once=True event that already fired must stay fired afterwards.
     """
 
     def trigger_growing(x: float) -> float:
@@ -957,7 +976,7 @@ def test_update_variable_preserves_fired_names_across_calls() -> None:
             trigger_growing,
             trigger_args=["x"],
             assignments={"x": Derived(fn=set_small, args=[])},
-            persistent=False,
+            once=True,
         )
     )
     sim = Simulator(model, integrator=Scipy)
@@ -1204,7 +1223,7 @@ def test_fire_once_delayed_event_is_consumed_at_trigger_time() -> None:
         trigger_args=["time"],
         assignments={"c": Derived(fn=echo_time, args=["time"])},
         delay=3.0,
-        persistent=False,
+        once=True,
     )
     sim = Simulator(model, integrator=Scipy)
     sim.simulate(t_end=3)

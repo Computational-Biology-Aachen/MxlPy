@@ -88,7 +88,7 @@ class Scipy(AbstractIntegrator):
         default=None
     )
     _param_update_callback: Callable[[str, float], None] | None = field(default=None)
-    # Names of non-persistent events that have already fired. Persists across
+    # Names of `once` events that have already fired. Persists across
     # integrate()/integrate_time_course() calls (not just within one) so a
     # one-shot event stays fired across e.g. repeated Simulator.simulate()
     # calls in simulate_protocol().
@@ -220,11 +220,11 @@ class Scipy(AbstractIntegrator):
             The `scipy.integrate.solve_ivp` result for the segment.
         fired_names
             Names of one-shot events already fired; extended in place for any
-            non-persistent event applied here.
+            ``once`` event applied here.
         suppressed_once
             Names to suppress for a short buffer window after firing
             (floating-point hazard right at the restart point); extended in
-            place for any persistent event applied here.
+            place for any repeating event applied here.
         t_seg_start
             Time at the start of this integration segment, used to determine
             each tied candidate's crossing direction.
@@ -312,10 +312,10 @@ class Scipy(AbstractIntegrator):
                 args.update(updates)
                 jumped = True
 
-            if fired_event.persistent:
-                suppressed_once.add(name)
-            else:
+            if fired_event.once:
                 fired_names.add(name)
+            else:
+                suppressed_once.add(name)
 
         return t_event, y_post, jumped
 
@@ -591,7 +591,7 @@ class Scipy(AbstractIntegrator):
             msg = "simulate_to_steady_state does not support delayed events"
             raise NotImplementedError(msg)
         # reset() restores y0/t0 for the steady-state search, but must not
-        # un-fire non-persistent events - that guarantee is Simulator-lifetime
+        # un-fire `once` events - that guarantee is Simulator-lifetime
         # state, only meant to be cleared by an explicit reset() call from the
         # caller, not as a side effect of this internal one.
         fired_names = self._fired_names

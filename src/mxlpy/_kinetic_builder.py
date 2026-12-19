@@ -2734,7 +2734,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         trigger_args: list[str],
         assignments: dict[str, Derived],
         direction: Literal["rising", "falling", "both"] = "both",
-        persistent: bool = True,
+        once: bool = False,
         delay: float = 0.0,
     ) -> Self:
         """Add an event to the model.
@@ -2769,8 +2769,9 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         direction
             Which crossing fires the event: ``"rising"``, ``"falling"``,
             or ``"both"``.
-        persistent
-            If ``True`` the event can fire multiple times.
+        once
+            If ``True`` the event fires only once (until the integrator's
+            ``reset()``); by default it fires on every crossing.
         delay
             Time between trigger and execution (default ``0.0``). Assignment
             values are computed at trigger time and applied ``delay`` later;
@@ -2800,7 +2801,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             trigger_args=trigger_args,
             assignments=assignments,
             direction=direction,
-            persistent=persistent,
+            once=once,
             delay=delay,
         )
         self._insert_id(name=name, ctx="event")
@@ -2832,7 +2833,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 trigger_args=event.trigger_args,
                 assignments=event.assignments,
                 direction=event.direction,
-                persistent=event.persistent,
+                once=event.once,
                 delay=event.delay,
             )
         return self

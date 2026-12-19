@@ -739,17 +739,18 @@ class Event:
     direction
         Which crossing fires the event: ``"rising"`` (negative→positive),
         ``"falling"`` (positive→negative), or ``"both"``.
-    persistent
-        If ``True`` the event fires every time the trigger crosses zero.
-        If ``False`` it fires once and is disabled for the rest of the simulation.
+    once
+        If ``False`` (default) the event fires every time the trigger crosses
+        zero. If ``True`` it fires once and is disabled for the rest of the
+        simulation (until the integrator's ``reset()``).
     delay
         Time between the trigger and the execution of the assignments
         (default ``0.0``: applied at the trigger instant). The assignment
         values are computed from the state at **trigger** time and applied
         unchanged ``delay`` time units later (SBML
-        ``useValuesFromTriggerTime=true``). A persistent event that triggers
+        ``useValuesFromTriggerTime=true``). A repeating event that triggers
         again while an earlier execution is still pending queues both; a
-        non-persistent event is consumed when it triggers, so it cannot
+        ``once`` event is consumed when it triggers, so it cannot
         queue a second execution. Pending executions survive repeated
         ``Simulator.simulate()`` calls (fire times are absolute model times)
         and are dropped by the integrator's ``reset()``. A delay shorter than
@@ -775,7 +776,7 @@ class Event:
     trigger_args: list[str]
     assignments: dict[str, Derived]
     direction: Literal["rising", "falling", "both"] = "both"
-    persistent: bool = True
+    once: bool = False
     delay: float = 0.0
 
     def __post_init__(self) -> None:
