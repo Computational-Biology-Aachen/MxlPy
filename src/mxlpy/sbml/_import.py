@@ -157,6 +157,7 @@ def _convert_event(
             )
             for target, expr in event.assignments.items()
         },
+        direction="rising",
         delay=0.0
         if event.delay is None
         else _number_or_fn(f"{name}_delay", event.delay),

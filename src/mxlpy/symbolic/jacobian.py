@@ -322,6 +322,8 @@ def _model_graph(
         model,
         only_warn=False,
         custom_fns=dict.fromkeys(constant_names, sympy.Float(0)),
+        # The RHS Jacobian doesn't depend on events
+        events=False,
     )
     rsr = sr.reduce()
     diff_eq_symbols = {

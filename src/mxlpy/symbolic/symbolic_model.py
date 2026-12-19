@@ -16,6 +16,7 @@ from mxlpy.meta._via_sym_repr import (
     SymbolicReadout,
     _get_dependencies_and_leaves,
     _get_order,
+    _warn_events_omitted,
     model_to_symbolic_repr,
 )
 from mxlpy.symbolic._derivatives import partial_derivatives
@@ -182,10 +183,12 @@ def to_symbolic_model(
         Symbolic representation with sympy variables, parameters and equations
 
     """
+    _warn_events_omitted(model, "symbolic model")
     sr = model_to_symbolic_repr(
         model,
         only_warn=False,
         custom_fns={} if custom_fns is None else custom_fns,
+        events=False,
     )
     rsr = sr.reduce()
 

@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 
 import mxlpy
 from mxlpy import Derived, KineticModelBuilder, Slider, fns
+from mxlpy.integrators import Scipy
 from mxlpy.meta import generate_mxlpy_code
+from mxlpy.meta._via_sym_repr import model_to_symbolic_repr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    import pandas as pd
 
 
 def _exec_create_model(model: KineticModelBuilder) -> KineticModelBuilder:
@@ -81,3 +86,165 @@ def test_generate_mxlpy_code_distinct_fns_with_same_name(tmp_path: Path) -> None
     stoich = restored.get_raw_reactions()["v1"].stoichiometry["P"]
     assert isinstance(stoich, Derived)
     assert stoich.calculate({"n": 3.0, "km": 0.5}) == pytest.approx(3.5)
+
+
+###############################################################################
+# Events through model_to_symbolic_repr -> generate_mxlpy
+###############################################################################
+
+
+def _decay(k: float, x: float) -> float:
+    return k * x
+
+
+def _const(p: float) -> float:
+    return p
+
+
+def _past_one(time: float) -> float:
+    return time - 1.0
+
+
+def _x_low(x: float) -> float:
+    return x - 0.3
+
+
+def _y_half(y: float) -> float:
+    return y - 0.5
+
+
+def _x_high(x: float) -> float:
+    return x - 0.9
+
+
+def _x_high_cond(x: float) -> bool:
+    return x > 0.9
+
+
+def _plus_one(z: float) -> float:
+    return z + 1.0
+
+
+def _plus_ten(z: float) -> float:
+    return z + 10.0
+
+
+def _plus_tenth(y: float) -> float:
+    return y + 0.1
+
+
+def _zero() -> float:
+    return 0.0
+
+
+def _tenth_of(p: float) -> float:
+    return 0.1 * p
+
+
+def _two(p: float) -> float:
+    return 2.0 * p
+
+
+def _event_model() -> KineticModelBuilder:
+    return (
+        KineticModelBuilder()
+        .add_parameters({"k": 1.0, "p": 1.0})
+        .add_variables({"x": 1.0, "y": 0.0, "z": 0.0})
+        .add_reaction("v1", _decay, args=["k", "x"], stoichiometry={"x": -1})
+        .add_reaction("v2", _const, args=["p"], stoichiometry={"y": 1})
+        .add_event(
+            "rise",
+            _past_one,
+            trigger_args=["time"],
+            assignments={"z": Derived(fn=_plus_one, args=["z"])},
+            direction="rising",
+            once=True,
+            priority=Derived(fn=_two, args=["p"]),
+        )
+        .add_event(
+            "fall",
+            _x_low,
+            trigger_args=["x"],
+            assignments={"y": Derived(fn=_zero, args=[])},
+            direction="falling",
+            delay=Derived(fn=_tenth_of, args=["p"]),
+            persistent_trigger=False,
+        )
+        .add_event(
+            "both",
+            _y_half,
+            trigger_args=["y"],
+            assignments={"z": Derived(fn=_plus_ten, args=["z"])},
+            priority=1.0,
+        )
+        .add_event(
+            "init",
+            _x_high,
+            trigger_args=["x"],
+            assignments={"y": Derived(fn=_plus_tenth, args=["y"])},
+            direction="falling",
+            condition=Derived(fn=_x_high_cond, args=["x"]),
+            fire_at_initial_time=True,
+            delay=0.2,
+            values_at="execution",
+        )
+    )
+
+
+def _event_flags(model: KineticModelBuilder) -> dict[str, tuple]:
+    def _plain(el: object) -> object:
+        return ("Derived", tuple(el.args)) if isinstance(el, Derived) else el
+
+    return {
+        name: (
+            tuple(ev.trigger_args),
+            {t: tuple(d.args) for t, d in ev.assignments.items()},
+            ev.direction,
+            ev.once,
+            _plain(ev.delay),
+            _plain(ev.condition),
+            _plain(ev.priority),
+            ev.fire_at_initial_time,
+            ev.values_at,
+            ev.persistent_trigger,
+        )
+        for name, ev in model.get_raw_events().items()
+    }
+
+
+def _exec_symbolic_repr(model: KineticModelBuilder) -> KineticModelBuilder:
+    code = model_to_symbolic_repr(model, custom_fns={}).generate_mxlpy()
+    namespace: dict[str, Callable[[], KineticModelBuilder]] = {}
+    exec(code, namespace)  # noqa: S102
+    return namespace["create_model"]()
+
+
+def _simulate(model: KineticModelBuilder) -> pd.DataFrame:
+    res = (
+        mxlpy.Simulator(model, integrator=Scipy)
+        .simulate(t_end=5.0, steps=200)
+        .get_result()
+        .unwrap_or_err()
+    )
+    return res.get_variables()
+
+
+def test_events_survive_symbolic_repr_roundtrip() -> None:
+    original = _event_model()
+    regenerated = _exec_symbolic_repr(original)
+
+    assert _event_flags(regenerated) == _event_flags(original)
+
+    expected = _simulate(original)
+    actual = _simulate(regenerated)
+    # Every event must have fired, otherwise the comparison proves little:
+    # rise (+1) and both (+10) on z; init's delayed +0.1 on y, once from t0
+    # and once from x falling through 0.9 (y = t + 0.2 at t = 0.5); fall's
+    # delayed reset of y.
+    assert expected["z"].iloc[-1] >= 11.0
+    y = expected["y"]
+    assert float(y.to_numpy()[np.isclose(y.index, 0.5)][-1]) == pytest.approx(0.7)
+    assert bool((np.diff(y.to_numpy()) < -0.1).any())
+    np.testing.assert_allclose(
+        actual.to_numpy(), expected.to_numpy(), rtol=1e-8, atol=1e-12
+    )

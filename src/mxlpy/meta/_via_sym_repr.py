@@ -50,7 +50,15 @@ if TYPE_CHECKING:
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy._steady_state_builder import SteadyStateModelBuilder
-    from mxlpy.types import DiffEq, Mechanism, Parameter, Reaction, Readout, Variable
+    from mxlpy.types import (
+        DiffEq,
+        Event,
+        Mechanism,
+        Parameter,
+        Reaction,
+        Readout,
+        Variable,
+    )
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -306,12 +314,16 @@ class SymbolicEvent:
     """Container for a symbolic event (see :class:`mxlpy.types.Event`).
 
     ``trigger`` is the continuous root function, ``condition`` the exact
-    boolean form of the trigger.
+    boolean form of the trigger. ``condition=None`` keeps
+    :class:`~mxlpy.types.Event`'s default (``trigger > 0``, ``< 0`` for
+    ``direction="falling"``).
     """
 
     trigger: SymbolicFn
-    condition: SymbolicFn
     assignments: dict[str, SymbolicFn]
+    condition: SymbolicFn | None = None
+    direction: Literal["rising", "falling", "both"] = "both"
+    once: bool = False
     delay: float | SymbolicFn = 0.0
     priority: float | SymbolicFn | None = None
     fire_at_initial_time: bool = False
@@ -639,9 +651,14 @@ class SymbolicRepr:
                 f"            {trigger_name},",
                 f"            trigger_args={el.trigger.args!r},",
                 f"            assignments={{{assignments}}},",
-                '            direction="rising",',
-                f"            condition={_codegen_fn(f'{k}_condition', el.condition)},",
+                f"            direction={el.direction!r},",
             ]
+            if el.condition is not None:
+                lines.append(
+                    f"            condition={_codegen_fn(f'{k}_condition', el.condition)},"
+                )
+            if el.once:
+                lines.append("            once=True,")
             if not (isinstance(el.delay, float) and el.delay == 0.0):
                 lines.append(
                     f"            delay={_codegen_number_or_fn(f'{k}_delay', el.delay)},"
@@ -1076,6 +1093,7 @@ def _kinetic_builder_to_symbolic_repr(
     model: KineticModelBuilder,
     *,
     only_warn: bool = False,
+    events: bool = True,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]],
 ) -> SymbolicRepr:
     sym = SymbolicRepr()
@@ -1198,7 +1216,87 @@ def _kinetic_builder_to_symbolic_repr(
     sym.terms = _terms_to_symbolic_repr(
         _term_nodes(model), only_warn=only_warn, custom_fns=custom_fns
     )
+    if events:
+        sym.events = _events_to_symbolic_repr(
+            model, only_warn=only_warn, custom_fns=custom_fns
+        )
     return sym
+
+
+def _event_part_keys(name: str, event: Event) -> list[str]:
+    """Keys of an event's parts in ``custom_fns`` / ``generate_mxlpy``'s fns."""
+    keys = [f"{name}_trigger"]
+    if event.condition is not None:
+        keys.append(f"{name}_condition")
+    keys.extend(f"{name}_assign_{target}" for target in event.assignments)
+    if isinstance(event.delay, Derived):
+        keys.append(f"{name}_delay")
+    if isinstance(event.priority, Derived):
+        keys.append(f"{name}_priority")
+    return keys
+
+
+def _check_event_name_collisions(
+    model: KineticModelBuilder, events: dict[str, Event]
+) -> None:
+    """Raise if an event-part key equals a model name (they share one namespace)."""
+    model_names = model.ids
+    for name, event in events.items():
+        for key in _event_part_keys(name, event):
+            if key in model_names:
+                msg = (
+                    f"Event {name!r} part key {key!r} collides with the model "
+                    f"name {key!r}; rename one of them"
+                )
+                raise ValueError(msg)
+
+
+def _events_to_symbolic_repr(
+    model: KineticModelBuilder,
+    *,
+    only_warn: bool,
+    custom_fns: dict[str, sympy.Expr | list[sympy.Expr]],
+) -> dict[str, SymbolicEvent]:
+    if not (events := model.get_raw_events(as_copy=False)):
+        return {}
+    _check_event_name_collisions(model, events)
+
+    def _derived(key: str, der: Derived) -> SymbolicFn:
+        return _fn_to_symbolic_repr(
+            key, der.fn, der.args, only_warn=only_warn, custom_fns=custom_fns
+        )
+
+    def _number_or_fn(key: str, el: float | Derived) -> float | SymbolicFn:
+        return _derived(key, el) if isinstance(el, Derived) else float(el)
+
+    return {
+        name: SymbolicEvent(
+            trigger=_fn_to_symbolic_repr(
+                f"{name}_trigger",
+                ev.trigger_fn,
+                ev.trigger_args,
+                only_warn=only_warn,
+                custom_fns=custom_fns,
+            ),
+            assignments={
+                target: _derived(f"{name}_assign_{target}", der)
+                for target, der in ev.assignments.items()
+            },
+            condition=None
+            if ev.condition is None
+            else _derived(f"{name}_condition", ev.condition),
+            direction=ev.direction,
+            once=ev.once,
+            delay=_number_or_fn(f"{name}_delay", ev.delay),
+            priority=None
+            if ev.priority is None
+            else _number_or_fn(f"{name}_priority", ev.priority),
+            fire_at_initial_time=ev.fire_at_initial_time,
+            values_at=ev.values_at,
+            persistent_trigger=ev.persistent_trigger,
+        )
+        for name, ev in events.items()
+    }
 
 
 def model_to_symbolic_repr(
@@ -1206,7 +1304,14 @@ def model_to_symbolic_repr(
     *,
     only_warn: bool = False,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]],
+    events: bool = True,
 ) -> SymbolicRepr:
+    """Convert a model builder into its symbolic representation.
+
+    ``events=False`` skips the (kinetic builder's) events, for callers that
+    only use the right-hand side; an unparsable event function then can't
+    raise.
+    """
     # We need the local imports here to avoid a Model -> meta -> Model import loop
     from mxlpy._kinetic_builder import KineticModelBuilder
     from mxlpy._ode_builder import OdeModelBuilder
@@ -1214,7 +1319,7 @@ def model_to_symbolic_repr(
 
     if isinstance(model, KineticModelBuilder):
         return _kinetic_builder_to_symbolic_repr(
-            model, only_warn=only_warn, custom_fns=custom_fns
+            model, only_warn=only_warn, custom_fns=custom_fns, events=events
         )
     if isinstance(model, OdeModelBuilder):
         return _ode_builder_to_symbolic_repr(
@@ -1431,13 +1536,34 @@ def _get_order(self: KineticModelBuilder | OdeModelBuilder) -> list[str]:
     )
 
 
+def _event_names(
+    model: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder,
+) -> list[str]:
+    """Names of the model's events (only kinetic builders have any)."""
+    get_raw_events = getattr(model, "get_raw_events", None)
+    return [] if get_raw_events is None else list(get_raw_events())
+
+
+def _warn_events_omitted(
+    model: KineticModelBuilder | OdeModelBuilder | SteadyStateModelBuilder,
+    target: str,
+) -> None:
+    """Warn once that ``target`` drops the model's events."""
+    if names := _event_names(model):
+        _LOGGER.warning(
+            "Events %s are not part of the %s export and are omitted",
+            sorted(names),
+            target,
+        )
+
+
 def _normalized_symbolic_model(
     model: KineticModelBuilder | OdeModelBuilder,
     free_parameters: list[str],
     derived_to_calculate: list[str] | None,
     custom_fns: dict[str, sympy.Expr | list[sympy.Expr]],
 ) -> NormalizedSymbolicModel:
-    sr = model_to_symbolic_repr(model, custom_fns=custom_fns)
+    sr = model_to_symbolic_repr(model, custom_fns=custom_fns, events=False)
     order = _get_order(model)
 
     # linearize
@@ -1596,6 +1722,8 @@ def _generate_model_code(
     ret_type_rest: str,
 ) -> Codegen:
     from mxlpy._ode_builder import OdeModelBuilder
+
+    _warn_events_omitted(model, "RHS")
 
     # `_ode_diff_eq_rate_name`'s synthetic keys aren't real model ids, so
     # they're absent from every caller's own `name_map` (built from
@@ -1886,6 +2014,12 @@ def generate_model_code_mxlweb(
 
     name_map = canonical_identifier_map(model.ids)
     subs = {sympy.Symbol(k): sympy.Symbol(v) for k, v in name_map.items()}
+    if events := _event_names(model):
+        msg = (
+            f"mxlweb has no events, can't export {sorted(events)}; "
+            "remove them on a copy (remove_event) to export the model without"
+        )
+        raise NotImplementedError(msg)
     sr = model_to_symbolic_repr(model, custom_fns=custom_fns)
     if sr.terms:
         msg = f"mxlweb has no generic terms, can't export {sorted(sr.terms)}"
@@ -3170,7 +3304,10 @@ def _compact_repr(
     blocks are stand-in symbols: `s (W h)_x` on each target and one network
     `NN(u / s_u, h)` per block, without their states, nodes and weights.
     """
-    sr = model_to_symbolic_repr(model, custom_fns=custom_fns, only_warn=True)
+    _warn_events_omitted(model, "LaTeX")
+    sr = model_to_symbolic_repr(
+        model, custom_fns=custom_fns, only_warn=True, events=False
+    )
     rsr = sr.reduce()
     if rates := _ode_rate_names(model):
         rsr.reactions = {k: v for k, v in rsr.reactions.items() if k not in rates}

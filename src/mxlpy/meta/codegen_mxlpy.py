@@ -512,6 +512,12 @@ def generate_mxlpy_code(
         Python source code that constructs the model using MxlPy API
 
     """
+    if events := model.get_event_names():
+        _LOGGER.warning(
+            "Events %s are not part of the generated MxlPy code and are "
+            "omitted; model_to_symbolic_repr(model).generate_mxlpy() keeps them",
+            sorted(events),
+        )
     ctx = Context(
         functions={},
         mxlpy_imports={"Model"},
