@@ -9,7 +9,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, cast
 
 import pandas as pd
 import sympy
@@ -66,6 +66,7 @@ __all__ = [
     "ReducedSymbolicRepr",
     "ReturnTemplate",
     "SymbolicDerived",
+    "SymbolicEvent",
     "SymbolicFn",
     "SymbolicParameter",
     "SymbolicReaction",
@@ -301,6 +302,33 @@ class SymbolicReadout:
 
 
 @dataclass
+class SymbolicEvent:
+    """Container for a symbolic event (see :class:`mxlpy.types.Event`).
+
+    ``trigger`` is the continuous root function, ``condition`` the exact
+    boolean form of the trigger.
+    """
+
+    trigger: SymbolicFn
+    condition: SymbolicFn
+    assignments: dict[str, SymbolicFn]
+    delay: float | SymbolicFn = 0.0
+    priority: float | SymbolicFn | None = None
+    fire_at_initial_time: bool = False
+    values_at: Literal["trigger", "execution"] = "trigger"
+    persistent_trigger: bool = True
+
+    def __repr__(self) -> str:
+        """Return default representation."""
+        return pformat(self)
+
+
+def _changed[T](mine: Mapping[str, T], other: Mapping[str, T]) -> dict[str, T]:
+    """Entries of ``other`` missing from or different in ``mine``."""
+    return {k: v2 for k, v2 in other.items() if (v1 := mine.get(k)) is None or v1 != v2}
+
+
+@dataclass
 class ReducedSymbolicRepr:
     """Container for symplifiedsymbolic model."""
 
@@ -309,6 +337,7 @@ class ReducedSymbolicRepr:
     derived: dict[str, SymbolicDerived | SymbolicReadout | SymbolicFn]
     reactions: dict[str, SymbolicReaction]
     diffeqs: dict[str, sympy.Expr]
+    events: dict[str, SymbolicEvent] = field(default_factory=dict)
 
     def difference(self, other: ReducedSymbolicRepr) -> ReducedSymbolicRepr:
         return ReducedSymbolicRepr(
@@ -337,6 +366,7 @@ class ReducedSymbolicRepr:
                 for k, v2 in other.diffeqs.items()
                 if (v1 := self.diffeqs.get(k)) is None or v1 != v2
             },
+            events=_changed(self.events, other.events),
         )
 
 
@@ -352,6 +382,7 @@ class SymbolicRepr:
     surrogates: dict[str, SymbolicSurrogate] = field(default_factory=dict)
     # Term contributions, fanned out into the diff eqs like reaction rates
     terms: dict[str, SymbolicReaction] = field(default_factory=dict)
+    events: dict[str, SymbolicEvent] = field(default_factory=dict)
 
     def __repr__(self) -> str:
         """Return default representation."""
@@ -394,6 +425,7 @@ class SymbolicRepr:
                 for k, v2 in other.terms.items()
                 if (v1 := self.terms.get(k)) is None or v1 != v2
             },
+            events=_changed(self.events, other.events),
         )
 
     def all_reactions(
@@ -448,6 +480,7 @@ class SymbolicRepr:
             derived=all_derived,
             reactions={k: v.fn for k, v in all_reactions.items()},
             diffeqs=diffeqs,
+            events=self.events,
         )
 
     def generate_mxlpy(self) -> str:
@@ -584,12 +617,55 @@ class SymbolicRepr:
                 "        )"
             )
 
+        def _codegen_fn(fn_name: str, el: SymbolicFn) -> str:
+            fns[fn_name] = el
+            return f"Derived(fn={fn_name}, args={el.args!r})"
+
+        def _codegen_number_or_fn(fn_name: str, el: float | SymbolicFn) -> str:
+            if isinstance(el, SymbolicFn):
+                return _codegen_fn(fn_name, el)
+            return repr(float(el))
+
+        def _codegen_event(k: str, el: SymbolicEvent) -> str:
+            trigger_name = f"{k}_trigger"
+            fns[trigger_name] = el.trigger
+            assignments = ", ".join(
+                f"{target!r}: {_codegen_fn(f'{k}_assign_{target}', fn)}"
+                for target, fn in el.assignments.items()
+            )
+            lines = [
+                "        .add_event(",
+                f"            {k!r},",
+                f"            {trigger_name},",
+                f"            trigger_args={el.trigger.args!r},",
+                f"            assignments={{{assignments}}},",
+                '            direction="rising",',
+                f"            condition={_codegen_fn(f'{k}_condition', el.condition)},",
+            ]
+            if not (isinstance(el.delay, float) and el.delay == 0.0):
+                lines.append(
+                    f"            delay={_codegen_number_or_fn(f'{k}_delay', el.delay)},"
+                )
+            if el.priority is not None:
+                lines.append(
+                    f"            priority={_codegen_number_or_fn(f'{k}_priority', el.priority)},"
+                )
+            if el.fire_at_initial_time:
+                lines.append("            fire_at_initial_time=True,")
+            if el.values_at != "trigger":
+                lines.append(f"            values_at={el.values_at!r},")
+            if not el.persistent_trigger:
+                lines.append("            persistent_trigger=False,")
+            lines.append("        )")
+            return "\n".join(lines)
+
         variables = [_codegen_variable(k, v) for k, v in self.variables.items()]
         parameters = [_codegen_parameter(k, v) for k, v in self.parameters.items()]
         derived = [_codegen_derived(k, v) for k, v in self.derived.items()]
         readouts = [_codegen_readout(k, v) for k, v in self.readouts.items()]
         reactions = [_codegen_reaction(k, v) for k, v in self.reactions.items()]
         surrogates = [_codegen_surrogate(k, v) for k, v in self.surrogates.items()]
+        events = [_codegen_event(k, v) for k, v in self.events.items()]
 
         def _gen_surr_fn(
             fn_name: str, outputs_and_fns: tuple[list[str], list[SymbolicFn]]
@@ -618,7 +694,13 @@ class SymbolicRepr:
         fn_block = "\n\n".join(fn_defs)
 
         builder_lines = (
-            variables + parameters + derived + reactions + surrogates + readouts
+            variables
+            + parameters
+            + derived
+            + reactions
+            + surrogates
+            + readouts
+            + events
         )
 
         imports = [

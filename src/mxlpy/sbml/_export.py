@@ -715,6 +715,11 @@ def _model_to_sbml(
     if terms := model.get_term_names():
         msg = f"SBML has no terms, can't export {terms}"
         raise NotImplementedError(msg)
+    if events := model.get_event_names():
+        # Not exported yet; raising beats dropping them silently. Export a
+        # copy with `remove_events` to write the model without them.
+        msg = f"SBML export of events is not supported, can't export {events}"
+        raise NotImplementedError(msg)
     doc = _create_sbml_document()
     sbml_model = _create_sbml_model(
         model_name=model_name,

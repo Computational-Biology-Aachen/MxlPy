@@ -7,13 +7,14 @@ import sys
 import types
 import unicodedata
 from importlib import util
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import libsbml
 import pysbml
 import sympy
 
 from mxlpy.meta._via_sym_repr import (
+    SymbolicEvent,
     SymbolicFn,
     SymbolicParameter,
     SymbolicReaction,
@@ -67,6 +68,107 @@ def _transform_stoichiometry(
     return SymbolicFn(k, expr=v, args=free_symbols(v))
 
 
+def _continuous_root(cond: sympy.Basic) -> sympy.Expr | None:
+    """Continuous function rising through zero where ``cond`` turns true.
+
+    None if ``cond`` isn't built from relationals with And / Or / Not only.
+    """
+    if isinstance(cond, (sympy.StrictGreaterThan, sympy.GreaterThan)):
+        return cast(sympy.Expr, cond.lhs) - cast(sympy.Expr, cond.rhs)
+    if isinstance(cond, (sympy.StrictLessThan, sympy.LessThan)):
+        return cast(sympy.Expr, cond.rhs) - cast(sympy.Expr, cond.lhs)
+    if isinstance(cond, (sympy.And, sympy.Or, sympy.Not)):
+        roots = [_continuous_root(arg) for arg in cond.args]
+        if any(r is None for r in roots):
+            return None
+        if isinstance(cond, sympy.Not):
+            return -cast(sympy.Expr, roots[0])
+        combine = sympy.Min if isinstance(cond, sympy.And) else sympy.Max
+        return cast(sympy.Expr, combine(*roots))
+    return None
+
+
+def trigger_to_root(trigger: sympy.Basic) -> tuple[sympy.Expr, sympy.Basic]:
+    """Root function and exact boolean condition of an SBML trigger.
+
+    Relationals combined with And / Or / Not map to a continuous root
+    (``a > b`` -> ``a - b``, And -> min, Or -> max, Not -> negation), so the
+    solver locates the crossing precisely. Anything else becomes the step
+    function ``float(cond) - 0.5``, which the solver can miss when the
+    trigger is true for less than one step.
+
+    Parameters
+    ----------
+    trigger
+        The sympy trigger expression (a boolean, or a number read as
+        ``!= 0``).
+
+    Returns
+    -------
+    tuple[sympy.Expr, sympy.Basic]
+        ``(root, condition)``: the event fires when ``root`` rises through
+        zero; ``condition`` is the exact boolean.
+
+    """
+    cond = (
+        trigger
+        if isinstance(trigger, sympy.logic.boolalg.Boolean)
+        else sympy.Ne(trigger, 0)
+    )
+    root = _continuous_root(cond)
+    if root is None:
+        root = sympy.Piecewise((1.0, cond), (0.0, True)) - sympy.Float(0.5)
+    return root, cond
+
+
+def _number_or_fn(fn_name: str, expr: sympy.Basic) -> float | SymbolicFn:
+    if isinstance(expr, sympy.Number):
+        return float(expr)
+    sym = cast(sympy.Expr, expr)
+    return SymbolicFn(fn_name, expr=sym, args=free_symbols(sym))
+
+
+def _convert_event(
+    name: str,
+    event: pysbml.transform.data.Event,
+    model: pysbml.transform.data.Model,
+) -> SymbolicEvent | None:
+    if event.trigger is None:
+        return None
+    for target in event.assignments:
+        if target not in model.variables and target not in model.parameters:
+            msg = (
+                f"Event {name!r} assigns to {target!r}, which is not a variable "
+                "or parameter (e.g. a species-reference stoichiometry); not "
+                "supported"
+            )
+            raise NotImplementedError(msg)
+    root, cond = trigger_to_root(event.trigger)
+    return SymbolicEvent(
+        trigger=SymbolicFn(f"{name}_trigger", expr=root, args=free_symbols(root)),
+        condition=SymbolicFn(
+            f"{name}_condition",
+            expr=cast(sympy.Expr, cond),
+            args=free_symbols(cast(sympy.Expr, cond)),
+        ),
+        assignments={
+            target: SymbolicFn(
+                f"{name}_assign_{target}", expr=expr, args=free_symbols(expr)
+            )
+            for target, expr in event.assignments.items()
+        },
+        delay=0.0
+        if event.delay is None
+        else _number_or_fn(f"{name}_delay", event.delay),
+        priority=None
+        if event.priority is None
+        else _number_or_fn(f"{name}_priority", event.priority),
+        fire_at_initial_time=not event.initial_value,
+        values_at="trigger" if event.use_values_from_trigger_time else "execution",
+        persistent_trigger=event.persistent,
+    )
+
+
 def _codegen(model: pysbml.transform.data.Model) -> str:
     sym = SymbolicRepr()
     for key, var in model.variables.items():
@@ -97,6 +199,10 @@ def _codegen(model: pysbml.transform.data.Model) -> str:
             sym.variables[key].value = SymbolicFn(
                 fn_name=key, expr=der, args=free_symbols(der)
             )
+
+    for key, ev in model.events.items():
+        if (event := _convert_event(key, ev, model)) is not None:
+            sym.events[key] = event
 
     return sym.generate_mxlpy()
 

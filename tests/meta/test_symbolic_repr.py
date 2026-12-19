@@ -6,9 +6,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pytest
+import sympy
 
 from mxlpy import OdeModelBuilder
-from mxlpy.meta._via_sym_repr import model_to_symbolic_repr
+from mxlpy.meta._via_sym_repr import (
+    SymbolicEvent,
+    SymbolicFn,
+    SymbolicRepr,
+    model_to_symbolic_repr,
+)
 from mxlpy.surrogates.abstract_ode import AbstractOdeSurrogate
 
 if TYPE_CHECKING:
@@ -77,3 +83,29 @@ def test_ode_builder_with_surrogate_only_warns_when_requested(
         sym = model_to_symbolic_repr(model, only_warn=True, custom_fns={})
     assert "x" in sym.variables
     assert "corr" in caplog.text
+
+
+def _event(threshold: float) -> SymbolicEvent:
+    x = sympy.Symbol("x")
+    return SymbolicEvent(
+        trigger=SymbolicFn("e_trigger", expr=x - threshold, args=["x"]),
+        condition=SymbolicFn("e_condition", expr=x > threshold, args=["x"]),  # type: ignore[arg-type]
+        assignments={"x": SymbolicFn("e_assign_x", expr=sympy.Float(0), args=[])},
+    )
+
+
+def test_symbolic_events_survive_difference_and_reduce() -> None:
+    a = SymbolicRepr(events={"e": _event(1.0)})
+    b = SymbolicRepr(events={"e": _event(2.0), "f": _event(1.0)})
+    assert set(a.difference(b).events) == {"e", "f"}
+    assert a.difference(a).events == {}
+    assert a.reduce().events == a.events
+    reduced = a.reduce().difference(b.reduce())
+    assert set(reduced.events) == {"e", "f"}
+
+
+def test_generate_mxlpy_emits_events() -> None:
+    code = SymbolicRepr(events={"e": _event(1.0)}).generate_mxlpy()
+    assert ".add_event(" in code
+    assert "condition=Derived(fn=e_condition" in code
+    assert "def e_trigger(x: float)" in code
