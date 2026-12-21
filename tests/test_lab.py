@@ -420,6 +420,11 @@ def test_report(tmp_path: Path) -> None:
     page = path.read_text(encoding="utf-8")
     _assert_self_contained(page)
     assert 'style="color-scheme: light"' in page  # light also in a dark OS
+    # design's font, inlined: report.html opens offline
+    assert re.search(
+        r'@font-face\{[^}]*src:url\(data:font/woff2;base64,[^}]*font-family:"?Space Grotesk',
+        page,
+    )
     match = _DATA.search(page)
     assert match is not None
     data = json.loads(match.group(1))
