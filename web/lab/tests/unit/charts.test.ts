@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import type { ChartSpec } from "../../src/lib/api.js";
 import {
@@ -9,6 +11,7 @@ import {
   PALETTE_TOKENS,
   scatterLevels,
   SEQUENTIAL,
+  SEQUENTIAL_TOKENS,
   traceChart,
   waterfallChart,
   xyProps,
@@ -306,5 +309,86 @@ describe("palette", () => {
       dark,
     );
     expect(props.series[0].color).toBe(dark[2]);
+  });
+});
+
+describe("sequential ramp", () => {
+  // design's backgrounds, parsed from its tokens.css: light-dark(light, dark)
+  const tokensCss = readFileSync(
+    createRequire(import.meta.url).resolve(
+      "@computational-biology-aachen/design/tokens.css",
+    ),
+    "utf8",
+  );
+  function backgrounds(name: string): [string, string] {
+    const m = tokensCss.match(
+      new RegExp(`--${name}:\\s*light-dark\\(([^,]+),\\s*([^)]+)\\)`),
+    );
+    if (!m)
+      throw new Error(`--${name} isn't a light-dark() pair in tokens.css`);
+    return [m[1].trim(), m[2].trim()];
+  }
+  function rgb(c: string): number[] {
+    const hex = c.match(/^#([0-9a-f]{6})$/i);
+    if (hex) return [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16));
+    const m = c.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+    if (!m) throw new Error(`unparsed colour ${c}`);
+    return m.slice(1).map(Number);
+  }
+  function luminance(c: string): number {
+    const [r, g, b] = rgb(c).map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  function contrast(a: string, b: string): number {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+  const pairs = SEQUENTIAL_TOKENS.map((token) => {
+    const m = token.match(/^light-dark\((rgb\([^)]+\)), (rgb\([^)]+\))\)$/);
+    if (!m) throw new Error(`not a light-dark() pair: ${token}`);
+    return [m[1], m[2]];
+  });
+
+  it("colours scatter levels from a given ramp in xyProps", () => {
+    const ramp = SEQUENTIAL.map((_, i) => `rgb(${i}, 0, 0)`);
+    const props = xyProps(
+      {
+        ...base,
+        series: [
+          {
+            label: "Δ",
+            type: "scatter",
+            x: [0, 1],
+            y: [1, 1],
+            value: [0, 10],
+            color: 0,
+            dashed: false,
+          },
+        ],
+      },
+      PALETTE,
+      ramp,
+    );
+    expect(props.series.map((s) => s.color)).toEqual([ramp[0], ramp.at(-1)]);
+  });
+
+  it("has one light value per token", () => {
+    expect(pairs.map((p) => p[0])).toEqual(SEQUENTIAL);
+  });
+
+  it("is >= 3:1 against both backgrounds of each scheme", () => {
+    for (const name of ["color-bg", "color-surface"]) {
+      const [light, dark] = backgrounds(name);
+      for (const [l, d] of pairs) {
+        expect(contrast(l, light), `${l} on ${name}`).toBeGreaterThanOrEqual(3);
+        expect(
+          contrast(d, dark),
+          `${d} on dark ${name}`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    }
   });
 });

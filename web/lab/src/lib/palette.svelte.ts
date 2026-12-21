@@ -1,11 +1,16 @@
-// The chart palette in the page's colour scheme. PALETTE_TOKENS are
-// light-dark() tokens, but Chart.js draws on a canvas, which can't read CSS
+// The chart colours in the page's colour scheme. PALETTE_TOKENS and
+// SEQUENTIAL_TOKENS are light-dark() values, but Chart.js draws on a canvas, which can't read CSS
 // variables: each token is resolved to rgb() through a hidden probe (reading
 // its `color` resolves var() and light-dark() against the used scheme), and
 // again whenever the scheme may have changed.
 
 import { createSubscriber } from "svelte/reactivity";
-import { PALETTE, PALETTE_TOKENS } from "./charts.js";
+import {
+  PALETTE,
+  PALETTE_TOKENS,
+  SEQUENTIAL,
+  SEQUENTIAL_TOKENS,
+} from "./charts.js";
 
 /**
  * Calls `onChange` when the used scheme may have changed: the system's
@@ -31,12 +36,12 @@ function watchScheme(onChange: () => void): () => void {
 
 const subscribe = createSubscriber((update) => watchScheme(update));
 
-/** PALETTE_TOKENS as rgb() in the current scheme (re-read reactively). */
-export function chartPalette(): string[] {
-  if (typeof document === "undefined") return PALETTE;
+/** `tokens` as rgb() in the current scheme (re-read reactively). */
+function resolve(tokens: string[], fallback: string[]): string[] {
+  if (typeof document === "undefined") return fallback;
   subscribe();
   // One probe per colour, all inserted at once: a single style recalc
-  const probes = PALETTE_TOKENS.map((token) => {
+  const probes = tokens.map((token) => {
     const probe = document.createElement("span");
     probe.style.display = "none";
     probe.style.color = token;
@@ -46,4 +51,14 @@ export function chartPalette(): string[] {
   const colors = probes.map((probe) => getComputedStyle(probe).color);
   for (const probe of probes) probe.remove();
   return colors;
+}
+
+/** The series colours (PALETTE_TOKENS) in the current scheme. */
+export function chartPalette(): string[] {
+  return resolve(PALETTE_TOKENS, PALETTE);
+}
+
+/** The scatter value ramp (SEQUENTIAL_TOKENS) in the current scheme. */
+export function sequentialPalette(): string[] {
+  return resolve(SEQUENTIAL_TOKENS, SEQUENTIAL);
 }

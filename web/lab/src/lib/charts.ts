@@ -47,16 +47,30 @@ export function color(i: number, palette: string[] = PALETTE): string {
 }
 
 /**
- * Sequential colours (viridis) of scatter points by value, low to high;
- * readable on light and dark backgrounds.
+ * Sequential colours (viridis) of scatter points by value, low to high, as
+ * light-dark() pairs: no single viridis ramp is readable on both schemes
+ * (its dark end vanishes on the dark background, its yellow end on the light
+ * one). Light: viridis 0–0.5, dark: 0.4–1, each >= 3:1 against design's
+ * --color-bg and --color-surface. Resolved to rgb() by `sequentialPalette`
+ * (palette.svelte.ts).
  */
+export const SEQUENTIAL_TOKENS = [
+  "light-dark(rgb(68, 1, 84), rgb(42, 120, 142))",
+  "light-dark(rgb(72, 36, 117), rgb(31, 149, 139))",
+  "light-dark(rgb(65, 68, 135), rgb(44, 177, 126))",
+  "light-dark(rgb(53, 95, 141), rgb(99, 203, 95))",
+  "light-dark(rgb(42, 120, 142), rgb(176, 221, 47))",
+  "light-dark(rgb(33, 145, 140), rgb(253, 231, 37))",
+];
+
+/** The light values of `SEQUENTIAL_TOKENS`: the ramp outside a page. */
 export const SEQUENTIAL = [
   "rgb(68, 1, 84)",
+  "rgb(72, 36, 117)",
   "rgb(65, 68, 135)",
+  "rgb(53, 95, 141)",
   "rgb(42, 120, 142)",
-  "rgb(34, 168, 132)",
-  "rgb(122, 209, 81)",
-  "rgb(253, 231, 37)",
+  "rgb(33, 145, 140)",
 ];
 
 type Point = [number, number, number?, number?];
@@ -89,13 +103,16 @@ function fmt(v: number): string {
 }
 
 /** Scatter points split into one series per colour level of their value. */
-export function scatterLevels(s: Series): PlotSeries[] {
+export function scatterLevels(
+  s: Series,
+  sequential: string[] = SEQUENTIAL,
+): PlotSeries[] {
   const pts = finitePoints(s);
   if (pts.length === 0) return [];
   const values = pts.map((p) => p[2] as number);
   const lo = Math.min(...values);
   const hi = Math.max(...values);
-  const n = hi > lo ? SEQUENTIAL.length : 1;
+  const n = hi > lo ? sequential.length : 1;
   const levels: Point[][] = Array.from({ length: n }, () => []);
   for (const p of pts) {
     const k =
@@ -122,7 +139,7 @@ export function scatterLevels(s: Series): PlotSeries[] {
             style: "markers" as const,
             marker: "o" as const,
             markerSize: 3,
-            color: SEQUENTIAL[n === 1 ? 0 : k],
+            color: sequential[n === 1 ? 0 : k],
             zorder: 1,
           },
         ],
@@ -200,12 +217,16 @@ export interface XYProps {
   legend: boolean;
 }
 
-export function xyProps(spec: ChartSpec, palette: string[] = PALETTE): XYProps {
+export function xyProps(
+  spec: ChartSpec,
+  palette: string[] = PALETTE,
+  sequential: string[] = SEQUENTIAL,
+): XYProps {
   const series: PlotSeries[] = [];
   const labelled = new Set<string>();
   for (const s of spec.series) {
     if (s.type === "scatter") {
-      for (const level of scatterLevels(s)) {
+      for (const level of scatterLevels(s, sequential)) {
         labelled.add(level.label as string);
         series.push(level);
       }

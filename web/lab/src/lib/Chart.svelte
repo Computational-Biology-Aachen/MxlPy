@@ -10,14 +10,18 @@
   import type { ChartSpec } from "./api.js";
   import Chart from "./Chart.svelte";
   import { barProps, xyProps } from "./charts.js";
-  import { chartPalette } from "./palette.svelte.js";
+  import { chartPalette, sequentialPalette } from "./palette.svelte.js";
 
   let { spec, compact = false }: { spec: ChartSpec; compact?: boolean } =
     $props();
 
-  // Series colours follow the colour scheme (dark RWTH variants in dark mode)
+  // Series colours (dark RWTH variants in dark mode) and the scatter value
+  // ramp follow the colour scheme
   let palette = $derived(chartPalette());
-  let xy = $derived(spec.kind === "xy" ? xyProps(spec, palette) : null);
+  let sequential = $derived(sequentialPalette());
+  let xy = $derived(
+    spec.kind === "xy" ? xyProps(spec, palette, sequential) : null,
+  );
   let bars = $derived(
     spec.kind === "category" ? barProps(spec, palette) : null,
   );
