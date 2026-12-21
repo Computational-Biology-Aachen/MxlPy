@@ -166,8 +166,8 @@ def test_read_event_stoichiometry_target(tmp_path: Path) -> None:
 
 
 def test_write_imported_events_round_trip(tmp_path: Path) -> None:
-    model = read(_write_sbml(tmp_path, "S1"), via_temp_file=False)
-    reread = read(write(model, tmp_path / "out.xml"), via_temp_file=False)
+    model = read(_write_sbml(tmp_path, "S1"))
+    reread = read(write(model, tmp_path / "out.xml"))
     assert reread.get_event_names() == ["dose"]
     event = reread.get_raw_events()["dose"]
     assert list(event.assignments) == ["S1"]
