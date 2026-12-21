@@ -122,6 +122,7 @@ def batch(
     criterion: DesignCriterion,
     wrt: list[str] | None = None,
     noise: NoiseLike | None = None,
+    variance_term: bool = True,
     prior_information: PriorInformation | Mapping[str, PriorInformation] | None = None,
     ridge: float = 0.0,
     scheduled: Sequence[Candidate] | Design | None = None,
@@ -153,7 +154,7 @@ def batch(
 
     Parameters
     ----------
-    model, parameters, model_weights, wrt, noise, runner, transform
+    model, parameters, model_weights, wrt, noise, variance_term, runner, transform
         As in `design.information`
     candidates
         Candidate experiments to choose from
@@ -213,6 +214,7 @@ def batch(
         model_weights=model_weights,
         wrt=wrt,
         noise=noise,
+        variance_term=variance_term,
         runner=runner,
         transform=transform,
     )
@@ -338,6 +340,7 @@ def next_experiment(
     criterion: DesignCriterion,
     wrt: list[str] | None = None,
     noise: NoiseLike | None = None,
+    variance_term: bool = True,
     prior_information: PriorInformation | Mapping[str, PriorInformation] | None = None,
     ridge: float = 0.0,
     scheduled: Sequence[Candidate] | Design | None = None,
@@ -365,6 +368,7 @@ def next_experiment(
         criterion=criterion,
         wrt=wrt,
         noise=noise,
+        variance_term=variance_term,
         prior_information=prior_information,
         ridge=ridge,
         scheduled=scheduled,

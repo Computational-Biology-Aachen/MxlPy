@@ -638,3 +638,42 @@ def test_prefiltered_candidates_stay_in_the_table() -> None:
     )
     assert set(d.table.index) == {"y", "x", "xy_inhibited"}
     assert int(d.table["prefiltered"].to_numpy().sum()) == 2
+
+
+def test_variance_term_reaches_batch_and_wrappers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mxlpy.design import _select  # noqa: PLC0415
+
+    seen: list[bool] = []
+    original = _select.information  # pyright: ignore[reportPrivateImportUsage]
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs["variance_term"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_select, "information", spy)
+    c = design.Candidate(name="a", observables=["x"], times=T)
+    kwargs: dict[str, Any] = {
+        "criterion": design.DOptimal(),
+        "noise": fit.Noise(relative=0.1),
+        "ridge": 1e-3,
+        "select_samples": False,
+    }
+    default = design.batch(_decay(), {"k": K}, [c], k=1, **kwargs)
+    without = design.batch(_decay(), {"k": K}, [c], k=1, variance_term=False, **kwargs)
+    design.next_experiment(_decay(), {"k": K}, [c], variance_term=False, **kwargs)
+    assert seen == [True, False, False]
+    # The variance term adds information: a False optimum is scored without it
+    assert without.table["score"].iloc[0] < default.table["score"].iloc[0]
+
+
+def test_discriminate_forwards_variance_term(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mxlpy.design import _discrimination  # noqa: PLC0415
+
+    seen: list[Any] = []
+    monkeypatch.setattr(
+        _discrimination, "batch", lambda *_, **kw: seen.append(kw["variance_term"])
+    )
+    design.discriminate({}, [], variance_term=False)
+    assert seen == [False]

@@ -396,6 +396,7 @@ def discriminate(
     criterion: DesignCriterion | None = None,
     model_weights: Mapping[str, float] | None = None,
     noise: NoiseLike | None = None,
+    variance_term: bool = True,
     prior_information: Mapping[str, PriorInformation] | None = None,
     ridge: float = 0.0,
     scheduled: Sequence[Candidate] | Design | None = None,
@@ -423,7 +424,7 @@ def discriminate(
     model_weights
         Weight per model (default: the Akaike weights of a `Selection`, else
         equal)
-    noise
+    noise, variance_term
         As in `design.batch`
     prior_information
         Information per model about its parameters from the data it was
@@ -452,6 +453,7 @@ def discriminate(
         k=1,
         criterion=BuzziFerraris() if criterion is None else criterion,
         noise=noise,
+        variance_term=variance_term,
         prior_information=prior_information,
         ridge=ridge,
         scheduled=scheduled,
