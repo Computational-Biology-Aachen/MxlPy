@@ -348,32 +348,63 @@ def _convert_call(node: ast.Call) -> libsbml.ASTNode:
     raise NotImplementedError(msg)
 
 
-def _convert_compare(node: ast.Compare) -> libsbml.ASTNode:
-    # FIXME: handle cases such as x < y < z
-
-    left = _convert_node(node.left)
-    right = _convert_node(node.comparators[0])
-
-    match node.ops[0]:
+def _compare_op(op: ast.cmpop) -> int:
+    match op:
         case ast.Eq():
-            op = libsbml.AST_RELATIONAL_EQ
+            return libsbml.AST_RELATIONAL_EQ
         case ast.NotEq():
-            op = libsbml.AST_RELATIONAL_NEQ
+            return libsbml.AST_RELATIONAL_NEQ
         case ast.Lt():
-            op = libsbml.AST_RELATIONAL_LT
+            return libsbml.AST_RELATIONAL_LT
         case ast.LtE():
-            op = libsbml.AST_RELATIONAL_LEQ
+            return libsbml.AST_RELATIONAL_LEQ
         case ast.Gt():
-            op = libsbml.AST_RELATIONAL_GT
+            return libsbml.AST_RELATIONAL_GT
         case ast.GtE():
-            op = libsbml.AST_RELATIONAL_GEQ
+            return libsbml.AST_RELATIONAL_GEQ
         case _:
-            msg = f"Comparison operator {type(node.ops[0]).__name__!r} is not supported in SBML export - supported: Eq, NotEq, Lt, LtE, Gt, GtE"
+            msg = f"Comparison operator {type(op).__name__!r} is not supported in SBML export - supported: Eq, NotEq, Lt, LtE, Gt, GtE"
             raise NotImplementedError(msg)
 
-    sbml_node = libsbml.ASTNode(op)
-    sbml_node.addChild(left)
-    sbml_node.addChild(right)
+
+def _convert_compare(node: ast.Compare) -> libsbml.ASTNode:
+    # x < y < z is (x < y) and (y < z)
+    operands = [node.left, *node.comparators]
+    pairs = []
+    for op, left, right in zip(node.ops, operands, operands[1:], strict=False):
+        sbml_node = libsbml.ASTNode(_compare_op(op))
+        sbml_node.addChild(_convert_node(left))
+        sbml_node.addChild(_convert_node(right))
+        pairs.append(sbml_node)
+    if len(pairs) == 1:
+        return pairs[0]
+    sbml_node = libsbml.ASTNode(libsbml.AST_LOGICAL_AND)
+    for pair in pairs:
+        sbml_node.addChild(pair)
+    return sbml_node
+
+
+def _convert_boolop(node: ast.BoolOp) -> libsbml.ASTNode:
+    match node.op:
+        case ast.And():
+            sbml_node = libsbml.ASTNode(libsbml.AST_LOGICAL_AND)
+        case ast.Or():
+            sbml_node = libsbml.ASTNode(libsbml.AST_LOGICAL_OR)
+        case _:
+            msg = f"Boolean operator {type(node.op).__name__!r} is not supported in SBML export - supported: And, Or"
+            raise NotImplementedError(msg)
+    for value in node.values:
+        sbml_node.addChild(_convert_node(value))
+    return sbml_node
+
+
+def _convert_name(name: str) -> libsbml.ASTNode:
+    if name == "time":
+        sbml_node = libsbml.ASTNode(libsbml.AST_NAME_TIME)
+        sbml_node.setName("time")
+        return sbml_node
+    sbml_node = libsbml.ASTNode(libsbml.AST_NAME)
+    sbml_node.setName(_sbml_id(name))
     return sbml_node
 
 
@@ -389,9 +420,7 @@ def _convert_node(node: ast.stmt | ast.expr) -> libsbml.ASTNode:
         case ast.BinOp():
             return _convert_binop(node)
         case ast.Name(id):
-            sbml_node = libsbml.ASTNode(libsbml.AST_NAME)
-            sbml_node.setName(_sbml_id(id))
-            return sbml_node
+            return _convert_name(id)
         case ast.Constant():
             return _convert_constant(node)
         case ast.Attribute():
@@ -402,6 +431,8 @@ def _convert_node(node: ast.stmt | ast.expr) -> libsbml.ASTNode:
             return _convert_call(node)
         case ast.Compare():
             return _convert_compare(node)
+        case ast.BoolOp():
+            return _convert_boolop(node)
         case _:
             msg = f"AST node type {type(node).__name__!r} is not supported in SBML export - simplify the rate function to use only arithmetic and supported math functions"
             raise NotImplementedError(msg)
