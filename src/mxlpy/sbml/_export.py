@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import warnings
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -12,7 +13,7 @@ import numpy as np
 
 from mxlpy.meta.source_tools import get_fn_ast
 from mxlpy.sbml._data import AtomicUnit, Compartment
-from mxlpy.types import Annotation, Derived, InitialAssignment
+from mxlpy.types import Annotation, Derived, Event, InitialAssignment
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -545,7 +546,7 @@ def _create_sbml_model(
     sbml_model.setExtentUnits(extent_units)
     sbml_model.setSubstanceUnits(substance_units)
     sbml_model_fbc = sbml_model.getPlugin("fbc")
-    sbml_model_fbc.setStrict(True)
+    sbml_model_fbc.setStrict(False)
     return sbml_model
 
 
@@ -625,10 +626,18 @@ def _create_sbml_variables(
         _set_annotations(cpd, variable.annotations)
 
 
+def _declare_rule_parameter(sbml_model: libsbml.Model, name: str) -> None:
+    """Declare the non-constant parameter an assignment rule sets."""
+    k = sbml_model.createParameter()
+    k.setId(_sbml_id(name))
+    k.setConstant(False)
+
+
 def _create_sbml_derived_variables(
     *, model: KineticModelBuilder, sbml_model: libsbml.Model
 ) -> None:
     for name, dv in model.get_derived_variables().items():
+        _declare_rule_parameter(sbml_model, name)
         sbml_ar = sbml_model.createAssignmentRule()
         sbml_ar.setId(_sbml_id(name))
         sbml_ar.setName(_sbml_id(name))
@@ -668,10 +677,15 @@ def _create_sbml_parameters(
         libsbml.Model
 
     """
+    event_targets = {
+        target
+        for event in model.get_raw_events(as_copy=False).values()
+        for target in event.assignments
+    }
     for name, value in model.get_raw_parameters().items():
         k = sbml_model.createParameter()
         k.setId(_sbml_id(name))
-        k.setConstant(True)
+        k.setConstant(name not in event_targets)
 
         if isinstance((init := value.value), InitialAssignment):
             ar = sbml_model.createInitialAssignment()
@@ -689,6 +703,7 @@ def _create_sbml_derived_parameters(
     *, model: KineticModelBuilder, sbml_model: libsbml.Model
 ) -> None:
     for name, dp in model.get_derived_parameters().items():
+        _declare_rule_parameter(sbml_model, name)
         _create_derived_parameter(sbml_model, name, dp)
 
 
@@ -703,6 +718,7 @@ def _create_sbml_reactions(
         sbml_rxn.setId(_sbml_id(name))
         sbml_rxn.setName(name)
         sbml_rxn.setFast(False)
+        sbml_rxn.setReversible(False)
 
         for compound_id, factor in rxn.stoichiometry.items():
             match factor:
@@ -743,6 +759,136 @@ def _create_sbml_reactions(
         _set_annotations(sbml_rxn, rxn.annotations)
 
 
+def _event_math(
+    event_name: str, field: str, fn: Callable, args: list[str]
+) -> libsbml.ASTNode:
+    """MathML of one function of an event, raising a named error if impossible."""
+    try:
+        tree = get_fn_ast(fn, strip_docstring=True)
+        if len(tree.body) != 1:
+            msg = "multi-statement function body"
+            raise NotImplementedError(msg)  # noqa: TRY301
+        return _tree_to_sbml(tree, args=args)
+    except (
+        NotImplementedError,
+        OSError,
+        TypeError,
+        ValueError,
+        SyntaxError,
+        IndexError,
+    ) as e:
+        msg = f"Can't export the {field} of event {event_name!r} to SBML: {e}"
+        raise NotImplementedError(msg) from e
+
+
+def _event_trigger(name: str, event: Event) -> libsbml.ASTNode:
+    if event.condition is not None:
+        return _event_math(name, "condition", event.condition.fn, event.condition.args)
+    sbml_node = libsbml.ASTNode(
+        libsbml.AST_RELATIONAL_GT
+        if event.direction == "rising"
+        else libsbml.AST_RELATIONAL_LT
+    )
+    sbml_node.addChild(
+        _event_math(name, "trigger_fn", event.trigger_fn, event.trigger_args)
+    )
+    zero = libsbml.ASTNode(libsbml.AST_REAL)
+    zero.setValue(0.0)
+    sbml_node.addChild(zero)
+    return sbml_node
+
+
+def _event_number_or_math(
+    name: str, field: str, value: float | Derived
+) -> libsbml.ASTNode:
+    if isinstance(value, Derived):
+        return _event_math(name, field, value.fn, value.args)
+    sbml_node = libsbml.ASTNode(libsbml.AST_REAL)
+    sbml_node.setValue(float(value))
+    return sbml_node
+
+
+def _check_event_exportable(name: str, event: Event) -> None:
+    if event.direction == "both":
+        msg = (
+            f"Can't export event {name!r} to SBML: direction='both' has no SBML "
+            "equivalent - split it into a rising and a falling event"
+        )
+        raise NotImplementedError(msg)
+    if event.once:
+        msg = f"Can't export event {name!r} to SBML: once=True has no SBML equivalent"
+        raise NotImplementedError(msg)
+
+
+def _warn_unordered_event_targets(events: dict[str, Event]) -> None:
+    """Warn if events sharing a target may run in a different order in SBML.
+
+    SBML leaves the order of simultaneous unprioritised events undefined and
+    picks randomly among equal priorities, while MxlPy runs them in
+    declaration order. Only distinct constant priorities fix the order.
+    """
+    by_target: dict[str, list[Event]] = {}
+    for event in events.values():
+        for target in event.assignments:
+            by_target.setdefault(target, []).append(event)
+    unordered = []
+    for target, target_events in by_target.items():
+        if len(target_events) < 2:  # noqa: PLR2004
+            continue
+        priorities = [e.priority for e in target_events]
+        if any(p is None or isinstance(p, Derived) for p in priorities) or len(
+            set(priorities)
+        ) < len(priorities):
+            unordered.append(target)
+    if unordered:
+        msg = (
+            f"Several events assign {unordered} without distinct constant "
+            "priorities: SBML doesn't fix their order at a shared instant "
+            "(MxlPy runs them in declaration order)"
+        )
+        warnings.warn(msg, UserWarning, stacklevel=5)
+
+
+def _create_sbml_events(
+    *,
+    model: KineticModelBuilder,
+    sbml_model: libsbml.Model,
+) -> None:
+    """Create the events for the sbml model."""
+    events = model.get_raw_events(as_copy=False)
+    for name, event in events.items():
+        _check_event_exportable(name, event)
+    _warn_unordered_event_targets(events)
+
+    for name, event in events.items():
+        sbml_event = sbml_model.createEvent()
+        sbml_event.setId(_sbml_id(name))
+        sbml_event.setName(name)
+        sbml_event.setUseValuesFromTriggerTime(event.values_at == "trigger")
+
+        trigger = sbml_event.createTrigger()
+        trigger.setMath(_event_trigger(name, event))
+        trigger.setInitialValue(not event.fire_at_initial_time)
+        trigger.setPersistent(event.persistent_trigger)
+
+        if event.is_delayed:
+            sbml_event.createDelay().setMath(
+                _event_number_or_math(name, "delay", event.delay)
+            )
+        if event.priority is not None:
+            sbml_event.createPriority().setMath(
+                _event_number_or_math(name, "priority", event.priority)
+            )
+        for target, assignment in event.assignments.items():
+            ea = sbml_event.createEventAssignment()
+            ea.setVariable(_sbml_id(target))
+            ea.setMath(
+                _event_math(
+                    name, f"assignment to {target!r}", assignment.fn, assignment.args
+                )
+            )
+
+
 def _model_to_sbml(
     model: KineticModelBuilder,
     *,
@@ -756,11 +902,6 @@ def _model_to_sbml(
     """Export model to sbml."""
     if terms := model.get_term_names():
         msg = f"SBML has no terms, can't export {terms}"
-        raise NotImplementedError(msg)
-    if events := model.get_event_names():
-        # Not exported yet; raising beats dropping them silently. Export a
-        # copy with `remove_events` to write the model without them.
-        msg = f"SBML export of events is not supported, can't export {events}"
         raise NotImplementedError(msg)
     doc = _create_sbml_document()
     sbml_model = _create_sbml_model(
@@ -779,6 +920,7 @@ def _model_to_sbml(
     _create_sbml_variables(model=model, sbml_model=sbml_model)
     _create_sbml_derived_variables(model=model, sbml_model=sbml_model)
     _create_sbml_reactions(model=model, sbml_model=sbml_model)
+    _create_sbml_events(model=model, sbml_model=sbml_model)
     return doc
 
 

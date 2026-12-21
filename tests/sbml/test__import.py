@@ -165,10 +165,14 @@ def test_read_event_stoichiometry_target(tmp_path: Path) -> None:
     assert stoich.args == ["sr1"]
 
 
-def test_write_model_with_events_raises(tmp_path: Path) -> None:
+def test_write_imported_events_round_trip(tmp_path: Path) -> None:
     model = read(_write_sbml(tmp_path, "S1"), via_temp_file=False)
-    with pytest.raises(NotImplementedError, match="events"):
-        write(model, tmp_path / "out.xml")
+    reread = read(write(model, tmp_path / "out.xml"), via_temp_file=False)
+    assert reread.get_event_names() == ["dose"]
+    event = reread.get_raw_events()["dose"]
+    assert list(event.assignments) == ["S1"]
+    assert not event.fire_at_initial_time
+    assert event.values_at == "trigger"
 
 
 def test_trigger_to_root() -> None:
