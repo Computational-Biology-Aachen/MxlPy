@@ -390,7 +390,7 @@ def _convert_node(node: ast.stmt | ast.expr) -> libsbml.ASTNode:
             return _convert_binop(node)
         case ast.Name(id):
             sbml_node = libsbml.ASTNode(libsbml.AST_NAME)
-            sbml_node.setName(id)
+            sbml_node.setName(_sbml_id(id))
             return sbml_node
         case ast.Constant():
             return _convert_constant(node)
@@ -445,6 +445,17 @@ def _convert_id_to_sbml(id_: str, prefix: str) -> str:
     if not new_id[0].isalpha():
         return f"{prefix}_{new_id}"
     return new_id
+
+
+def _sbml_id(name: str) -> str:
+    """SBML id of a model name.
+
+    Every element that defines or references a model name (species,
+    parameters, rules, initial and event assignments, MathML ``<ci>``) has to
+    go through this, so a name that isn't a valid SId maps to the same id
+    everywhere.
+    """
+    return _convert_id_to_sbml(id_=name, prefix="ID")
 
 
 def _create_sbml_document() -> libsbml.SBMLDocument:
@@ -564,7 +575,7 @@ def _create_sbml_variables(
     """
     for name, variable in model.get_raw_variables().items():
         cpd = sbml_model.createSpecies()
-        cpd.setId(_convert_id_to_sbml(id_=name, prefix="CPD"))
+        cpd.setId(_sbml_id(name))
 
         cpd.setConstant(False)
         cpd.setBoundaryCondition(False)
@@ -573,9 +584,9 @@ def _create_sbml_variables(
         # cpd.setUnit() # FIXME: implement
         if isinstance((init := variable.initial_value), InitialAssignment):
             ar = sbml_model.createInitialAssignment()
-            ar.setId(_convert_id_to_sbml(id_=name, prefix="IA"))
-            ar.setName(_convert_id_to_sbml(id_=name, prefix="IA"))
-            ar.setVariable(_convert_id_to_sbml(id_=name, prefix="IA"))
+            ar.setId(_sbml_id(name))
+            ar.setName(_sbml_id(name))
+            ar.setSymbol(_sbml_id(name))
             ar.setMath(_sbmlify_fn(init.fn, init.args))
         else:
             cpd.setInitialConcentration(float(init))
@@ -588,9 +599,9 @@ def _create_sbml_derived_variables(
 ) -> None:
     for name, dv in model.get_derived_variables().items():
         sbml_ar = sbml_model.createAssignmentRule()
-        sbml_ar.setId(_convert_id_to_sbml(id_=name, prefix="AR"))
-        sbml_ar.setName(_convert_id_to_sbml(id_=name, prefix="AR"))
-        sbml_ar.setVariable(_convert_id_to_sbml(id_=name, prefix="AR"))
+        sbml_ar.setId(_sbml_id(name))
+        sbml_ar.setName(_sbml_id(name))
+        sbml_ar.setVariable(_sbml_id(name))
         sbml_ar.setMath(_sbmlify_fn(dv.fn, dv.args))
         _set_annotations(sbml_ar, dv.annotations)
         # cpd.setUnit() # FIXME: implement
@@ -603,9 +614,9 @@ def _create_derived_parameter(
 ) -> None:
     """Create a derived parameter for the sbml model."""
     ar = sbml_model.createAssignmentRule()
-    ar.setId(_convert_id_to_sbml(id_=name, prefix="AR"))
-    ar.setName(_convert_id_to_sbml(id_=name, prefix="AR"))
-    ar.setVariable(_convert_id_to_sbml(id_=name, prefix="AR"))
+    ar.setId(_sbml_id(name))
+    ar.setName(_sbml_id(name))
+    ar.setVariable(_sbml_id(name))
     ar.setMath(_sbmlify_fn(dp.fn, dp.args))
     _set_annotations(ar, dp.annotations)
     # cpd.setUnit() # FIXME: implement
@@ -628,14 +639,14 @@ def _create_sbml_parameters(
     """
     for name, value in model.get_raw_parameters().items():
         k = sbml_model.createParameter()
-        k.setId(_convert_id_to_sbml(id_=name, prefix="PAR"))
+        k.setId(_sbml_id(name))
         k.setConstant(True)
 
         if isinstance((init := value.value), InitialAssignment):
             ar = sbml_model.createInitialAssignment()
-            ar.setId(_convert_id_to_sbml(id_=name, prefix="IA"))
-            ar.setName(_convert_id_to_sbml(id_=name, prefix="IA"))
-            ar.setVariable(_convert_id_to_sbml(id_=name, prefix="IA"))
+            ar.setId(_sbml_id(name))
+            ar.setName(_sbml_id(name))
+            ar.setSymbol(_sbml_id(name))
             ar.setMath(_sbmlify_fn(init.fn, init.args))
         else:
             k.setValue(float(init))
@@ -658,7 +669,7 @@ def _create_sbml_reactions(
     """Create the reactions for the sbml model."""
     for name, rxn in model.get_raw_reactions().items():
         sbml_rxn = sbml_model.createReaction()
-        sbml_rxn.setId(_convert_id_to_sbml(id_=name, prefix="RXN"))
+        sbml_rxn.setId(_sbml_id(name))
         sbml_rxn.setName(name)
         sbml_rxn.setFast(False)
 
@@ -670,7 +681,7 @@ def _create_sbml_reactions(
                         if factor < 0
                         else sbml_rxn.createProduct()
                     )
-                    sref.setSpecies(_convert_id_to_sbml(id_=compound_id, prefix="CPD"))
+                    sref.setSpecies(_sbml_id(compound_id))
                     sref.setStoichiometry(abs(factor))
                     sref.setConstant(False)
                 case Derived():
@@ -684,8 +695,8 @@ def _create_sbml_reactions(
                     _create_derived_parameter(sbml_model, reference, factor)
 
                     sref = sbml_rxn.createProduct()
-                    sref.setId(_convert_id_to_sbml(id_=reference, prefix="CPD"))
-                    sref.setSpecies(_convert_id_to_sbml(id_=compound_id, prefix="CPD"))
+                    sref.setId(_sbml_id(reference))
+                    sref.setSpecies(_sbml_id(compound_id))
                     sref.setConstant(False)
                     # Overridden by the assignment rule, but fbc:strict requires
                     # a finite value to be set
@@ -695,7 +706,7 @@ def _create_sbml_reactions(
                     raise NotImplementedError(msg)
         for compound_id in rxn.get_modifiers(model):
             sref = sbml_rxn.createModifier()
-            sref.setSpecies(_convert_id_to_sbml(id_=compound_id, prefix="CPD"))
+            sref.setSpecies(_sbml_id(compound_id))
 
         sbml_rxn.createKineticLaw().setMath(_sbmlify_fn(rxn.fn, rxn.args))
         _set_annotations(sbml_rxn, rxn.annotations)
