@@ -675,6 +675,11 @@ class Simulator(Generic[M]):
         You can either supply only a terminal time point, or additionally also the
         number of steps or exact time points for which values should be returned.
 
+        The search restarts from the initial state at t0, not from the end of
+        a previous ``simulate()`` call. Events with ``fire_at_initial_time``
+        therefore fire again at t0 (``once`` events that already fired stay
+        suppressed). Delayed events are not supported.
+
         Parameters
         ----------
         tolerance

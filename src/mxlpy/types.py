@@ -786,6 +786,9 @@ class Event:
         holds there (SBML ``initialValue=false``). Only on the first
         integration after the integrator's ``reset()``, never on
         ``Simulator.simulate()`` continuations.
+        ``Simulator.simulate_to_steady_state()`` restarts from the initial
+        state at t0, so it fires these events there again (``once`` events
+        that already fired stay suppressed).
     values_at
         ``"trigger"`` (default): the assignment values are computed from the
         state at trigger time, so neither a delay nor higher-priority events

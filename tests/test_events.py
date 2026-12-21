@@ -1614,6 +1614,36 @@ def test_fire_at_initial_time_in_steady_state() -> None:
     assert float(c2.iloc[-1]) == 1.0
 
 
+def test_fire_at_initial_time_steady_state_follows_post_jump_trajectory() -> None:
+    """The t0 jump is applied again, so the search ends where the jumped run does.
+
+    x -> y conserves x + y. The initial event adds 1 to x, so the post-jump
+    steady state is y = x0 + y0 + 1 = 2 (y = 1 if the jump were skipped).
+    """
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_variable("y", 0.0)
+        .add_parameter("k", 1.0)
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1, "y": 1})
+        .add_event(
+            "init",
+            never_crosses,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=plus_one, args=["x"])},
+            direction="rising",
+            condition=Derived(fn=time_ge_zero, args=["time"]),
+            fire_at_initial_time=True,
+        )
+    )
+    sim = Simulator(model, integrator=Scipy)
+    sim.simulate(t_end=5)
+    sim.simulate_to_steady_state(tolerance=1e-8)
+    final = sim.get_result().unwrap_or_err().get_variables().iloc[-1]
+    assert abs(float(final["y"]) - 2.0) / 2.0 < 1e-5
+    assert abs(float(final["x"])) < 1e-5
+
+
 def test_chaining_fires_newly_true_trigger_at_same_instant() -> None:
     model = _at_t5(_ramp_model(), "lift", set_one, target="y").add_event(
         "chained",
