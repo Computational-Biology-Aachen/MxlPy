@@ -1013,18 +1013,8 @@ def _design(
     if stochastic:
         _mark_ties(rows, terms, names[0])
     table = pd.DataFrame.from_dict(rows, orient="index")
-    if saturated_rows := _flagged(table, "saturated"):
-        warnings.warn(
-            f"{type(criterion).__name__} is saturated for candidates "
-            f"{saturated_rows}: their information gain "
-            "reaches log(ESS) of the parameter samples, which are too few to "
-            "resolve the design; increase the number of samples (e.g. the SMC N)",
-            stacklevel=3,
-            skip_file_prefixes=(_PACKAGE,),
-        )
-    for column in ("prefiltered", "saturated", "tied"):
-        if column in table.columns:
-            table[column] = table[column].fillna(value=False).astype(bool)
+    _warn_saturated(table, criterion)
+    _as_flags(table, ("prefiltered", "saturated", "tied"))
     table.index.name = "candidate"
     table = table.sort_values("gain_per_cost", ascending=False, na_position="last")
     candidates = [info._candidate(n) for n in names]  # noqa: SLF001
@@ -1036,6 +1026,26 @@ def _design(
         table=table,
         ridge=ridge,
     )
+
+
+def _warn_saturated(table: pd.DataFrame, criterion: DesignCriterion) -> None:
+    """Warn once about the candidates whose `saturated` flag is set."""
+    if saturated_rows := _flagged(table, "saturated"):
+        warnings.warn(
+            f"{type(criterion).__name__} is saturated for candidates "
+            f"{saturated_rows}: their information gain "
+            "reaches log(ESS) of the parameter samples, which are too few to "
+            "resolve the design; increase the number of samples (e.g. the SMC N)",
+            stacklevel=3,
+            skip_file_prefixes=(_PACKAGE,),
+        )
+
+
+def _as_flags(table: pd.DataFrame, columns: Sequence[str]) -> None:
+    """Make the given boolean columns of `table` bool (missing values False), in place."""
+    for column in columns:
+        if column in table.columns:
+            table[column] = table[column].fillna(value=False).astype(bool)
 
 
 def _flagged(table: pd.DataFrame, column: str) -> list[str]:

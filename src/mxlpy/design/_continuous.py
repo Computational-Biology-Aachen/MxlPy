@@ -153,9 +153,11 @@ def optimise(
         row per optimum: score, cost, template, start, iterations,
         converged, failed_starts (of its template) and one column per
         free variable (`y0.S`, `parameters.k`, `protocol.<column>[<row>]`,
-        `times[i]`); seeded criteria add `se` and `in_sample` (the
+        `times[i]`); seeded criteria add `se`, `in_sample` (the
         optimised value, `score` being the out-of-sample one; `criterion`
-        and `history` are the optimised, in-sample ones). `history` holds the criterion per (template, start,
+        and `history` are the optimised, in-sample ones), `tied` (the
+        score within 2 standard errors of the best one's, paired over the
+        common parameter draws) and, for `Eig` / `Pce`, `saturated` (warns). `history` holds the criterion per (template, start,
         iteration).
 
     Examples
@@ -171,7 +173,12 @@ def optimise(
         >>> d.best  # a fixed Candidate, e.g. for design.batch
 
     """
-    from mxlpy.design._select import Design  # noqa: PLC0415
+    from mxlpy.design._select import (  # noqa: PLC0415
+        Design,
+        _as_flags,
+        _mark_ties,
+        _warn_saturated,
+    )
 
     if optimiser not in _OPTIMISERS:
         msg = f"Unknown optimiser {optimiser!r}, use one of {sorted(_OPTIMISERS)}"
@@ -232,15 +239,20 @@ def optimise(
             )
             raise ValueError(msg)
         optima.extend(_distinct_optima(template, blocks, runs, n_failed))
+    terms: dict[str, Any] | None = None
     if (fresh := _reseeded(criterion, rng)) is not None:
-        optima = _rescored(
+        optima, terms = _rescored(
             model, parameters, optima, fresh, evaluation=evaluation, templates=templates
         )
     optima.sort(key=lambda o: -o[0])
     candidates = [c for _, c, _ in optima]
-    table = pd.DataFrame(
-        [row for _, _, row in optima], index=pd.Index([c.name for c in candidates])
-    )
+    rows = {c.name: row for _, c, row in optima}
+    if terms is not None:
+        _mark_ties(rows, terms, candidates[0].name)
+    table = pd.DataFrame.from_dict(rows, orient="index")
+    if terms is not None:
+        _warn_saturated(table, criterion)
+        _as_flags(table, ("saturated", "tied"))
     history = pd.concat(histories, ignore_index=True).loc[
         :, ["template", "start", "iteration", "criterion"]
     ]
@@ -890,42 +902,57 @@ def _rescored(
     *,
     evaluation: _Evaluation,
     templates: Sequence[Candidate],
-) -> list[tuple[float, Candidate, dict[str, Any]]]:
+) -> tuple[list[tuple[float, Candidate, dict[str, Any]]], dict[str, Any]]:
     """The optima scored out of sample (by `criterion`, freshly seeded), renamed per template.
 
     The optimised value of a fixed draw is biased upwards; the score with
     independent draws ranks the optima instead (`score`, `se`), the
-    optimised value stays in `in_sample`. Optima of one template keep its
-    start times as the key of their common random numbers, so their new
-    scores are paired. Within a template, the best optimum by the new score
-    keeps the template's name.
+    optimised value stays in `in_sample`; `saturated` where the criterion
+    flags it. Optima of one template keep its start times as the key of
+    their common random numbers, so their new scores are paired. Within a
+    template, the best optimum by the new score keeps the template's name.
+    Also returns the per-outer-draw terms by the new names (for `tied`):
+    every optimum shares the outer parameter draws, the outcome noise only
+    within a template.
     """
+    outer_terms = getattr(criterion, "_outer_terms", None)
+    saturated = getattr(criterion, "_saturated", None)
     crn = {
         t.name: tuple(v if isinstance(v, list) else [v])
         for t in templates
         if isinstance(t.times, Free) and (v := t.times.value) is not None
     }
     scored: list[tuple[float, Candidate, dict[str, Any]]] = []
+    terms: dict[int, Any] = {}
     for value, candidate, row in optima:
         fixed = replace(candidate, _crn_times=crn.get(row["template"]))
+        extra: dict[str, Any] = {}
         try:
             info = evaluation.information(model, parameters, [fixed])
-            new, se = cast("Any", criterion).score_se(info, Allocation.whole([fixed]))
+            allocation = Allocation.whole([fixed])
+            new, se = cast("Any", criterion).score_se(info, allocation)
+            if callable(outer_terms):
+                terms[id(candidate)] = outer_terms(info, allocation)
+            if callable(saturated):
+                extra["saturated"] = bool(saturated(info, allocation))
         except _SimulationFailedError:
             new, se = -math.inf, math.nan
         new = float(new) if math.isfinite(new) else -math.inf
         scored.append(
-            (new, candidate, row | {"score": new, "se": se, "in_sample": value})
+            (new, candidate, row | {"score": new, "se": se, "in_sample": value} | extra)
         )
     out: list[tuple[float, Candidate, dict[str, Any]]] = []
+    named: dict[str, Any] = {}
     for template in dict.fromkeys(row["template"] for _, _, row in scored):
         group = sorted(
             (o for o in scored if o[2]["template"] == template), key=lambda o: -o[0]
         )
         for rank, (new, candidate, row) in enumerate(group):
             name = template if not rank else f"{template}#{rank}"
+            if id(candidate) in terms:
+                named[name] = terms[id(candidate)]
             out.append((new, replace(candidate, name=name), row))
-    return out
+    return out, named
 
 
 def _distinct_optima(

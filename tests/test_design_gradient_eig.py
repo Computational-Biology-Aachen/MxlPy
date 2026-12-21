@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any, Literal
 
 import numpy as np
@@ -447,6 +448,41 @@ def test_optimise_with_pce_rescores_out_of_sample() -> None:
     assert d.table["score"].is_monotonic_decreasing
     # the out-of-sample score uses other draws than the optimised one
     assert not np.allclose(d.table["score"], d.table["in_sample"])
+    for column in ("tied", "saturated"):
+        assert d.table[column].dtype == bool
+    assert not d.table.loc["tpl", "tied"]
+
+
+def test_optimise_flags_saturated_and_tied_optima(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples = _cloud(40, mean=0.7)
+    # two copies of one template reach close optima whose scores differ only by
+    # the outcome noise (keyed by name): the second-best is tied with the best
+    templates = [
+        design.Candidate(
+            name=name, observables=["x"], times=design.Free(0.3, bounds=(0.0, 5.0))
+        )
+        for name in ("a", "b")
+    ]
+    # every estimate counts as saturated
+    monkeypatch.setattr(ge, "_CAP_MARGIN", 100.0)
+    with pytest.warns(UserWarning, match="saturated"):
+        d = design.optimise(
+            _decay(),
+            samples,
+            templates,
+            criterion=design.Pce(n_outer=20, n_contrastive=7, seed=8),
+            n_starts=1,
+            n_steps=3,
+            seed=0,
+            noise=0.1,
+            transform="linear",
+        )
+    assert d.table["saturated"].to_numpy(dtype=bool).all()
+    tied = dict(zip(d.table.index, d.table["tied"].to_numpy(dtype=bool), strict=True))
+    assert not tied.pop(d.best.name)
+    assert all(tied.values())
 
 
 ###############################################################################
@@ -513,6 +549,163 @@ def test_bound_gradient_matches_finite_differences(
     down, _ = batch([w - eps * v for w, v in zip(weights, direction, strict=True)])
     fd = (up - down) / (2 * eps)
     assert abs(analytic - fd) / abs(fd) < 1e-3, (analytic, fd)
+
+
+def _limited_template() -> design.Candidate:
+    # x(2) ≈ 0.49 at the start values: the late cell is often below 0.5, the
+    # early one (≈ 1.4) sometimes above 1.6
+    return replace(
+        _policy_template(),
+        noise=fit.Noise(absolute=0.05, relative=0.1, lower_limit=0.5, upper_limit=1.6),
+    )
+
+
+def test_bound_gradient_with_detection_limits_matches_finite_differences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = _limited_template()
+    setup = ge._Setup.of(_decay(), _prior(), template, horizon=2)
+    rng = np.random.default_rng(0)
+    mean, sd = ge._outcome_scale(setup, rng)
+    weights = ge._init_mlp(template, rng, mean=mean, sd=sd)
+    weights: list[Any] = [w + 0.3 * rng.standard_normal(w.shape) for w in weights]
+    draws = np.random.default_rng(1)
+    rollouts = [ge._rollout(setup, weights, 3, draws, gradient=False) for _ in range(4)]
+    censored = np.concatenate(
+        [rnd.censored for r in rollouts if r is not None for rnd in r.rounds]
+    )
+    assert 0 < censored.sum() < censored.size
+    # finite differences of the realised rollouts see the pathwise part only
+    monkeypatch.setattr(ge, "_boundary_cotangent", lambda rnd, *_: np.zeros(len(rnd.y)))
+
+    def batch(ws: list[np.ndarray]) -> tuple[float, list[np.ndarray] | None]:
+        value, grad, dropped = ge._batch_bound(
+            setup,
+            ws,
+            bound="sPCE",
+            batch_size=4,
+            n_contrastive=3,
+            rng=np.random.default_rng(1),
+        )
+        assert dropped == 0
+        return value, grad
+
+    _, grad = batch(weights)
+    assert grad is not None
+    direction = [rng.standard_normal(w.shape) for w in weights]
+    analytic = -sum(float(np.sum(g * v)) for g, v in zip(grad, direction, strict=True))
+    eps = 1e-5
+    up, _ = batch([w + eps * v for w, v in zip(weights, direction, strict=True)])
+    down, _ = batch([w - eps * v for w, v in zip(weights, direction, strict=True)])
+    fd = (up - down) / (2 * eps)
+    assert abs(analytic - fd) / abs(fd) < 1e-3, (analytic, fd)
+
+
+class _FixedNoise:
+    """Prior draws from a fixed generator, every outcome noise ε = `eps`."""
+
+    def __init__(self, eps: float) -> None:
+        self.eps = eps
+        self.prior = np.random.default_rng(7)
+
+    def lognormal(self, *args: Any) -> np.ndarray:
+        return self.prior.lognormal(*args)
+
+    def standard_normal(self, shape: tuple[int, ...]) -> np.ndarray:
+        return np.full(shape, self.eps)
+
+
+def test_policy_gradient_with_a_detection_limit_is_unbiased(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E_ε of the gradient (boundary term included) = d/dw E_ε of the bound.
+
+    One round, one cell, fixed prior draws: both expectations are 1-d
+    integrals over ε, by Gauss-Legendre on each side of the boundary ε*.
+    """
+    template = design.Candidate(
+        name="one",
+        observables=["x"],
+        times=[2.0],
+        y0={"x": design.Free(2.0, bounds=(0.5, 4.0))},
+        noise=fit.Noise(absolute=0.05, relative=0.1, lower_limit=0.5),
+    )
+    setup = ge._Setup.of(_decay(), _prior(), template, horizon=1)
+    rng = np.random.default_rng(0)
+    mean, sd = ge._outcome_scale(setup, rng)
+    weights = ge._init_mlp(template, rng, mean=mean, sd=sd)
+    weights = [w + 0.3 * rng.standard_normal(w.shape) for w in weights]
+    direction = [rng.standard_normal(w.shape) for w in weights]
+    nodes, node_weights = np.polynomial.legendre.leggauss(24)
+
+    def rollout(ws: list[np.ndarray], e: float, *, gradient: bool) -> Any:
+        r = ge._rollout(setup, ws, 3, _FixedNoise(e), gradient=gradient)  # type: ignore[arg-type]
+        assert r is not None
+        return r
+
+    def expectation(ws: list[np.ndarray], f: Any) -> float:
+        sim = rollout(ws, 0.0, gradient=False).rounds[0].sims[0]
+        e_star = float((0.5 - sim.pred.ravel()[0]) / sim.sigma.ravel()[0])
+        total = 0.0
+        for lo, hi in ((-8.0, e_star), (e_star, 8.0)):
+            for x, w in zip(nodes, node_weights, strict=True):
+                e = 0.5 * (hi - lo) * x + 0.5 * (hi + lo)
+                phi = math.exp(-0.5 * e * e) / math.sqrt(2 * math.pi)
+                total += 0.5 * (hi - lo) * w * phi * f(ws, e)
+        return total
+
+    def value(ws: list[np.ndarray], e: float) -> float:
+        r = rollout(ws, e, gradient=False)
+        return float(ge._contrastive_terms(r.own[None], r.other[None, :], "sPCE")[0])
+
+    def slope(ws: list[np.ndarray], e: float) -> float:
+        r = rollout(ws, e, gradient=True)
+        _, g = ge._rollout_gradient(setup, ws, r, "sPCE")
+        return sum(float(np.sum(gi * v)) for gi, v in zip(g, direction, strict=True))
+
+    h = 1e-4
+    fd = (
+        expectation([w + h * v for w, v in zip(weights, direction, strict=True)], value)
+        - expectation(
+            [w - h * v for w, v in zip(weights, direction, strict=True)], value
+        )
+    ) / (2 * h)
+    analytic = expectation(weights, slope)
+    assert abs(analytic - fd) / abs(fd) < 1e-3, (analytic, fd)
+    # without the boundary term the gradient is biased
+    monkeypatch.setattr(ge, "_boundary_cotangent", lambda rnd, *_: np.zeros(len(rnd.y)))
+    pathwise = expectation(weights, slope)
+    assert abs(pathwise - fd) / abs(fd) > 1e-2, (pathwise, fd)
+
+
+def test_policy_clips_outcomes_at_the_detection_limits() -> None:
+    template = _limited_template()
+    rng = np.random.default_rng(0)
+    weights = ge._init_mlp(template, rng, mean=np.zeros(2), sd=np.ones(2))
+    weights: list[Any] = [w + 0.3 * rng.standard_normal(w.shape) for w in weights]
+    policy = design.Policy(candidate=template, weights=weights, horizon=2)
+    first = policy([])
+    at_limit = policy([(first, pd.DataFrame({"x": [1.6, 0.5]}, index=_times(first)))])
+    beyond = policy([(first, pd.DataFrame({"x": [3.0, 0.1]}, index=_times(first)))])
+    inside = policy([(first, pd.DataFrame({"x": [1.2, 0.8]}, index=_times(first)))])
+    assert np.allclose(_times(at_limit), _times(beyond))
+    assert not np.allclose(_times(at_limit), _times(inside))
+
+
+def test_train_policy_with_detection_limits() -> None:
+    template = _limited_template()
+    policy = design.train_policy(
+        _decay(),
+        _prior(),
+        template,
+        horizon=2,
+        n_steps=2,
+        batch_size=2,
+        n_contrastive=3,
+        seed=0,
+    )
+    result = policy.evaluate(_decay(), _prior(), n_rollouts=4, n_contrastive=7, seed=1)
+    assert np.isfinite(result.reindex(["sPCE", "sNMC"]).to_numpy(dtype=float)).all()
 
 
 def test_train_policy_and_evaluate() -> None:
@@ -609,9 +802,11 @@ def test_train_policy_checks_inputs() -> None:
         name="r",
         observables=["x"],
         times=design.Free([0.5], bounds=(0.0, 5.0)),
-        noise=fit.Noise(absolute=0.1, lower_limit=0.01),
+        noise=fit.Noise(
+            absolute=0.1, lower_limit=pd.DataFrame({"x": [0.01]}, index=[0.5])
+        ),
     )
-    with pytest.raises(ValueError, match="detection limits"):
+    with pytest.raises(ValueError, match="per data point"):
         design.train_policy(_decay(), _prior(), limited, horizon=1)
     protocol = design.Candidate(
         name="p",

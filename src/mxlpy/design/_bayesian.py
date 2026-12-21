@@ -50,11 +50,13 @@ from mxlpy.fit.losses import _broadcast, as_noise
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import pandas as pd
     from numpy.typing import NDArray
 
     from mxlpy.design._criteria import Requirement
     from mxlpy.design._gradient_eig import Pce
     from mxlpy.design._information import Allocation, CandidateInformation
+    from mxlpy.fit.losses import Noise
     from mxlpy.types import Array
 
 __all__ = ["Eig", "ModelEig", "PredictiveDivergence"]
@@ -592,8 +594,7 @@ def _candidate_arrays(
         )
         raise ValueError(msg)
     frame = frames[0]
-    lower = _broadcast(cast("float", noise.lower_limit), frame, -np.inf).ravel()
-    upper = _broadcast(cast("float", noise.upper_limit), frame, np.inf).ravel()
+    lower, upper = _cell_limits(noise, frame)
     hashes = _cell_hashes(info._candidate(cname), frame.index, frame.columns)  # noqa: SLF001
     out = (pred, sd, lower, upper, hashes)
     info._cache[key] = out  # noqa: SLF001
@@ -658,16 +659,29 @@ def _log_likelihood_own(y: Array, cells: _Cells, outer: _Index) -> Array:
 
 
 def _cell_log_density(
-    y: Array, mu: Array, sd: Array, lower: float, upper: float
+    y: Array, mu: Array, sd: Array, lower: float | Array, upper: float | Array
 ) -> Array:
-    """Gaussian log density; at or beyond a limit the log tail mass (censored)."""
+    """Gaussian log density; at or beyond a limit the log tail mass (censored).
+
+    The limits are scalars or broadcast against `y` (per cell).
+    """
     r = (y - mu) / sd
     dense = -0.5 * r * r - np.log(sd) - 0.5 * _LOG_2PI
-    if math.isfinite(lower):
-        dense = np.where(y <= lower, log_ndtr((lower - mu) / sd), dense)
-    if math.isfinite(upper):
-        dense = np.where(y >= upper, log_ndtr((mu - upper) / sd), dense)
+    for limit, sign in ((np.asarray(lower), -1.0), (np.asarray(upper), 1.0)):
+        finite = np.isfinite(limit)
+        if not finite.any():
+            continue
+        at = np.where(finite, limit, 0.0)
+        hit = finite & ((y <= at) if sign < 0 else (y >= at))
+        dense = np.where(hit, log_ndtr(sign * (mu - at) / sd), dense)
     return dense
+
+
+def _cell_limits(noise: Noise, frame: pd.DataFrame) -> tuple[Array, Array]:
+    """Flat (time-major) lower / upper detection limits of the cells of `frame`."""
+    lower = _broadcast(cast("float", noise.lower_limit), frame, -np.inf).ravel()
+    upper = _broadcast(cast("float", noise.upper_limit), frame, np.inf).ravel()
+    return lower, upper
 
 
 def _excluded_logsumexp(

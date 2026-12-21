@@ -103,9 +103,22 @@ no estimator needs extra simulations.
   sequential bound; fresh prior draws per step (`[seed, 1, step]`); `batch_size` rollouts of θ0 and L contrastive
   prior draws, processed one at a time; full backprop through every design (directly and via the outcomes entering
   later rounds). Free times: central differences on t ± h points of the same simulation; y0 / parameters:
-  pullbacks. Free protocol cells, protocols, scenarios, `local` and detection limits raise (v1). Failed rollouts are
+  pullbacks. Free protocol cells, protocols, scenarios and `local` raise. Failed rollouts are
   dropped (more than half of a step raises, warns above 1 % overall); non-finite steps are skipped (more than 10 %
   raises). `bound="sNMC"` (upper bound) warns: unstable for training.
+- **Detection limits in the policy** (2026-12-21): limits per observable or one for all (per data point raises: a
+  free time moves the cells). Outcomes are clipped at the limits, every θ's likelihood of a censored cell is its tail
+  mass (as `Eig`), censored cells pass no pathwise gradient (neither through their density nor into later rounds'
+  inputs). Unlike `optimise` (SAA: the pathwise gradient is the gradient of the piecewise-smooth objective it sees),
+  the policy's SGD needs the gradient of the expectation, which has a Leibniz term where an outcome crosses a limit
+  (the term jumps from tail mass to density). Its unbiased estimate (`_boundary_cotangent`): for a censored cell c,
+  ±φ(ε*)/Φ(±ε*) · J · dε*/dŷ0 on θ0's prediction, J = term(censored) − term(c dense at y = limit, every θ),
+  ε* = (limit − ŷ0)/σ0. It is exact because a censored cell feeds y = limit to the later rounds either way, so only
+  c's densities change. `_outcome_scale` clips; `Policy.__call__` clips observed outcomes to the limits.
+- **`optimise` table** (2026-12-21): seeded criteria add `tied` (as `Design.table` of `batch`, against the best
+  optimum; the per-outer-draw terms pair over the common parameter draws; across templates the outcome noise isn't
+  shared, so less variance cancels; winner's curse not corrected) and, for `Eig` / `Pce`,
+  `saturated` (one warning, as `batch`). No tie warning: distinct optima with close scores are expected.
 - **Cost**: batch_size·(L+1)·horizon simulations and pullbacks per step (≈ 4 million over the defaults at horizon
   4); the sPCE cap is log(L+1) = 3.47 nats for L = 31. `Policy.evaluate` (forward only) reports sPCE and sNMC with
   their se and the dropped rollouts; pick L well above exp(expected EIG) and compare with the static `optimise`

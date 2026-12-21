@@ -40,6 +40,7 @@ from mxlpy.adjoint_sensitivities import (
 from mxlpy.analysis._model import Ids
 from mxlpy.design._bayesian import (
     _LOG_2PI,
+    _cell_limits,
     _cell_log_density,
     _Cells,
     _cells,
@@ -874,7 +875,8 @@ class Policy:
         history
             (experiment, outcome) pairs in the order they were run: each
             experiment has the template's free fields fixed, each outcome is
-            indexed by that experiment's times with a column per observable
+            indexed by that experiment's times with a column per observable (values beyond the template's
+            detection limits count as at the limit)
 
         """
         if len(history) >= self.horizon:
@@ -980,12 +982,15 @@ def train_policy(
 
     Each step draws `batch_size` rollouts (θ0 and `n_contrastive` values
     from the prior, outcomes simulated on θ0 with the candidate's noise,
-    else sigma 1) and takes an Adam step (learning rate 1e-3 decaying
+    else sigma 1, censored at its detection limits with the tail mass as
+    likelihood) and takes an Adam step (learning rate 1e-3 decaying
     exponentially to 1e-4) on the sequential bound, with the gradient back
     through every design (directly and through the outcomes entering later
     rounds) and the simulations: free times by central differences on extra
     points of the same simulation, free initial values / parameters by
-    `adjoint_sensitivities.time_course_pullback`.
+    `adjoint_sensitivities.time_course_pullback`. A censored outcome adds
+    the unbiased estimate of its boundary's (Leibniz) term instead of the
+    pathwise one.
 
     Cost: batch_size · (n_contrastive + 1) · horizon simulations and
     pullbacks per step (about 4 million over the defaults at horizon 4);
@@ -1001,7 +1006,8 @@ def train_policy(
     candidate
         Candidate with `design.Free` fields (times, initial values,
         parameters) the policy sets; no free protocol cells, protocol,
-        scenario, condition-specific parameters or detection limits
+        scenario or condition-specific parameters. Detection limits (one
+        per observable or for all) censor the simulated outcomes
     horizon
         Number of sequential experiments
     bound
@@ -1141,9 +1147,14 @@ class _Setup:
             msg = "The policy doesn't support condition-specific parameters (local)"
             raise ValueError(msg)
         noise = as_noise(1.0 if candidate.noise is None else candidate.noise)
-        if noise.lower_limit is not None or noise.upper_limit is not None:
-            msg = "The policy doesn't support detection limits (v1)"
-            raise ValueError(msg)
+        if isinstance(noise.lower_limit, pd.DataFrame) or isinstance(
+            noise.upper_limit, pd.DataFrame
+        ):
+            msg = (
+                "The policy needs detection limits per observable or one for all, "
+                "not per data point (a DataFrame)"
+            )
+            raise ValueError(msg)  # noqa: TRY004, an unsupported value like the others
         names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
         if clash := sorted(set(names) & set(prior)):
             msg = f"The free parameters {clash} also have a prior"
@@ -1177,8 +1188,9 @@ def _round_times(setup: _Setup, values: Array) -> Array:
 class _Sim:
     """One simulation of a round: predictions, sigma and what their derivatives need.
 
-    `pred`, `sigma`, `d_sigma`: (times x observables); `rows`: the rows of
-    the simulated grid holding the round's times; `d_time`: dŷ/dt at the
+    `pred`, `sigma`, `d_sigma`: (times x observables); `lower`, `upper`:
+    the flat detection limits of the cells; `rows`: the rows of the
+    simulated grid holding the round's times; `d_time`: dŷ/dt at the
     round's times (free times only); `pullback`: of the free initial values
     / parameters (if any), on the whole grid.
     """
@@ -1186,6 +1198,8 @@ class _Sim:
     pred: Array
     sigma: Array
     d_sigma: Array
+    lower: Array
+    upper: Array
     rows: NDArray[np.intp]
     d_time: Array | None = None
     pullback: Pullback | None = None
@@ -1244,10 +1258,13 @@ def _simulate(
     if not (np.isfinite(sigma).all() and (sigma > 0).all()):
         return None
     d_sigma = setup.noise.d_sigma(frame).to_numpy(dtype=float)
+    lower, upper = _cell_limits(setup.noise, frame)
     return _Sim(
         pred=pred,
         sigma=sigma,
         d_sigma=d_sigma,
+        lower=lower,
+        upper=upper,
         rows=rows,
         d_time=d_time,
         pullback=pullback,
@@ -1279,12 +1296,18 @@ class _Rollout:
 
 @dataclass
 class _Round:
-    """One round of a rollout: the network input / output and the simulations."""
+    """One round of a rollout: the network input / output, outcomes and simulations.
+
+    `y`: the flat outcomes, censored (clipped) at the detection limits;
+    `censored`: the cells at a limit.
+    """
 
     x: Array
     u: Array
     cache: _Forward
     eps: Array
+    y: Array
+    censored: NDArray[np.bool_]
     sims: list[_Sim]
 
 
@@ -1330,19 +1353,71 @@ def _rollout(
                 return None
             sims.append(sim)
         eps = eps_all[t]
-        y = (sims[0].pred + sims[0].sigma * eps.reshape(sims[0].pred.shape)).ravel()
-        own += float(np.sum(_dense(y, sims[0])))
-        other += np.array([float(np.sum(_dense(y, s))) for s in sims[1:]])
+        y = _outcome(sims[0], eps)
+        own += float(np.sum(_log_density(y, sims[0])))
+        other += np.array([float(np.sum(_log_density(y, s))) for s in sims[1:]])
         history.append((u, y))
-        rounds.append(_Round(x=x, u=u, cache=cache, eps=eps, sims=sims))
+        censored = (y <= sims[0].lower) | (y >= sims[0].upper)
+        rounds.append(
+            _Round(x=x, u=u, cache=cache, eps=eps, y=y, censored=censored, sims=sims)
+        )
     return _Rollout(own=np.array(own), other=other, rounds=rounds)
 
 
-def _dense(y: Array, sim: _Sim) -> Array:
-    """Gaussian log density of the flat outcomes `y` under one simulation."""
-    mu, sd = sim.pred.ravel(), sim.sigma.ravel()
-    r = (y - mu) / sd
-    return -0.5 * r * r - np.log(sd) - 0.5 * _LOG_2PI
+def _outcome(sim: _Sim, eps: Array) -> Array:
+    """Flat outcomes ŷ + sigma ε of one simulation, censored at the detection limits."""
+    y = sim.pred.ravel() + sim.sigma.ravel() * eps
+    return np.clip(y, sim.lower, sim.upper)
+
+
+def _log_density(y: Array, sim: _Sim) -> Array:
+    """Log density of the flat outcomes `y` per cell (tail mass at a limit)."""
+    return _cell_log_density(
+        y, sim.pred.ravel(), sim.sigma.ravel(), sim.lower, sim.upper
+    )
+
+
+def _boundary_cotangent(rnd: _Round, own: Array, other: Array, bound: _Bound) -> Array:
+    """Leibniz term of the censoring boundaries: cotangent of θ0's flat predictions.
+
+    The rollout's term jumps where an outcome crosses a limit (tail mass on
+    one side, density on the other), which the pathwise gradient misses.
+    With ε* = (limit - ŷ0)/sigma0 the boundary of cell c adds
+    ±φ(ε*) J dε*/dŷ0 to the gradient of the expected term, J = term with c
+    censored - term with c's density at y = limit (for every θ; the later
+    rounds see y = limit either way). Its unbiased estimate uses the
+    rollouts where c is censored, weighted by φ(ε*) over the probability
+    of being censored, Φ(±ε*); dε*/dŷ0 = -(1 + ε* dsigma/dŷ)/sigma.
+    """
+    out = np.zeros(len(rnd.y))
+    cells = np.flatnonzero(rnd.censored)
+    if not cells.size:
+        return out
+    sims = rnd.sims
+    y = rnd.y[cells]
+    delta = np.empty((len(cells), len(sims)))
+    for j, sim in enumerate(sims):
+        mu, sd = sim.pred.ravel()[cells], sim.sigma.ravel()[cells]
+        dense = _cell_log_density(y, mu, sd, -np.inf, np.inf)
+        censored = _cell_log_density(y, mu, sd, sim.lower[cells], sim.upper[cells])
+        delta[:, j] = dense - censored
+    value = _contrastive_terms(own, other[None, :], bound)[0]
+    swapped = _contrastive_terms(
+        own + delta[:, 0], other[None, :] + delta[:, 1:], bound
+    )
+    jump = value - swapped
+    sim0 = sims[0]
+    mu0, sd0 = sim0.pred.ravel()[cells], sim0.sigma.ravel()[cells]
+    d_sd0 = sim0.d_sigma.ravel()[cells]
+    upper = y >= sim0.upper[cells]
+    # the censored side is ε <= ε* (lower) or ε >= ε* (upper)
+    sign = np.where(upper, -1.0, 1.0)
+    e_star = (y - mu0) / sd0
+    a = sign * e_star
+    mills = np.exp(-0.5 * a * a - 0.5 * _LOG_2PI - log_ndtr(a))
+    d_e_star = -(1 + e_star * d_sd0) / sd0
+    out[cells] = sign * mills * jump * d_e_star
+    return out
 
 
 def _rollout_gradient(
@@ -1352,7 +1427,8 @@ def _rollout_gradient(
 
     Reverse mode over the rounds: d term / d (ŷ, sigma, y) of every round, then
     from the last round back, the outcome's gradient (its own density and
-    the later rounds' policy inputs) flows pathwise into θ0's prediction,
+    the later rounds' policy inputs) flows pathwise into θ0's prediction
+    (not where censored; there the boundary term `_boundary_cotangent`),
     every prediction into the round's free values (dŷ/dt on the extra
     points of the simulation, pullbacks for initial values / parameters),
     the free values into u and the network, and the network's input
@@ -1369,20 +1445,24 @@ def _rollout_gradient(
     for t in range(len(rounds) - 1, -1, -1):
         rnd = rounds[t]
         sims = rnd.sims
-        y = sims[0].pred.ravel() + sims[0].sigma.ravel() * rnd.eps
+        y = rnd.y
         g_y = g_y_later[t].copy()
         g_preds: list[Array] = []
         for j, sim in enumerate(sims):
             weight = w_own if j == 0 else float(w_other[j - 1])
-            mu, sd = sim.pred.ravel(), sim.sigma.ravel()
-            r = (y - mu) / sd
-            g_y += weight * (-r / sd)
-            g_preds.append(weight * (r / sd))
-            g_preds[-1] = (
-                g_preds[-1] + weight * ((r * r - 1) / sd) * sim.d_sigma.ravel()
+            d_y, d_mu, d_sd = _cell_partials(
+                y, sim.pred.ravel(), sim.sigma.ravel(), sim.lower, sim.upper
             )
-        # pathwise: y = ŷ0 + sigma(ŷ0) ε
-        g_preds[0] = g_preds[0] + g_y * (1 + sims[0].d_sigma.ravel() * rnd.eps)
+            g_y += weight * d_y
+            g_preds.append(weight * (d_mu + d_sd * sim.d_sigma.ravel()))
+        # pathwise: y = ŷ0 + sigma(ŷ0) ε, fixed at the limit where censored
+        free = ~rnd.censored
+        g_preds[0] = g_preds[0] + np.where(
+            free, g_y * (1 + sims[0].d_sigma.ravel() * rnd.eps), 0.0
+        )
+        g_preds[0] = g_preds[0] + _boundary_cotangent(
+            rnd, rollout.own, rollout.other, bound
+        )
         g_values = np.zeros(n_values)
         for sim, g_pred in zip(sims, g_preds, strict=True):
             g_values += _values_vjp(setup, sim, g_pred.reshape(sim.pred.shape))
@@ -1547,11 +1627,17 @@ def _history_round(
     if missing := [o for o in observables if o not in data.columns]:
         msg = f"The outcome of {candidate.name!r} misses the observables {missing}"
         raise ValueError(msg)
-    y = data.loc[:, observables].to_numpy(dtype=float)
+    frame = data.loc[:, observables]
+    y = frame.to_numpy(dtype=float)
     if not np.isfinite(y).all():
         msg = f"The outcome of {candidate.name!r} has NaN or infinite values"
         raise ValueError(msg)
-    return _unit(_blocks(template), np.asarray(values)), y.ravel()
+    # training saw outcomes censored at the detection limits
+    noise = as_noise(1.0 if template.noise is None else template.noise)
+    lower, upper = _cell_limits(noise, frame)
+    return _unit(_blocks(template), np.asarray(values)), np.clip(
+        y.ravel(), lower, upper
+    )
 
 
 def _encode(history: Sequence[tuple[Array, Array]], *, horizon: int) -> Array:
@@ -1681,8 +1767,7 @@ def _outcome_scale(setup: _Setup, rng: np.random.Generator) -> tuple[Array, Arra
     for theta in _draw_prior(setup, _N_STANDARDISE, rng):
         sim = _simulate(setup, theta, values, gradient=False)
         if sim is not None:
-            eps = rng.standard_normal(sim.pred.shape)
-            ys.append((sim.pred + sim.sigma * eps).ravel())
+            ys.append(_outcome(sim, rng.standard_normal(sim.pred.size)))
     if len(ys) < 2:  # noqa: PLR2004
         msg = "The prior predictive at the start values failed to simulate"
         raise ValueError(msg)
