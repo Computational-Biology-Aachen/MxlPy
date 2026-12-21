@@ -3102,6 +3102,7 @@ def _tex_align_block(
     rows: list[tuple[str, sympy.Expr]],
     long_name_cutoff: int,
     symbol_names: dict[sympy.Symbol, str],
+    relation: str = "=",
 ) -> str:
     parts = []
     for lhs, expr in rows:
@@ -3115,7 +3116,7 @@ def _tex_align_block(
             rhs += "\\\\\n  " + r"&\quad \mathrm{with}"
             for s, lg in annotations:
                 rhs += "\\\\\n  " + rf"&\qquad {s} :: {lg}"
-        parts.append(f"  {lhs} &= {rhs}")
+        parts.append(f"  {lhs} &{relation} {rhs}")
     body = " \\\\\n".join(parts)
     return f"\\begin{{align*}}\n{body}\n\\end{{align*}}"
 
@@ -3304,7 +3305,6 @@ def _compact_repr(
     blocks are stand-in symbols: `s (W h)_x` on each target and one network
     `NN(u / s_u, h)` per block, without their states, nodes and weights.
     """
-    _warn_events_omitted(model, "LaTeX")
     sr = model_to_symbolic_repr(
         model, custom_fns=custom_fns, only_warn=True, events=False
     )
@@ -3393,12 +3393,129 @@ def _with_block_tables(section: str, blocks: list[HiddenStatesSummary]) -> str:
     )
 
 
+_TEX_EVENTS_INTRO = (
+    "An event fires when its trigger becomes true. Its assignments are then "
+    "executed, after the delay if one is given. Events executing at the same "
+    "time run in order of descending priority, events without a priority "
+    "last, ties in declaration order. Unless stated otherwise, an event fires "
+    "on every trigger, but not at the initial time, the assigned values are "
+    "computed at trigger time, and a pending execution is kept when the "
+    "trigger becomes false again."
+)
+
+
+def _tex_event_trigger(
+    ev: SymbolicEvent, symbol_names: dict[sympy.Symbol, str]
+) -> list[tuple[str, str]]:
+    """Trigger items: the condition, else the crossing of the root function."""
+    root = ev.trigger.expr
+    if ev.direction == "both":
+        items = [
+            (
+                "Trigger",
+                (
+                    f"${_sympy_to_latex(root, symbol_names)}$ crosses $0$ in "
+                    "either direction"
+                ),
+            )
+        ]
+        if ev.condition is not None:
+            cond = _sympy_to_latex(ev.condition.expr, symbol_names)
+            items.append(("Condition", f"${cond}$"))
+        return items
+    if ev.condition is not None:
+        cond = ev.condition.expr
+    elif ev.direction == "rising":
+        cond = sympy.StrictGreaterThan(root, 0, evaluate=False)
+    else:
+        cond = sympy.StrictLessThan(root, 0, evaluate=False)
+    return [("Trigger", f"${_sympy_to_latex(cond, symbol_names)}$")]
+
+
+def _tex_number_or_fn(
+    el: float | SymbolicFn, symbol_names: dict[sympy.Symbol, str]
+) -> str:
+    expr = el.expr if isinstance(el, SymbolicFn) else sympy.Float(el)
+    return f"${_sympy_to_latex(expr, symbol_names)}$"
+
+
+def _tex_event(
+    ev: SymbolicEvent,
+    long_name_cutoff: int,
+    symbol_names: dict[sympy.Symbol, str],
+) -> str:
+    """One event as a description list (SBML2LaTeX style)."""
+    items = _tex_event_trigger(ev, symbol_names)
+    items.append(
+        (
+            "Assignments",
+            _tex_align_block(
+                [(_math_name(k), v.expr) for k, v in ev.assignments.items()],
+                long_name_cutoff=long_name_cutoff,
+                symbol_names=symbol_names,
+                relation=":=",
+            ),
+        )
+    )
+    if isinstance(ev.delay, SymbolicFn) or ev.delay != 0:
+        items.append(("Delay", _tex_number_or_fn(ev.delay, symbol_names)))
+    if ev.priority is not None:
+        items.append(("Priority", _tex_number_or_fn(ev.priority, symbol_names)))
+    notes = [
+        text
+        for flag, text in (
+            (ev.once, "Fires only once."),
+            (
+                ev.fire_at_initial_time,
+                "Fires at the initial time if the trigger holds there.",
+            ),
+            (
+                ev.values_at == "execution",
+                "The assigned values are computed at execution time.",
+            ),
+            (
+                not ev.persistent_trigger,
+                (
+                    "A pending execution is cancelled when the trigger becomes "
+                    "false before it executes."
+                ),
+            ),
+        )
+        if flag
+    ]
+    if notes:
+        items.append(("Notes", " ".join(notes)))
+    body = "\n".join(rf"  \item[{label}] {content}" for label, content in items)
+    return f"\\begin{{description}}\n{body}\n\\end{{description}}"
+
+
+def _tex_events(
+    events: dict[str, SymbolicEvent],
+    long_name_cutoff: int,
+    symbol_names: dict[sympy.Symbol, str],
+) -> str:
+    """Events section: the semantics, then every event."""
+    if not events:
+        return ""
+    return "\n\n".join(
+        [
+            _TEX_EVENTS_INTRO,
+            *(
+                rf"\subsubsection*{{\texttt{{{valid_tex_identifier(k)}}}}}"
+                f"\n{_tex_event(ev, long_name_cutoff, symbol_names)}"
+                for k, ev in events.items()
+            ),
+        ]
+    )
+
+
 @dataclass
 class LatexCodegen:
     """Generated code split into four sections ready for emission.
 
     Hidden-state blocks are one network equation each, among the diff eqs,
-    followed by a table of their structure.
+    followed by a table of their structure. Events are their own section
+    (`as_events`), part of `full` and `generate_latex_document`.
     """
 
     parameters: list[tuple[str, sympy.Expr]]
@@ -3409,9 +3526,20 @@ class LatexCodegen:
     long_name_cutoff: int
     symbol_names: dict[sympy.Symbol, str]
     hidden_states: list[HiddenStatesSummary] = field(default_factory=list)
+    events: dict[str, SymbolicEvent] = field(default_factory=dict)
 
     def full(self) -> str:
-        return "\n\n".join(i for i in self.as_default() if len(i) > 0)
+        return "\n\n".join(
+            i for i in (*self.as_default(), self.as_events()) if len(i) > 0
+        )
+
+    def as_events(self) -> str:
+        """The events with their semantics, empty without events."""
+        return _tex_events(
+            self.events,
+            long_name_cutoff=self.long_name_cutoff,
+            symbol_names=self.symbol_names,
+        )
 
     def _with_tables(
         self, sections: tuple[str, str, str, str, str]
@@ -3600,14 +3728,15 @@ def generate_model_code_latex(
     -------
     LatexCodegen
         Structured LaTeX for parameters, variables, derived quantities,
-        reactions, and differential equations.
+        reactions, differential equations and events.
 
     """
     symbol_names: dict[sympy.Symbol, str] = (
         {} if gls is None else {sympy.Symbol(orig): tex for orig, tex in gls.items()}
     )
 
-    compact = _compact_repr(model, custom_fns={} if custom_fns is None else custom_fns)
+    _custom = {} if custom_fns is None else custom_fns
+    compact = _compact_repr(model, custom_fns=_custom)
     rsr = compact.rsr
     networks = [
         (_hidden_states_lhs_tex(b), compact.networks[b.name])
@@ -3643,6 +3772,11 @@ def generate_model_code_latex(
         long_name_cutoff=long_name_cutoff,
         symbol_names=compact.symbol_names | symbol_names,
         hidden_states=compact.hidden_states,
+        events=_events_to_symbolic_repr(
+            cast("KineticModelBuilder", model), only_warn=True, custom_fns=_custom
+        )
+        if _event_names(model)
+        else {},
     )
 
 
@@ -3829,7 +3963,7 @@ def generate_latex_diff(
     r"""Generate a LaTeX diff between two models.
 
     Removals are shown in red with strikethrough (``\sout``), additions in
-    green.  Requires ``ulem`` and ``xcolor`` in the document preamble (both
+    green. Events are not compared: they are omitted, with a warning.  Requires ``ulem`` and ``xcolor`` in the document preamble (both
     are included by :func:`generate_latex_document`).
 
     Parameters
@@ -3862,6 +3996,8 @@ def generate_latex_diff(
     )
     _custom = {} if custom_fns is None else custom_fns
 
+    _warn_events_omitted(old, "LaTeX diff")
+    _warn_events_omitted(new, "LaTeX diff")
     old_compact = _compact_repr(old, custom_fns=_custom)
     new_compact = _compact_repr(new, custom_fns=_custom)
     old_rsr, new_rsr = old_compact.rsr, new_compact.rsr
@@ -3961,13 +4097,12 @@ def generate_latex_document(
         "Reactions",
         "Differential Equations",
     )
-    content = _tex_list_as_sections(
-        zip(
-            headers,
-            latex.as_default(),
-            strict=True,
-        )
+    sections: list[tuple[str, str]] = list(
+        zip(headers, latex.as_default(), strict=True)
     )
+    if isinstance(latex, LatexCodegen):
+        sections.append(("Events", latex.as_events()))
+    content = _tex_list_as_sections(sections)
     return "\n".join(
         (
             r"\documentclass[fleqn]{article}",
