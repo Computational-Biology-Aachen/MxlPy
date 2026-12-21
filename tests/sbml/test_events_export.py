@@ -448,6 +448,26 @@ def test_event_unconvertible_condition_raises(tmp_path: Path) -> None:
         write(model, tmp_path / "unconvertible.xml")
 
 
+def _helper(x: float) -> float:
+    return x - 1.0
+
+
+def _calls_helper(x: float) -> float:
+    return _helper(x)
+
+
+def test_event_helper_call_raises(tmp_path: Path) -> None:
+    model = _growth().add_event(
+        "e",
+        _calls_helper,
+        trigger_args=["x"],
+        assignments={"x": Derived(fn=_zero, args=[])},
+        direction="rising",
+    )
+    with pytest.raises(NotImplementedError, match=r"trigger_fn of event 'e'.*no SBML"):
+        write(model, tmp_path / "helper.xml")
+
+
 def test_event_multi_statement_assignment_raises(tmp_path: Path) -> None:
     model = _growth().add_event(
         "e",

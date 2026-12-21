@@ -718,7 +718,8 @@ def _create_sbml_reactions(
         sbml_rxn.setId(_sbml_id(name))
         sbml_rxn.setName(name)
         sbml_rxn.setFast(False)
-        sbml_rxn.setReversible(False)
+        # MxlPy rates may change sign, so `reversible=false` would be a false claim.
+        sbml_rxn.setReversible(True)
 
         for compound_id, factor in rxn.stoichiometry.items():
             match factor:
@@ -768,7 +769,10 @@ def _event_math(
         if len(tree.body) != 1:
             msg = "multi-statement function body"
             raise NotImplementedError(msg)  # noqa: TRY301
-        return _tree_to_sbml(tree, args=args)
+        math = _tree_to_sbml(tree, args=args)
+        if _has_unnamed_call(math):
+            msg = "call of a function that has no SBML equivalent"
+            raise NotImplementedError(msg)  # noqa: TRY301
     except (
         NotImplementedError,
         OSError,
@@ -779,6 +783,16 @@ def _event_math(
     ) as e:
         msg = f"Can't export the {field} of event {event_name!r} to SBML: {e}"
         raise NotImplementedError(msg) from e
+    return math
+
+
+def _has_unnamed_call(node: libsbml.ASTNode) -> bool:
+    """Whether the tree calls a user function, which converts to a nameless node."""
+    if node.getType() == libsbml.AST_FUNCTION and not node.getName():
+        return True
+    return any(
+        _has_unnamed_call(node.getChild(i)) for i in range(node.getNumChildren())
+    )
 
 
 def _event_trigger(name: str, event: Event) -> libsbml.ASTNode:
