@@ -74,7 +74,7 @@ _RESAMPLES = 10
 def optimise(
     model: DynamicModel,
     parameters: _Parameters,
-    candidate: Candidate | Sequence[Candidate],
+    candidates: Candidate | Sequence[Candidate],
     *,
     criterion: DesignCriterion,
     n_starts: int = 8,
@@ -128,7 +128,7 @@ def optimise(
     parameters
         Parameter values / a fit (local designs), or samples (a DataFrame or
         a `fit.Posterior`, for `Expected` / `Eig`)
-    candidate
+    candidates
         Candidate(s) with `design.Free` fields; each is optimised
         independently
     criterion
@@ -191,7 +191,9 @@ def optimise(
     evaluation = _Evaluation(
         wrt=wrt, noise=noise, variance_term=variance_term, transform=transform
     )
-    templates = _unique([candidate] if isinstance(candidate, Candidate) else candidate)
+    templates = _unique(
+        [candidates] if isinstance(candidates, Candidate) else candidates
+    )
     rng = np.random.default_rng(seed)
     optima: list[tuple[float, Candidate, dict[str, Any]]] = []
     histories: list[pd.DataFrame] = []
