@@ -20,6 +20,7 @@ import sympy
 from mxlpy.meta.source_tools import fn_to_source
 from mxlpy.types import (
     Derived,
+    Event,
     InitialAssignment,
     Mechanism,
     Parameter,
@@ -435,6 +436,57 @@ def _codegen_readout(
     )
 
 
+def _codegen_derived_arg(name: str, der: Derived, *, ctx: Context) -> str:
+    ctx.mxlpy_imports.add("Derived")
+    fn_name = _handle_fn_source(name, der.fn, ctx=ctx)
+    return f"Derived(fn={fn_name}, args={der.args!r})"
+
+
+def _codegen_event(k: str, event: Event, *, ctx: Context) -> str:
+    """`add_event` with only the non-default keyword arguments."""
+    s = f"{ctx.space}  "
+    trigger_name = _handle_fn_source(f"{k}_trigger", event.trigger_fn, ctx=ctx)
+    assignments = ", ".join(
+        f"{target!r}: {_codegen_derived_arg(f'{k}_assign_{target}', der, ctx=ctx)}"
+        for target, der in event.assignments.items()
+    )
+    lines = [
+        repr(k),
+        trigger_name,
+        f"trigger_args={event.trigger_args!r}",
+        f"assignments={{{assignments}}}",
+    ]
+    if event.direction != "both":
+        lines.append(f"direction={event.direction!r}")
+    if event.once:
+        lines.append("once=True")
+    if isinstance(event.delay, Derived):
+        lines.append(
+            f"delay={_codegen_derived_arg(f'{k}_delay', event.delay, ctx=ctx)}"
+        )
+    elif event.delay != 0:
+        lines.append(f"delay={event.delay!r}")
+    if event.condition is not None:
+        cond = _codegen_derived_arg(f"{k}_condition", event.condition, ctx=ctx)
+        lines.append(f"condition={cond}")
+    if isinstance(event.priority, Derived):
+        prio = _codegen_derived_arg(f"{k}_priority", event.priority, ctx=ctx)
+        lines.append(f"priority={prio}")
+    elif event.priority is not None:
+        lines.append(f"priority={event.priority!r}")
+    if event.fire_at_initial_time:
+        lines.append("fire_at_initial_time=True")
+    if event.values_at != "trigger":
+        lines.append(f"values_at={event.values_at!r}")
+    if not event.persistent_trigger:
+        lines.append("persistent_trigger=False")
+    return (
+        f"{ctx.first}.add_event(\n"
+        + "".join(f"{s}{line},\n" for line in lines)
+        + f"{ctx.space})"
+    )
+
+
 def _late_order(model: KineticModelBuilder) -> list[tuple[str, str]]:
     """Terms, blocks and readouts, each after the names it reads.
 
@@ -497,7 +549,8 @@ def generate_mxlpy_code(
 
     Hidden-state blocks are written with their weights, readout and `h0` as
     literals, after the user terms on their targets, so terms on one target
-    compose in the same order, and after the readouts they read.
+    compose in the same order, and after the readouts they read. Events come
+    last, with only their non-default keyword arguments.
 
     Parameters
     ----------
@@ -512,12 +565,6 @@ def generate_mxlpy_code(
         Python source code that constructs the model using MxlPy API
 
     """
-    if events := model.get_event_names():
-        _LOGGER.warning(
-            "Events %s are not part of the generated MxlPy code and are "
-            "omitted; model_to_symbolic_repr(model).generate_mxlpy() keeps them",
-            sorted(events),
-        )
     ctx = Context(
         functions={},
         mxlpy_imports={"Model"},
@@ -566,6 +613,12 @@ def generate_mxlpy_code(
         else:
             late_source.append(_codegen_readout(k, readouts[k], ctx=ctx))
 
+    # Events, last: their assignments may target any variable or parameter
+    events_source = [
+        _codegen_event(k, event, ctx=ctx)
+        for k, event in model.get_raw_events(as_copy=False).items()
+    ]
+
     functions_source = "\n\n".join(ctx.functions.values())
     fn_block = "\n" if len(ctx.functions) == 0 else f"\n\n{functions_source}\n"
 
@@ -594,6 +647,8 @@ def generate_mxlpy_code(
         source.append("\n".join(surrogate_source))
     if late_source:
         source.append("\n".join(late_source))
+    if events_source:
+        source.append("\n".join(events_source))
     if as_assignment:
         source.append("    return m  # noqa: RET504")
     else:

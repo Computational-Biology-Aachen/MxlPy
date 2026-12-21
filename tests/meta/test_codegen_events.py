@@ -1,6 +1,6 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Exports that can't express events: mxlweb raises, RHS / LaTeX exports warn."""
+"""Event support of the exports: mxlweb raises, RHS / LaTeX exports warn."""
 
 from __future__ import annotations
 
@@ -74,10 +74,8 @@ def test_latex_warns_events_omitted(caplog: pytest.LogCaptureFixture) -> None:
     assert "reset" in caplog.text
 
 
-def test_raw_mxlpy_codegen_warns_events_omitted(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+def test_raw_mxlpy_codegen_keeps_events(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING"):
-        generate_mxlpy_code(_model())
-    assert "reset" in caplog.text
-    assert "omitted" in caplog.text
+        code = generate_mxlpy_code(_model())
+    assert "omitted" not in caplog.text
+    assert ".add_event(" in code

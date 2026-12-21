@@ -248,3 +248,98 @@ def test_events_survive_symbolic_repr_roundtrip() -> None:
     np.testing.assert_allclose(
         actual.to_numpy(), expected.to_numpy(), rtol=1e-8, atol=1e-12
     )
+
+
+###############################################################################
+# Events through generate_mxlpy_code
+###############################################################################
+
+
+def _lower_events() -> tuple[Callable[..., float], Callable[[], float]]:
+    def trigger(x: float) -> float:
+        return x - 0.3
+
+    def reset() -> float:
+        return 1.0
+
+    return trigger, reset
+
+
+def _upper_events() -> tuple[Callable[..., float], Callable[[], float]]:
+    def trigger(x: float) -> float:
+        return x - 0.6
+
+    def reset() -> float:
+        return 5.0
+
+    return trigger, reset
+
+
+def _shared_name_model() -> KineticModelBuilder:
+    lower, reset_x = _lower_events()
+    upper, reset_y = _upper_events()
+    return (
+        KineticModelBuilder()
+        .add_parameter("k", 1.0)
+        .add_variables({"x": 1.0, "y": 0.0})
+        .add_reaction("v1", _decay, args=["k", "x"], stoichiometry={"x": -1})
+        .add_event(
+            "lower",
+            lower,
+            trigger_args=["x"],
+            assignments={"x": Derived(fn=reset_x, args=[])},
+            direction="falling",
+        )
+        .add_event(
+            "upper",
+            upper,
+            trigger_args=["x"],
+            assignments={"y": Derived(fn=reset_y, args=[])},
+            direction="falling",
+            once=True,
+        )
+        .add_event(
+            "lam",
+            lambda time: time - 2.0,
+            trigger_args=["time"],
+            assignments={"y": Derived(fn=_plus_one, args=["y"])},
+            direction="rising",
+        )
+    )
+
+
+def test_events_survive_raw_codegen_roundtrip() -> None:
+    original = _event_model()
+    regenerated = _exec_create_model(original)
+
+    assert list(regenerated.get_raw_events()) == list(original.get_raw_events())
+    assert _event_flags(regenerated) == _event_flags(original)
+    np.testing.assert_allclose(
+        _simulate(regenerated).to_numpy(),
+        _simulate(original).to_numpy(),
+        rtol=1e-8,
+        atol=1e-12,
+    )
+
+
+def test_raw_codegen_events_lambda_and_shared_helper_names() -> None:
+    original = _shared_name_model()
+    code = generate_mxlpy_code(original)
+    regenerated = _exec_create_model(original)
+
+    assert code.count("def trigger") == 2
+    assert code.count("def reset") == 2
+    assert list(regenerated.get_raw_events()) == ["lower", "upper", "lam"]
+    assert _event_flags(regenerated) == _event_flags(original)
+
+    expected = _simulate(original)
+    # lower resets x to 1 (period ln(1/0.3)), upper sets y to 5 once at
+    # x = 0.6, lam adds 1 at t = 2: y ends at 6 only if each helper kept
+    # its own body.
+    x = expected["x"].to_numpy()
+    assert x.min() < 0.31
+    assert bool((np.diff(x) > 0.5).any())
+    assert expected["y"].iloc[-1] == pytest.approx(6.0)
+    np.testing.assert_allclose(
+        _simulate(regenerated).to_numpy(), expected.to_numpy(), rtol=1e-8, atol=1e-12
+    )
