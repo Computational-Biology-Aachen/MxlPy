@@ -209,3 +209,26 @@ def test_time_points_outside_of_protocol(caplog: pytest.LogCaptureFixture) -> No
         atol=1e-6,
         rtol=1e-6,
     )
+
+
+def test_protocol_time_course_skips_steps_without_duration() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("k", 0.0)
+        .add_variable("x", 0.0)
+        .add_reaction("v", fns.constant, args=["k"], stoichiometry={"x": 1})
+    )
+
+    def run(k: list[float], ends: list[float]) -> pd.DataFrame:
+        protocol = pd.DataFrame({"k": k}, index=pd.to_timedelta(ends, unit="s"))
+        sim = Simulator(model).simulate_protocol_time_course(protocol, [0.5, 1.0, 2.0])
+        return sim.get_result().unwrap_or_err().variables
+
+    expected = run([1.0, 2.0], [1.0, 2.0])
+    for k, ends in (
+        ([9.0, 1.0, 2.0], [0.0, 1.0, 2.0]),
+        ([1.0, 9.0, 2.0], [1.0, 1.0, 2.0]),
+        ([1.0, 2.0, 9.0], [1.0, 2.0, 2.0]),
+    ):
+        got = run(k, ends)
+        np.testing.assert_allclose(got["x"], expected["x"], rtol=1e-8)

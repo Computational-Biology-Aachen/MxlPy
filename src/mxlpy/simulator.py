@@ -641,6 +641,9 @@ class Simulator(Generic[M]):
         full_time_points = protocol.index.join(pd.Index(time_points), how="outer")
 
         for t_end, pars in protocol.iterrows():
+            if t_end == t_start:
+                # a step without duration
+                continue
             self.model.update_addressable(cast(dict, pars.to_dict()))
 
             self.simulate_time_course(
