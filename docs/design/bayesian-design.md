@@ -86,10 +86,16 @@ no estimator needs extra simulations.
   `optimise`). The gradient (`_pce_gradient`) is the chain rule of every term through ŷ(θ, d) of every sample used
   (outer and contrastive), with the pathwise dy/dŷ = 1 + dσ/dŷ·z of uncensored outcomes and σ(ŷ) of
   prediction-dependent noise in every density; censored outcomes stay at the limit (the boundary term is ignored).
-  dŷ/dt: central differences on shifted grids as `_time_gradient`; free y0 / parameters: one
-  `time_course_pullback` per sample used, checked against the cached predictions. Free protocol cells, candidates
-  with a protocol, scenario or `local`, steady states, or a pullback that doesn't reproduce the predictions: finite
-  differences.
+  dŷ/dt: differences on one finer time grid (`_Stencil`); other free values (y0, parameters, protocol cells, step
+  durations): one pullback per sample used, checked against the cached predictions, for protocols and scenarios
+  through the op tree (#294). Steady states, a free parameter the protocol also sets, or a pullback that doesn't
+  reproduce the predictions: finite differences.
+- **Time stencil** (2026-12-22, `_Stencil`, shared with the policy): t ± h where both lie within the output window
+  (a protocol's end, a scenario's start and end), else second-order one-sided into it, so a time on the protocol's
+  end (a common optimum) keeps its analytic gradient. h = 1e-3 (t − start) + 1e-6 of the bounds, at most a quarter
+  of the window. At a protocol switch the slope jumps: central differences average both sides, and a one-sided
+  stencil that straddles a switch (only within 2h of the window's ends) is off. Jumps of an observable that reads
+  a switched parameter directly aren't differentiated when a time crosses the switch.
 - **Out-of-sample re-scoring** (BREAKING, every criterion with a `seed` field: `Eig`, `Pce`, `ExpectedShrinkage`):
   `optimise` re-scores its distinct optima with a fresh seed drawn from its own seed and ranks them by that score
   (`score`, `se`; the optimised value is `in_sample`), so a fixed-draw optimum isn't reported inflated (Huan &
@@ -103,9 +109,20 @@ no estimator needs extra simulations.
   sequential bound; fresh prior draws per step (`[seed, 1, step]`); `batch_size` rollouts of θ0 and L contrastive
   prior draws, processed one at a time; full backprop through every design (directly and via the outcomes entering
   later rounds). Free times: central differences on t ± h points of the same simulation; y0 / parameters:
-  pullbacks. Free protocol cells, protocols, scenarios and `local` raise. Failed rollouts are
+  pullbacks. Failed rollouts are
   dropped (more than half of a step raises, warns above 1 % overall); non-finite steps are skipped (more than 10 %
   raises). `bound="sNMC"` (upper bound) warns: unstable for training.
+- **Settings in the policy** (2026-12-22): protocols (with free cells and step durations), scenarios and `local`
+  run as in `design.information`: the candidate's parameters / y0, then `local` (the sampled value of the name it
+  reads, which may have a prior without being a model parameter), then the scenario's root edits. `_Setup.of`
+  predicts the start design once through `design.information`, so invalid settings raise its errors instead of
+  showing up as dropped rollouts; a time that some design would put outside the protocol (free durations at their
+  lower bounds) raises too. `Policy.__call__` reads durations back from step ends rounded to nanoseconds, so within
+  1e-8 s of their bounds. A `Free` parameter or initial value that `local` sets raises in `Candidate` (it would have
+  no effect).
+  Measured on a fed Michaelis-Menten model (2 states, 2 protocol steps, free times and S0, horizon 2): 150 steps of
+  8 × L 15 take ≈ 685 s (4.6 s per step, on a busy machine); sPCE 3.26 ± 0.11 against 2.98 ± 0.11 for the static
+  `optimise(Pce(64, 31))` design.
 - **Detection limits in the policy** (2026-12-21): limits per observable or one for all (per data point raises: a
   free time moves the cells). Outcomes are clipped at the limits, every θ's likelihood of a censored cell is its tail
   mass (as `Eig`), censored cells pass no pathwise gradient (neither through their density nor into later rounds'

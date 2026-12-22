@@ -97,6 +97,14 @@ class Candidate(Setting):
                     "only `times` takes a list"
                 )
                 raise ValueError(msg)
+            if path.split(".", 1)[-1] in (self.local or {}) and path.startswith(
+                ("y0.", "parameters.")
+            ):
+                msg = (
+                    f"{path} of candidate {self.name!r} is Free but also set by "
+                    "`local`, which wins: it would have no effect"
+                )
+                raise ValueError(msg)
         if isinstance(self.times, Free):
             n_times = self.times.size
             lo, hi = self.times.bounds

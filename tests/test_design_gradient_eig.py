@@ -15,7 +15,7 @@ import pytest
 from mxlpy import KineticModelBuilder, design, distributions, fit, fns
 from mxlpy.design import _gradient_eig as ge
 from mxlpy.design._candidate import _times
-from mxlpy.design._continuous import _blocks, _start_values, _with_values
+from mxlpy.design._continuous import _blocks, _start_values, _values, _with_values
 
 SIGMA = 0.2
 PRIOR_MEAN = 1.0
@@ -397,6 +397,116 @@ def test_pce_gradient_of_a_free_step_duration_matches_finite_differences() -> No
     assert abs(g[0] - fd) / abs(fd) < 1e-4, (g, fd)
 
 
+def _natural_gradient_error(
+    model: KineticModelBuilder,
+    samples: pd.DataFrame,
+    template: design.Candidate,
+    values: np.ndarray,
+) -> float:
+    """Max |g - fd| / max |fd| of `_pce_gradient` (FD into the box at its ends)."""
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    criterion = design.Pce(n_outer=30, n_contrastive=11, seed=6)
+    fixed = _with_values(template, values)
+    info = _info(model, samples, [fixed], noise=noise)
+    g = ge._pce_gradient(info, fixed, criterion, _blocks(template))
+    assert g is not None
+
+    def at(i: int, d: float) -> float:
+        v = values.copy()
+        v[i] += d
+        c = _with_values(template, v)
+        return _score(criterion, model, samples, c, noise=noise)[0]
+
+    upper = [u for b in _blocks(template) for u in [b.free.bounds[1]] * b.size]
+    fd = np.zeros(len(values))
+    for i in range(len(values)):
+        h = 1e-4 * max(abs(values[i]), 1.0)
+        if values[i] + h > upper[i]:
+            fd[i] = (3 * at(i, 0.0) - 4 * at(i, -h) + at(i, -2 * h)) / (2 * h)
+        else:
+            fd[i] = (at(i, h) - at(i, -h)) / (2 * h)
+    return float(np.max(np.abs(g - fd)) / np.max(np.abs(fd)))
+
+
+def test_pce_gradient_with_local_parameters_matches_finite_differences() -> None:
+    samples = _cloud(30, mean=0.7).assign(k_mut=lambda d: 0.5 * d["k"] ** 2 + 0.2)
+    template = _template(local={"k": "k_mut"})
+    values = _start_values(template)
+    assert _natural_gradient_error(_decay(), samples, template, values) < 1e-3
+
+
+def test_pce_gradient_at_a_protocols_end_matches_finite_differences() -> None:
+    """A time on the protocol's end has no simulation after it to difference with."""
+    template = _tree_candidate("protocol")
+    values = np.array([0.5, 5.0, 2.0])
+    error = _natural_gradient_error(_inflow(), _cloud(30, mean=0.7), template, values)
+    assert error < 1e-3
+
+
+def test_pce_gradient_at_the_end_of_free_durations() -> None:
+    """The summed steps can end a rounding error before or after the time."""
+    samples = _cloud(8, mean=0.7)
+    criterion = design.Pce(n_outer=4, n_contrastive=3, seed=6)
+    rng = np.random.default_rng(0)
+    for first, last in np.round(rng.uniform(0.3, 3.0, (40, 2)), 1):
+        template = design.Candidate(
+            name="tpl",
+            observables=["x"],
+            times=design.Free([0.2, first + last], bounds=(0.0, first + last)),
+            protocol=pd.DataFrame(
+                {"kin": [0.8, 0.1]},
+                index=pd.Index([design.Free(first, bounds=(first, 4.0)), last]),
+            ),
+        )
+        fixed = _with_values(template, _start_values(template))
+        info = _info(_inflow(), samples, [fixed])
+        g = ge._pce_gradient(info, fixed, criterion, _blocks(template))
+        assert g is not None, (first, last)
+        assert np.isfinite(g).all()
+
+
+def test_policy_simulates_a_step_without_duration() -> None:
+    protocol = pd.DataFrame(
+        {"kin": [0.8, 0.1]},
+        index=pd.Index([design.Free(0.0, bounds=(0.0, 2.0)), 4.0]),
+    )
+    template = replace(_pulse_template(), protocol=protocol)
+    setup = ge._Setup.of(_inflow(), _prior(), template, horizon=1)
+    values = _start_values(template)
+    runs = [
+        ge._simulate(setup, {"k": 0.7}, values, gradient=gradient)
+        for gradient in (True, False)
+    ]
+    assert runs[0] is not None
+    assert runs[1] is not None
+    np.testing.assert_allclose(runs[0].pred, runs[1].pred, rtol=1e-5)
+
+
+def test_time_stencil_stays_in_its_window() -> None:
+    times = np.array([1000.0, 1001.0, 1002.0])
+    # steps scale with the time since the window's start, not with t
+    st = ge._Stencil.of(times, floor=1e-6, window=(1000.0, 1002.0))
+    assert st.grid[0] == 1000.0
+    assert st.grid[-1] == 1002.0
+    assert st.central.tolist() == [False, True, False]
+    assert (np.abs(st.step) < 3e-3).all()
+    # exact for a quadratic
+    dy = st.derivative((st.grid[:, None] - 1000.0) ** 2)
+    np.testing.assert_allclose(dy[:, 0], [0.0, 2.0, 4.0], atol=1e-6)
+
+
+def test_free_variable_set_by_local_is_rejected() -> None:
+    for setting in ("parameters", "y0"):
+        with pytest.raises(ValueError, match="no effect"):
+            design.Candidate(
+                name="c",
+                observables=["x"],
+                times=[1.0],
+                local={"x": "other"},
+                **{setting: {"x": design.Free(1.0, bounds=(0.5, 2.0))}},  # type: ignore[arg-type]
+            )
+
+
 def test_free_step_durations_keep_the_candidates_min_spacing() -> None:
     def candidate(lower: float) -> design.Candidate:
         return design.Candidate(
@@ -549,6 +659,200 @@ def test_bound_gradient_matches_finite_differences(
     down, _ = batch([w - eps * v for w, v in zip(weights, direction, strict=True)])
     fd = (up - down) / (2 * eps)
     assert abs(analytic - fd) / abs(fd) < 1e-3, (analytic, fd)
+
+
+def _pulse_template() -> design.Candidate:
+    """A pulse of free level and duration, samples at free times."""
+    return design.Candidate(
+        name="round",
+        observables=["x"],
+        times=design.Free([0.5, 2.0], bounds=(0.0, 4.0)),
+        protocol=pd.DataFrame(
+            {"kin": [design.Free(0.8, bounds=(0.1, 2.0)), 0.1]},
+            index=pd.Index([design.Free(1.2, bounds=(0.2, 2.5)), 4.0], name="Time"),
+        ),
+        noise=fit.Noise(absolute=0.05, relative=0.1),
+    )
+
+
+def _edited_scenario() -> Any:
+    """A scenario whose root edits the model, continued at a higher inflow."""
+    from mxlpy import analysis  # noqa: PLC0415
+
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [
+                {
+                    "id": "a",
+                    "scenarios": {
+                        "dark": {
+                            "edits": [{"removeReaction": "vin"}],
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+                        },
+                        "lit": {
+                            "from": "dark",
+                            "parameters": {"kl": 0.6},
+                            "simulate": {"kind": "timeCourse", "tEval": [0.0, 5.0]},
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    return a.scenarios["lit"]
+
+
+def _setting(kind: str) -> tuple[design.Candidate, dict[str, Any]]:
+    """A policy template in each kind of setting, and its prior."""
+    noise = fit.Noise(absolute=0.05, relative=0.1)
+    match kind:
+        case "pulse":
+            return _pulse_template(), _prior()
+        case "local":
+            template = replace(_policy_template(), local={"k": "k_mut"})
+            return template, {"k_mut": _prior()["k"]}
+        case "edited":
+            template = design.Candidate(
+                name="round",
+                observables=["x"],
+                times=design.Free([1.5, 3.0], bounds=(1.0, 6.0)),
+                scenario=_edited_scenario(),
+                noise=noise,
+            )
+            return template, _prior()
+        case _:
+            return replace(_tree_candidate(kind), noise=noise), _prior()
+
+
+_SETTINGS = ["protocol", "scenario", "local", "pulse", "edited"]
+
+
+@pytest.mark.parametrize("kind", _SETTINGS)
+def test_bound_gradient_in_settings_matches_finite_differences(kind: str) -> None:
+    template, prior = _setting(kind)
+    setup = ge._Setup.of(_inflow(), prior, template, horizon=2)
+    rng = np.random.default_rng(0)
+    mean, sd = ge._outcome_scale(setup, rng)
+    weights = ge._init_mlp(template, rng, mean=mean, sd=sd)
+    weights = [w + 0.3 * rng.standard_normal(w.shape) for w in weights]
+
+    def batch(ws: list[np.ndarray]) -> tuple[float, list[np.ndarray] | None]:
+        value, grad, dropped = ge._batch_bound(
+            setup,
+            ws,
+            bound="sPCE",
+            batch_size=2,
+            n_contrastive=3,
+            rng=np.random.default_rng(1),
+        )
+        assert dropped == 0
+        return value, grad
+
+    _, grad = batch(weights)
+    assert grad is not None
+    analytic, fd = [], []
+    eps = 1e-5
+    for _ in range(3):
+        v = [rng.standard_normal(w.shape) for w in weights]
+        analytic.append(
+            -sum(float(np.sum(g * d)) for g, d in zip(grad, v, strict=True))
+        )
+        up, _ = batch([w + eps * d for w, d in zip(weights, v, strict=True)])
+        down, _ = batch([w - eps * d for w, d in zip(weights, v, strict=True)])
+        fd.append((up - down) / (2 * eps))
+    # max |analytic - fd| / max |fd| over the directions: along one with a
+    # small derivative, the solver's noise in fd dominates
+    error = np.max(np.abs(np.subtract(analytic, fd))) / np.max(np.abs(fd))
+    assert error < 2e-3, (analytic, fd)
+
+
+@pytest.mark.parametrize("kind", _SETTINGS)
+def test_policy_simulates_as_design_information(kind: str) -> None:
+    """Training and forward-only rollouts predict what `design.information` does."""
+    template, prior = _setting(kind)
+    setup = ge._Setup.of(_inflow(), prior, template, horizon=1)
+    values = _start_values(template)
+    theta = dict.fromkeys(prior, 0.55)
+    fixed = _with_values(template, values)
+    info = _info(_inflow(), pd.DataFrame([theta]), [fixed])
+    expected = info._get(("", 0, fixed.name), jacobian=False)[0].to_numpy(dtype=float)
+    for gradient in (True, False):
+        sim = ge._simulate(setup, theta, values, gradient=gradient)
+        assert sim is not None
+        # max |pred - expected| / expected
+        np.testing.assert_allclose(sim.pred, expected, rtol=1e-5)
+
+
+def test_policy_with_a_pulse_reads_its_own_designs_back() -> None:
+    template = _pulse_template()
+    policy = design.train_policy(
+        _inflow(),
+        _prior(),
+        template,
+        horizon=2,
+        n_steps=2,
+        batch_size=2,
+        n_contrastive=3,
+        seed=0,
+    )
+    first = policy([])
+    assert first.protocol is not None
+    outcome = pd.DataFrame({"x": [1.5, 0.6]}, index=_times(first))
+    second = policy([(first, outcome)])
+    assert second.protocol is not None
+    result = policy.evaluate(_inflow(), _prior(), n_rollouts=4, n_contrastive=7, seed=1)
+    assert float(result.loc["dropped"]) == 0.0
+
+    blocks = _blocks(template)
+    paths = [b.path for b in blocks]
+    # durations on their bounds are read back from rounded step ends
+    for low in np.random.default_rng(0).uniform(0.1, 1.0, 50):
+        protocol = pd.DataFrame(
+            {"kin": [0.3, 0.8, 0.1]},
+            index=pd.Index([1 / 3, design.Free(low, bounds=(low, 2.0)), 4.0]),
+        )
+        tpl = replace(template, protocol=protocol)
+        c = _with_values(tpl, np.array([0.7, 3.1, low]))
+        data = pd.DataFrame({"x": [1.0, 0.2]}, index=_times(c))
+        u, _ = ge._history_round(tpl, c, data)
+        assert 0.0 <= u[-1] < 1e-8
+
+    values = np.array([0.7, 3.1, *([0.0] * 2)])
+    values[paths.index("durations.0") + 1] = 1.7
+    values[paths.index("protocol.kin[0]") + 1] = 0.4
+    c = _with_values(template, values)
+    data = pd.DataFrame({"x": [1.0, 0.2]}, index=_times(c))
+    u, _ = ge._history_round(template, c, data)
+    np.testing.assert_allclose(_values(blocks, u), values, rtol=1e-8)
+    with pytest.raises(ValueError, match="template's steps"):
+        ge._history_round(template, replace(c, protocol=None), data)
+    values[paths.index("protocol.kin[0]") + 1] = 5.0
+    with pytest.raises(ValueError, match="outside the template's bounds"):
+        ge._history_round(template, _with_values(template, values), data)
+
+
+def test_policy_checks_settings() -> None:
+    def train(template: design.Candidate, prior: dict[str, Any] | None = None) -> None:
+        design.train_policy(
+            _inflow(), prior or _prior(), template, horizon=1, n_steps=0, seed=0
+        )
+
+    pulse = _pulse_template()
+    late = replace(pulse, times=design.Free([0.5, 2.0], bounds=(0.0, 5.0)))
+    with pytest.raises(ValueError, match=r"from 0 to 4\.2"):
+        train(late)
+    early, _ = _setting("edited")
+    early = replace(early, times=design.Free([1.5, 3.0], bounds=(0.0, 6.0)))
+    with pytest.raises(ValueError, match="from 1 to inf"):
+        train(early)
+    both = replace(pulse, parameters={"kin": design.Free(0.5, bounds=(0.1, 1.0))})
+    with pytest.raises(ValueError, match="also set by the candidate's protocol"):
+        train(both)
+    # a name nothing gives a value
+    unknown = replace(_policy_template(), local={"k": "k_mut"})
+    with pytest.raises(ValueError, match="k_mut"):
+        train(unknown)
 
 
 def _limited_template() -> design.Candidate:
@@ -808,16 +1112,6 @@ def test_train_policy_checks_inputs() -> None:
     )
     with pytest.raises(ValueError, match="per data point"):
         design.train_policy(_decay(), _prior(), limited, horizon=1)
-    protocol = design.Candidate(
-        name="p",
-        observables=["x"],
-        times=[1.0, 2.0],
-        protocol=pd.DataFrame(
-            {"k": [design.Free(0.5, bounds=(0.1, 1.0))]}, index=[0.0]
-        ),
-    )
-    with pytest.raises(ValueError, match="protocol"):
-        design.train_policy(_decay(), _prior(), protocol, horizon=1)
     with pytest.warns(UserWarning, match="unstable"):
         design.train_policy(
             _decay(),

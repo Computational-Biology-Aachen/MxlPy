@@ -12,13 +12,14 @@ nested-MC `Eig` (outcomes, detection limits, common random numbers; see
 `train_policy` fits a deep adaptive design policy (Foster et al. 2021): a
 numpy MLP from the history of (design, outcome) pairs to the next design,
 trained on the sequential PCE bound by Adam, with gradients through the
-simulations of every rollout (`adjoint_sensitivities.time_course_pullback`
-for free initial values / parameters, finite differences on the same
-simulation for free times).
+simulations of every rollout (`adjoint_sensitivities` pullbacks for free
+initial values, parameters, protocol cells and step durations, finite
+differences on the same simulation for free times).
 """
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 import warnings
@@ -37,7 +38,7 @@ from mxlpy.adjoint_sensitivities import (
     scenario_pullback,
     time_course_pullback,
 )
-from mxlpy.analysis._model import Ids
+from mxlpy.analysis._model import Ids, apply_edits
 from mxlpy.design._bayesian import (
     _LOG_2PI,
     _cell_limits,
@@ -53,7 +54,7 @@ from mxlpy.design._bayesian import (
     _row_ids,
     _value_se,
 )
-from mxlpy.design._candidate import _times
+from mxlpy.design._candidate import _require_fixed, _times
 from mxlpy.design._continuous import (
     _TIME_FLOOR,
     _Block,
@@ -70,10 +71,15 @@ from mxlpy.design._information import (
     Allocation,
     _SimulationFailedError,
     _with_sample,
+    _wrt_values,
+    information,
 )
 from mxlpy.design._select import _PACKAGE
+from mxlpy.fit.abstract import _split_p0
 from mxlpy.fit.losses import Noise, as_noise
-from mxlpy.simulator import Simulator
+from mxlpy.runners import default_runner
+from mxlpy.simulation import _align_time
+from mxlpy.simulator import _normalise_protocol_index
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
@@ -113,6 +119,9 @@ _WARN_DROPPED = 0.01
 _MAX_SKIPPED = 0.1
 # Policy.__call__: relative tolerance of an outcome's times against the round's times
 _TIME_RTOL = 1e-9
+# Protocol step ends are rounded to nanoseconds: absolute tolerance (s) of a
+# duration read back from them and of a time on an end
+_DURATION_TOL = 1e-8
 # _pce_gradient: relative agreement of a pullback's simulation with the cached predictions
 _REPRODUCE_RTOL = 1e-4
 
@@ -146,8 +155,7 @@ class Pce:
     On a cached cloud, `Pce` is a downward-biased (it is a lower bound),
     cheaper (L much smaller than the number of samples) relative of `Eig`.
     Its point is an analytic gradient w.r.t. the design variables
-    (`design.optimise` uses it for free times, initial values and
-    parameters; see `optimise`) and sampled priors (`train_policy`).
+    (`design.optimise` uses it for every free variable; see `optimise`) and sampled priors (`train_policy`).
     Experimental.
 
     Parameters
@@ -375,19 +383,53 @@ def _pce_gradient(
     with the pathwise derivative of uncensored outcomes, dy/dŷ = 1 +
     dsigma/dŷ·z, and sigma(ŷ) of prediction-dependent noise in every density.
     Censored outcomes are fixed at the limit (the derivative of the
-    censoring boundary itself is ignored). dŷ/dt of free times are central
-    differences on shifted grids (as `_time_gradient`), free initial values
-    / parameters a `time_course_pullback` per sample used (protocol and
-    scenario candidates, and free protocol cells: `_tree_pce_gradient`).
-    None (the caller then takes finite differences) for condition-specific
-    parameters, steady states, or a simulation the pullback doesn't
-    reproduce.
+    censoring boundary itself is ignored). dŷ/dt of free times are
+    differences on one finer time grid (`_Stencil`), the other free values
+    one pullback per sample used: a time course's, or a
+    protocol's / scenario's through the op tree (`_pullback_of`). FIM
+    criteria keep finite differences of the criterion: their design gradient
+    needs second-order sensitivities. None (the caller then takes finite
+    differences) for steady states, free parameters the protocol also sets,
+    or a simulation that fails or that the pullback doesn't reproduce.
     """
-    if candidate.local:
+    times = _times(candidate)
+    names = [_free_name(b) for b in blocks if b.kind != "times"]
+    if not times.size or _protocol_sets(candidate, names):
         return None
-    if candidate.protocol is not None or candidate.scenario is not None:
-        return _tree_pce_gradient(info, candidate, criterion, blocks)
-    return _pce_terms(info, candidate, criterion, blocks, _time_course_pullback)
+    name = info._model_name(None)  # noqa: SLF001
+    draws = _pce_draws(criterion, info, Allocation.whole([candidate]))
+    if draws.cells is None:
+        return np.zeros(sum(b.size for b in blocks))
+    try:
+        g_pred = _prediction_cotangents(info, name, candidate, draws, criterion)
+    except _SimulationFailedError:
+        return None
+    used = np.flatnonzero(np.abs(g_pred).sum(axis=1) > 0)
+    g_pred = g_pred.reshape(len(g_pred), len(times), len(candidate.observables))
+    by_name: dict[str, float] = {}
+    if names:
+        found = _pullback_gradient(info, name, candidate, g_pred, used, names=names)
+        if found is None:
+            return None
+        by_name = found
+    out: list[Array] = []
+    for b in blocks:
+        if b.kind == "times":
+            floor = _TIME_FLOOR * (b.free.bounds[1] - b.free.bounds[0])
+            dt = _pce_time_gradient(info, name, candidate, g_pred, used, floor=floor)
+            if dt is None:
+                return None
+            out.append(dt)
+        else:
+            out.append(np.array([by_name[_free_name(b)]]))
+    return np.concatenate(out)
+
+
+def _protocol_sets(candidate: Candidate, names: list[str]) -> list[str]:
+    """The free names a candidate's protocol also sets."""
+    if candidate.protocol is None:
+        return []
+    return sorted(set(names) & {str(c) for c in candidate.protocol.columns})
 
 
 type _SamplePullback = Callable[[DynamicModel, Candidate, list[str]], Result[Pullback]]
@@ -428,6 +470,7 @@ def _stand_in(name: str) -> str | None:
 
 def _stand_in_values(protocol: pd.DataFrame, names: list[str]) -> dict[str, float]:
     """Stand-ins of the free cells / durations among `names` at the protocol's values."""
+    protocol = _normalise_protocol_index(protocol)
     grid = protocol.to_numpy(dtype=float)
     ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
     durations = np.diff(ends, prepend=0.0)
@@ -484,6 +527,7 @@ def _protocol_scenario(
     """A protocol (cells may be expressions) as a scenario with these step durations."""
     from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
 
+    protocol = _normalise_protocol_index(protocol)
     ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
     fixed = np.diff(ends, prepend=0.0)
     steps = [
@@ -545,7 +589,7 @@ def _tree_pullback(
         if isinstance(tree := res.value, Exception):
             return Result(tree)
         return Result(tree.leaf(candidate.name))
-    protocol = cast("pd.DataFrame", candidate.protocol)
+    protocol = _normalise_protocol_index(cast("pd.DataFrame", candidate.protocol))
     stand_ins = {n: p for n in names if (p := _stand_in(n)) is not None}
     ids = Ids.of(model)
 
@@ -565,6 +609,12 @@ def _tree_pullback(
         for name, parameter in stand_ins.items()
         if (match := _DURATION.fullmatch(name))
     }
+    # a time on a step's end is that end up to rounding, however the ends add up
+    ends = protocol.index.total_seconds().to_numpy(dtype=float)  # type: ignore[attr-defined]
+    if durations:
+        ends = np.cumsum(np.diff(ends, prepend=0.0))
+    near = ends[np.argmin(np.abs(times[:, None] - ends), axis=1)]
+    times = np.where(np.abs(times - near) <= _DURATION_TOL, near, times)
     if durations:
         scenario = _protocol_scenario(protocol, times, durations, ids)
         tree = scenario_pullback(
@@ -580,63 +630,6 @@ def _tree_pullback(
     if not stand_ins or isinstance(inner := res.value, Exception):
         return res
     return Result(_renamed(inner, {v: k for k, v in stand_ins.items()}, names))
-
-
-def _pce_terms(
-    info: CandidateInformation,
-    candidate: Candidate,
-    criterion: Pce,
-    blocks: list[_Block],
-    pullback_of: _SamplePullback,
-    *,
-    base: DynamicModel | None = None,
-) -> Array | None:
-    """`_pce_gradient` with the per-sample pullbacks `pullback_of`.
-
-    In copies of `base` (default: the information's model).
-    """
-    times = _times(candidate)
-    if not times.size:
-        return None
-    name = info._model_name(None)  # noqa: SLF001
-    draws = _pce_draws(criterion, info, Allocation.whole([candidate]))
-    size = sum(b.size for b in blocks)
-    if draws.cells is None:
-        return np.zeros(size)
-    n_obs = len(candidate.observables)
-    try:
-        g_pred = _prediction_cotangents(info, name, candidate, draws, criterion)
-    except _SimulationFailedError:
-        return None
-    used = np.flatnonzero(np.abs(g_pred).sum(axis=1) > 0)
-    g_pred = g_pred.reshape(len(g_pred), len(times), n_obs)
-    names = [_free_name(b) for b in blocks if b.kind != "times"]
-    by_name: dict[str, float] = {}
-    if names:
-        found = _pullback_gradient(
-            info,
-            name,
-            candidate,
-            g_pred,
-            used,
-            names=names,
-            pullback_of=pullback_of,
-            base=base,
-        )
-        if found is None:
-            return None
-        by_name = found
-    out: list[Array] = []
-    for b in blocks:
-        if b.kind == "times":
-            floor = _TIME_FLOOR * (b.free.bounds[1] - b.free.bounds[0])
-            dt = _pce_time_gradient(info, name, candidate, g_pred, used, floor=floor)
-            if dt is None:
-                return None
-            out.append(dt)
-        else:
-            out.append(np.array([by_name[_free_name(b)]]))
-    return np.concatenate(out)
 
 
 def _prediction_cotangents(
@@ -687,6 +680,87 @@ def _prediction_cotangents(
     return (g_mu + g_sd * d_sd) / criterion.n_outer
 
 
+def _window(candidate: Candidate) -> tuple[float, float]:
+    """First and last time a fixed candidate can be measured at.
+
+    Unbounded for scenarios whose step durations depend on parameters.
+    """
+    if (scenario := candidate.scenario) is not None:
+        from mxlpy.analysis._conditions import output_window  # noqa: PLC0415
+        from mxlpy.analysis._switch_times import moves  # noqa: PLC0415
+
+        return (0.0, math.inf) if moves(scenario) else output_window(scenario)
+    if candidate.protocol is None:
+        return 0.0, math.inf
+    index = _normalise_protocol_index(candidate.protocol).index
+    return 0.0, float(cast("pd.TimedeltaIndex", index).total_seconds()[-1])
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Stencil:
+    """Extra points of a time grid that give dŷ/dt at its times from one simulation.
+
+    Central differences (t ± h) where both points are within the window,
+    second-order one-sided ones into it at its start (t, t + h, t + 2h) and
+    end (t, t - h, t - 2h, e.g. where a protocol ends). Steps as
+    `_time_gradient`, h = 1e-3 (t - start) + `floor`, at most a quarter of
+    the window. At a protocol step's end, where the slope jumps, central
+    differences average both sides.
+
+    `grid`: all points; `rows`, `near`, `far`: the rows of the times and of
+    the two other points; `step`: signed steps.
+    """
+
+    grid: Array
+    rows: NDArray[np.intp]
+    near: NDArray[np.intp]
+    far: NDArray[np.intp]
+    step: Array
+    central: NDArray[np.bool_]
+
+    @classmethod
+    def of(cls, times: Array, *, floor: float, window: tuple[float, float]) -> _Stencil:
+        """The stencil of `times` within `window`."""
+        lo, hi = window
+        # a time on the window's end can be past it by rounding
+        t = np.clip(times, lo, hi)
+        h, _ = _time_steps(t - lo, floor)
+        h = np.minimum(h, (hi - lo) / 4)
+        above = t + h <= hi
+        central = above & (t - h >= lo)
+        step = np.where(above, h, -h)
+        near = t + step
+        far = np.where(central, t - h, t + 2 * step)
+        grid = np.unique(np.concatenate([t, near, far]))
+        return cls(
+            grid=grid,
+            rows=np.searchsorted(grid, t),
+            near=np.searchsorted(grid, near),
+            far=np.searchsorted(grid, far),
+            step=step,
+            central=central,
+        )
+
+    def derivative(self, values: Array) -> Array:
+        """dŷ/dt at the times from the values at `grid` (points x observables)."""
+        p0, near, far = values[self.rows], values[self.near], values[self.far]
+        return np.where(self.central[:, None], near - far, -3 * p0 + 4 * near - far) / (
+            2 * self.step[:, None]
+        )
+
+
+def _at_times(candidate: Candidate, times: Array, **changes: Any) -> Candidate:
+    """A fixed candidate at other (closer) times, only to simulate it."""
+    return replace(
+        candidate,
+        times=times,
+        min_samples=1,
+        min_spacing=None,
+        _crn_times=None,
+        **changes,
+    )
+
+
 def _pce_time_gradient(
     info: CandidateInformation,
     name: str,
@@ -696,83 +770,42 @@ def _pce_time_gradient(
     *,
     floor: float,
 ) -> Array | None:
-    """Σ_s Σ_o g_pred[s, k, o] dŷ_s(t_k, o)/dt_k by differences on shifted grids.
+    """Σ_s Σ_o g_pred[s, k, o] dŷ_s(t_k, o)/dt_k by differences on one finer grid.
 
-    Steps and stencils as `_time_gradient` (h = 1e-3 t + `floor`, second
-    order one-sided where t - h < 0). None if a shifted grid isn't a valid
-    candidate or fails to simulate.
+    One extra simulation per sample used, see `_Stencil`. None if it isn't a
+    valid candidate or fails to simulate.
     """
     times = _times(candidate)
-    cname = candidate.name
-    h, central = _time_steps(times, floor)
-    shifts: dict[str, Array] = {"+": times + h}
-    if central.any():
-        shifts["-"] = (times - h)[central]
-    if not central.all():
-        shifts["++"] = times + 2 * h
+    stencil = _Stencil.of(times, floor=floor, window=_window(candidate))
     try:
-        shifted = {
-            # Shifted copies only differentiate: no floor of the selection
-            k: replace(
-                candidate,
-                name=f"{cname}\0{k}",
-                times=t,
-                min_samples=1,
-                _crn_times=None,
-            )
-            for k, t in shifts.items()
-        }
+        finer = _at_times(candidate, stencil.grid, name=f"{candidate.name}\0dt")
     except ValueError:
         return None
-    ext = replace(info, candidates=[*info.candidates, *shifted.values()])
+    ext = replace(info, candidates=[*info.candidates, finer])
     out = np.zeros(len(times))
-    one = ~central
     for s in used:
         try:
-            p0 = ext._get((name, int(s), cname), jacobian=False)[0].to_numpy(float)  # noqa: SLF001
-            rows = {
-                k: ext._get((name, int(s), c.name), jacobian=False)[0].to_numpy(float)  # noqa: SLF001
-                for k, c in shifted.items()
-            }
+            values = ext._get((name, int(s), finer.name), jacobian=False)[0]  # noqa: SLF001
         except _SimulationFailedError:
             return None
-        dy = np.empty_like(p0)
-        if "-" in rows:
-            dy[central] = (rows["+"][central] - rows["-"]) / (2 * h[central, None])
-        if "++" in rows:
-            dy[one] = (-3 * p0[one] + 4 * rows["+"][one] - rows["++"][one]) / (
-                2 * h[one, None]
-            )
+        dy = stencil.derivative(values.to_numpy(dtype=float))
         out += np.sum(g_pred[s] * dy, axis=1)
     return out
 
 
-def _tree_pce_gradient(
-    info: CandidateInformation,
-    candidate: Candidate,
-    criterion: Pce,
-    blocks: list[_Block],
-) -> Array | None:
-    """`_pce_gradient` of protocol / scenario candidates through the op tree (#294).
+def _pullback_of(
+    base: DynamicModel, candidate: Candidate, names: list[str]
+) -> tuple[DynamicModel, _SamplePullback]:
+    """How to differentiate a candidate w.r.t. the free `names`: the model and pullback.
 
-    Exact gradients instead of finite differences in `design.optimise`:
-    one protocol / scenario pullback per sample used (`_tree_pullback`),
-    w.r.t. free protocol cells (levels through stand-in parameters, Phase
-    3a), initial values / parameters and step
-    durations (switch times with their jump terms, Phase 3b, through the
-    cumulative boundaries `_switch_times.boundaries`). FIM criteria keep
-    finite differences of the criterion: their design gradient needs
-    second-order sensitivities. None if a simulation fails.
+    Protocols and scenarios run on the op tree (#294), with stand-in
+    parameters in the model for free protocol cells / step durations.
     """
-    base = None
-    if candidate.protocol is not None and any(
-        _stand_in(_free_name(b)) for b in blocks if b.kind != "times"
-    ):
-        name = info._model_name(None)  # noqa: SLF001
-        model = cast("DynamicModel", info._models[name])  # noqa: SLF001
-        names = [_free_name(b) for b in blocks if b.kind != "times"]
-        base = _with_stand_ins(model, candidate, names)
-    return _pce_terms(info, candidate, criterion, blocks, _tree_pullback, base=base)
+    if candidate.protocol is None and candidate.scenario is None:
+        return base, _time_course_pullback
+    if any(_stand_in(n) for n in names):
+        base = _with_stand_ins(base, candidate, names)
+    return base, _tree_pullback
 
 
 def _pullback_gradient(
@@ -783,23 +816,27 @@ def _pullback_gradient(
     used: NDArray[np.intp],
     *,
     names: list[str],
-    pullback_of: _SamplePullback,
-    base: DynamicModel | None = None,
 ) -> dict[str, float] | None:
-    """Σ_s pullback_s(g_pred[s]) w.r.t. the free initial values / parameters `names`.
+    """Σ_s pullback_s(g_pred[s]) w.r.t. the free variables `names` (`_free_name`).
 
-    One pullback (`pullback_of`) per sample used, in a copy of the model with
+    One pullback (`_pullback_of`) per sample used, in a copy of the model with
     the sample's values and the candidate's parameters / initial values.
     None if a simulation fails or doesn't reproduce the cached predictions.
     """
     observables = list(candidate.observables)
     samples = info.parameters(name)
-    if base is None:
-        base = cast("DynamicModel", info._models[name])  # noqa: SLF001
+    base, pullback_of = _pullback_of(
+        cast("DynamicModel", info._models[name]),  # noqa: SLF001
+        candidate,
+        names,
+    )
     total = dict.fromkeys(names, 0.0)
     for s in used:
         model = _model_at(base, samples.iloc[int(s)].to_dict(), candidate)
-        res = pullback_of(model, candidate, names)
+        try:
+            res = pullback_of(model, candidate, names)
+        except (ArithmeticError, ValueError):
+            return None
         if isinstance(res.value, Exception):
             return None
         pullback = res.value
@@ -829,11 +866,16 @@ def _model_at(
 
     The sample is set as by `design.information` (`_with_sample`: every
     model name, e.g. estimated initial values; condition-specific names left
-    out), then the candidate's parameters and initial values win. Initial
+    out), then the candidate's parameters and initial values win, then its
+    condition-specific parameters (`local`), which take the sample's value of
+    the name they read (not one the candidate sets). Initial
     values go into the model (not a `y0` dict of every variable), so
     initial assignments of the other variables stay differentiated.
     """
     model = cast("DynamicModel", _with_sample(base, pd.Series(dict(values))))
+    local = candidate.local or {}
+    read = {**values, **_wrt_values(model, list(local.values()))}
+    local_values = {k: float(read[v]) for k, v in local.items()}
     if candidate.parameters:
         model.update_parameters(
             {k: float(cast("float", v)) for k, v in candidate.parameters.items()}
@@ -842,6 +884,10 @@ def _model_at(
         model.update_variables(
             {k: float(cast("float", v)) for k, v in candidate.y0.items()}
         )
+    if local_values:
+        p_names, v_names = _split_p0(model, local_values)
+        model.update_addressable({k: local_values[k] for k in p_names})
+        model.update_variables({k: local_values[k] for k in v_names})
     return model
 
 
@@ -994,8 +1040,9 @@ def train_policy(
     exponentially to 1e-4) on the sequential bound, with the gradient back
     through every design (directly and through the outcomes entering later
     rounds) and the simulations: free times by central differences on extra
-    points of the same simulation, free initial values / parameters by
-    `adjoint_sensitivities.time_course_pullback`. A censored outcome adds
+    points of the same simulation (one-sided at the ends of a protocol),
+    the other free values by `adjoint_sensitivities` pullbacks, for
+    protocols and scenarios through the op tree. A censored outcome adds
     the unbiased estimate of its boundary's (Leibniz) term instead of the
     pathwise one.
 
@@ -1010,11 +1057,16 @@ def train_policy(
         The model
     prior
         Parameter priors (with `.sample(num, rng)`), keyed by model parameters
+        and the names the candidate's `local` reads
     candidate
         Candidate with `design.Free` fields (times, initial values,
-        parameters) the policy sets; no free protocol cells, protocol,
-        scenario or condition-specific parameters. Detection limits (one
-        per observable or for all) censor the simulated outcomes
+        parameters, protocol cells, step durations) the policy sets, with
+        or without a protocol, scenario or condition-specific parameters.
+        Every time has to lie within the protocol at every design (free
+        durations at their lower bounds); in scenarios whose step durations
+        depend on parameters this isn't checked, and rollouts measuring
+        after the end are dropped. Detection limits (one per
+        observable or for all) censor the simulated outcomes
     horizon
         Number of sequential experiments
     bound
@@ -1105,7 +1157,7 @@ class _Setup:
     blocks: list[_Block]
     noise: Noise
     horizon: int
-    # free initial values / parameters (model names) in block order
+    # free variables other than times (`_free_name`) in block order
     names: list[str]
 
     @property
@@ -1135,23 +1187,16 @@ class _Setup:
             if not callable(getattr(p, "sample", None)):
                 msg = f"The prior of {k!r} has no .sample(num, rng)"
                 raise TypeError(msg)
-        if bad := sorted(set(prior) - set(model.get_parameter_names())):
-            msg = f"The priors {bad} aren't parameters of the model"
+        local = set((candidate.local or {}).values())
+        if bad := sorted(set(prior) - set(model.get_parameter_names()) - local):
+            msg = (
+                f"The priors {bad} aren't parameters of the model (or names the "
+                "candidate's `local` reads)"
+            )
             raise ValueError(msg)
         blocks = _blocks(candidate)
         if not blocks:
             msg = f"Candidate {candidate.name!r} has no design.Free variables"
-            raise ValueError(msg)
-        if any(b.path.startswith("protocol.") for b in blocks):
-            msg = (
-                "The policy can't set free protocol cells (only times, y0, parameters)"
-            )
-            raise ValueError(msg)
-        if candidate.protocol is not None or candidate.scenario is not None:
-            msg = "The policy doesn't support candidates with a protocol or scenario"
-            raise ValueError(msg)
-        if candidate.local:
-            msg = "The policy doesn't support condition-specific parameters (local)"
             raise ValueError(msg)
         noise = as_noise(1.0 if candidate.noise is None else candidate.noise)
         if isinstance(noise.lower_limit, pd.DataFrame) or isinstance(
@@ -1162,7 +1207,10 @@ class _Setup:
                 "not per data point (a DataFrame)"
             )
             raise ValueError(msg)  # noqa: TRY004, an unsupported value like the others
-        names = [b.path.split(".", 1)[1] for b in blocks if b.kind != "times"]
+        names = [_free_name(b) for b in blocks if b.kind != "times"]
+        if both := _protocol_sets(candidate, names):
+            msg = f"The free parameters {both} are also set by the candidate's protocol"
+            raise ValueError(msg)
         if clash := sorted(set(names) & set(prior)):
             msg = f"The free parameters {clash} also have a prior"
             raise ValueError(msg)
@@ -1175,10 +1223,48 @@ class _Setup:
             horizon=horizon,
             names=names,
         )
-        if not _times(_with_values(candidate, _start_values(candidate))).size:
+        start = _with_values(candidate, _start_values(candidate))
+        if not _times(start).size:
             msg = f"Candidate {candidate.name!r} is a steady state: the policy needs times"
             raise ValueError(msg)
+        _check_window(setup)
+        _check_settings(setup, start)
         return setup
+
+
+def _check_window(setup: _Setup) -> None:
+    """Raise if some design would measure outside its protocol / scenario."""
+    values = _start_values(setup.candidate)
+    times = _round_times(setup, values)
+    first, last = float(times[0]), float(times[-1])
+    i = 0
+    for b in setup.blocks:
+        if b.kind == "times":
+            first, last = b.free.bounds
+        elif _DURATION.fullmatch(b.path):
+            values[i] = b.free.bounds[0]
+        i += b.size
+    lo, hi = _window(_with_values(setup.candidate, values))
+    tol = 1e-9 * max(1.0, abs(lo), abs(last))
+    if first < lo - tol or last > hi + tol:
+        msg = (
+            f"Candidate {setup.candidate.name!r} can be measured from {lo:g} to {hi:g} "
+            f"(free step durations at their lower bounds), but its times range from "
+            f"{first:g} to {last:g}: change their bounds or make the last step longer"
+        )
+        raise ValueError(msg)
+
+
+def _check_settings(setup: _Setup, start: Candidate) -> None:
+    """Raise as `design.information` for settings it can't predict.
+
+    E.g. a scenario that sets a parameter with a prior: in the rollouts, it
+    would only show as failed simulations.
+    """
+    sample = pd.DataFrame(_draw_prior(setup, 1, np.random.default_rng(0)))
+    info = information(setup.model, sample, [start], transform="linear")
+    with contextlib.suppress(_SimulationFailedError):
+        info._get((info._model_name(None), 0, start.name), jacobian=False)  # noqa: SLF001
 
 
 def _round_times(setup: _Setup, values: Array) -> Array:
@@ -1198,8 +1284,8 @@ class _Sim:
     `pred`, `sigma`, `d_sigma`: (times x observables); `lower`, `upper`:
     the flat detection limits of the cells; `rows`: the rows of the
     simulated grid holding the round's times; `d_time`: dŷ/dt at the
-    round's times (free times only); `pullback`: of the free initial values
-    / parameters (if any), on the whole grid.
+    round's times (free times only); `pullback`: of the other free values
+    (if any), on the whole grid.
     """
 
     pred: Array
@@ -1220,46 +1306,34 @@ def _simulate(
     times = _round_times(setup, values)
     observables = list(setup.candidate.observables)
     time_block = next((b for b in setup.blocks if b.kind == "times"), None)
+    stencil = None
     grid, rows = times, np.arange(len(times))
-    h = central = None
-    stencil: dict[str, NDArray[np.intp]] = {}
     if gradient and time_block is not None:
         lo, hi = time_block.free.bounds
-        h, central = _time_steps(times, _TIME_FLOOR * (hi - lo))
-        # second point: t - h where central, else t + 2h (one-sided stencil)
-        points = {
-            "0": times,
-            "+": times + h,
-            "-": np.where(central, times - h, times + 2 * h),
-        }
-        grid = np.unique(np.concatenate(list(points.values())))
-        stencil = {k: np.searchsorted(grid, p) for k, p in points.items()}
-        rows = stencil["0"]
-    model = _model_at(setup.model, theta, fixed)
+        stencil = _Stencil.of(
+            times, floor=_TIME_FLOOR * (hi - lo), window=_window(fixed)
+        )
+        grid, rows = stencil.grid, stencil.rows
     pullback = None
     try:
+        experiment = _at_times(fixed, grid)
         if gradient and setup.names:
-            res = time_course_pullback(model, grid, setup.names, columns=observables)
+            base, pullback_of = _pullback_of(setup.model, fixed, setup.names)
+            res = pullback_of(_model_at(base, theta, fixed), experiment, setup.names)
             if isinstance(res.value, Exception):
                 return None
             pullback = res.value
             sim = pullback.simulated.loc[:, observables].to_numpy(dtype=float)
         else:
-            sim = _plain(model, grid, observables)
+            sim = _plain(_model_at(setup.model, theta, fixed), experiment)
             if sim is None:
                 return None
     except (ArithmeticError, ValueError):
         return None
-    if not np.isfinite(sim).all():
+    if len(sim) != len(grid) or not np.isfinite(sim).all():
         return None
     pred = sim[rows]
-    d_time = None
-    if h is not None and central is not None:
-        up, other = sim[stencil["+"]], sim[stencil["-"]]
-        step = 2 * h[:, None]
-        d_time = np.where(
-            central[:, None], (up - other) / step, (-3 * pred + 4 * up - other) / step
-        )
+    d_time = None if stencil is None else stencil.derivative(sim)
     frame = pd.DataFrame(pred, columns=observables)
     sigma = setup.noise.sigma(frame).to_numpy(dtype=float)
     if not (np.isfinite(sigma).all() and (sigma > 0).all()):
@@ -1278,18 +1352,24 @@ def _simulate(
     )
 
 
-def _plain(
-    model: DynamicModel,
-    grid: Array,
-    observables: list[str],
-) -> Array | None:
-    """Simulated observables at `grid` (None if the simulation fails)."""
-    res = Simulator(model).simulate_time_course(grid).get_result()
+def _plain(model: DynamicModel, candidate: Candidate) -> Array | None:
+    """Simulated observables of a fixed candidate (None if the simulation fails)."""
+    times = _times(candidate)
+    runner: Any = default_runner(model)
+    if (scenario := candidate.scenario) is not None:
+        from mxlpy.analysis import _conditions  # noqa: PLC0415
+
+        root = scenario.chain()[0]
+        edited = apply_edits(model, root.edits, root.data)
+        res = _conditions.simulate(edited, scenario, times, runner)
+    elif candidate.protocol is not None:
+        res = runner.protocol_time_course(model, candidate.protocol, times)
+    else:
+        res = runner.time_course(model, times)
     if isinstance(res.value, Exception):
         return None
-    frame = res.value.get_args()
-    rows = frame.index.get_indexer(pd.Index(grid), method="nearest")
-    return frame.iloc[rows].loc[:, observables].to_numpy(dtype=float)
+    frame = _align_time(res.value.get_args(), times)
+    return frame.loc[:, list(candidate.observables)].to_numpy(dtype=float)
 
 
 @dataclass
@@ -1437,7 +1517,7 @@ def _rollout_gradient(
     the later rounds' policy inputs) flows pathwise into θ0's prediction
     (not where censored; there the boundary term `_boundary_cotangent`),
     every prediction into the round's free values (dŷ/dt on the extra
-    points of the simulation, pullbacks for initial values / parameters),
+    points of the simulation, pullbacks for the other free values),
     the free values into u and the network, and the network's input
     gradient into the earlier rounds' u and y.
     """
@@ -1502,7 +1582,7 @@ def _values_vjp(setup: _Setup, sim: _Sim, g_pred: Array) -> Array:
         if b.kind == "times":
             out.append(np.sum(g_pred * cast("Array", sim.d_time), axis=1))
         else:
-            out.append(np.array([by_name.get(b.path.split(".", 1)[1], 0.0)]))
+            out.append(np.array([by_name[_free_name(b)]]))
     return np.concatenate(out)
 
 
@@ -1600,6 +1680,8 @@ def _history_round(
                     )
                     raise ValueError(msg)
                 values.extend(times.tolist())
+            case ["protocol" | "durations", _]:
+                values.append(_protocol_value(template, candidate, path, free))
             case [field_name, key]:
                 mapping = getattr(candidate, field_name)
                 value = None if mapping is None else mapping.get(key)
@@ -1617,7 +1699,7 @@ def _history_round(
                     )
                     raise ValueError(msg)
                 values.append(float(value))
-            case _:  # pragma: no cover - protocol cells are rejected by train_policy
+            case _:  # pragma: no cover
                 msg = f"Unsupported free field {path}"
                 raise ValueError(msg)
     times = _times(candidate)
@@ -1645,6 +1727,37 @@ def _history_round(
     return _unit(_blocks(template), np.asarray(values)), np.clip(
         y.ravel(), lower, upper
     )
+
+
+def _protocol_value(
+    template: Candidate, candidate: Candidate, path: str, free: Free
+) -> float:
+    """A past experiment's value of a free protocol cell / step duration."""
+    _require_fixed(candidate)
+    expected = cast("pd.DataFrame", template.protocol)
+    protocol = candidate.protocol
+    if (
+        protocol is None
+        or len(protocol) != len(expected)
+        or list(protocol.columns) != list(expected.columns)
+    ):
+        msg = (
+            f"Experiment {candidate.name!r} needs a protocol with the template's steps "
+            f"and columns, as the template frees {path}"
+        )
+        raise ValueError(msg)
+    name = path if _DURATION.fullmatch(path) else path.split(".", 1)[1]
+    [value] = _stand_in_values(protocol, [name]).values()
+    lo, hi = free.bounds
+    # step ends are rounded to nanoseconds
+    tol = _DURATION_TOL if name == path else 0.0
+    if not lo - tol <= value <= hi + tol:
+        msg = (
+            f"{path} = {value} of experiment {candidate.name!r} is outside "
+            f"the template's bounds {free.bounds}"
+        )
+        raise ValueError(msg)
+    return min(max(value, lo), hi)
 
 
 def _encode(history: Sequence[tuple[Array, Array]], *, horizon: int) -> Array:

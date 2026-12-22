@@ -111,12 +111,11 @@ def optimise(
     ±(1e-3 t + 1e-6 of the time window) (two extra simulations, whatever the
     number of times). Every other derivative is a central finite difference of the
     criterion in the scaled box (step 1e-3, one-sided at the bounds).
-    `Pce` has an analytic gradient w.r.t. free times, initial values and
-    parameters (through every sample's predictions: shifted time grids, and
-    `adjoint_sensitivities.time_course_pullback` per sample); candidates
-    with a protocol (free cells or not), a scenario or condition-specific
-    parameters use finite differences (exact op-tree gradients, incl. free
-    step durations, are planned in #294). Stochastic criteria (`Eig`, `Pce`,
+    `Pce` has an analytic gradient w.r.t. every free variable (through every
+    sample's predictions: a finer time grid for free times, and one
+    `adjoint_sensitivities` pullback per sample for initial values,
+    parameters, protocol cells and step durations), also in protocols,
+    scenarios and with condition-specific parameters. Stochastic criteria (`Eig`, `Pce`,
     `Expected` with samples, ...) keep their draws while the free times
     move (keyed by the time's index), so the optimiser sees a smooth
     function of the design (sample-average approximation). The optimum of
