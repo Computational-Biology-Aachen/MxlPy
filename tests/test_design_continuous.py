@@ -19,11 +19,13 @@ from mxlpy.design._continuous import (
     _fd_gradient,
     _multistart,
     _objective,
+    _Optimum,
+    _rescored,
     _Run,
     _values,
     _with_values,
 )
-from mxlpy.design._information import _cell_hashes
+from mxlpy.design._information import Allocation, _cell_hashes
 
 K = 2.0
 
@@ -351,13 +353,14 @@ def test_distinct_optima_are_merged_and_suffixed() -> None:
         _Run(x=np.array([0.9, 0.5]), value=-2.0),
         _Run(x=np.array([0.5, 0.5]), value=-math.inf, failed=True),
     ]
-    out = _distinct_optima(template, blocks, runs, n_failed=1)
-    assert [c.name for _, c, _ in out] == ["c", "c#1"]
-    assert [row["start"] for _, _, row in out] == [1, 2]
-    assert [row["failed_starts"] for _, _, row in out] == [1, 1]
-    assert all(c._crn_times is None for _, c, _ in out)
+    out = _distinct_optima([(template, blocks)], runs, n_failed=1)
+    assert [o.candidates[0].name for o in out] == ["c", "c#1"]
+    assert [o.rows[0]["start"] for o in out] == [1, 2]
+    assert [o.rows[0]["failed_starts"] for o in out] == [1, 1]
+    assert all(o.candidates[0]._crn_times is None for o in out)
     np.testing.assert_allclose(
-        np.asarray(out[0][1].times), _values(blocks, np.array([0.205, 0.5]))
+        np.asarray(out[0].candidates[0].times),
+        _values(blocks, np.array([0.205, 0.5])),
     )
 
 
@@ -447,3 +450,246 @@ def test_all_starts_failing_raises() -> None:
             n_starts=2,
             seed=0,
         )
+
+
+###############################################################################
+# Prior information and joint templates
+###############################################################################
+
+
+def _two_rates() -> Model:
+    """x' = b - k x: two parameters, so one sample time can't identify both."""
+    return (
+        _decay()
+        .add_parameters({"b": 0.5})
+        .add_reaction("w", lambda b: b, args=["b"], stoichiometry={"x": 1})
+    )
+
+
+def _fim(
+    model: Model, pars: dict[str, float], candidates: list[design.Candidate]
+) -> tuple[list[str], np.ndarray]:
+    info = design.information(model, pars, candidates, noise=0.05)
+    return info.wrt, info._fisher(Allocation.whole(candidates))
+
+
+def test_prior_information_enters_the_score() -> None:
+    prior = pd.DataFrame([[4.0]], index=["k"], columns=["k"])
+    d = design.optimise(
+        _decay(),
+        {"k": K},
+        _template(),
+        criterion=design.DOptimal(),
+        n_starts=2,
+        seed=0,
+        noise=0.05,
+        prior_information=prior,
+    )
+    _, f = _fim(_decay(), {"k": K}, [d.best])
+    assert d.table.loc["c", "score"] == pytest.approx(
+        0.5 * math.log1p(float(f[0, 0]) / 4.0), rel=1e-9
+    )
+    assert d.ridge == 0.0
+    # one time, one parameter: the prior doesn't move the optimum t = 1/k
+    assert float(np.asarray(d.best.times)[0]) == pytest.approx(1 / K, rel=1e-3)
+    ridged = design.optimise(
+        _decay(),
+        {"k": K},
+        _template(),
+        criterion=design.DOptimal(),
+        n_starts=2,
+        seed=0,
+        noise=0.05,
+        ridge=4.0,
+    )
+    pd.testing.assert_frame_equal(ridged.table, d.table)
+    assert ridged.ridge == 4.0
+
+
+def test_singular_prior_gets_the_vague_ridge() -> None:
+    prior = pd.DataFrame(np.zeros((2, 2)), index=["k", "b"], columns=["k", "b"])
+    template = _template([0.3, 2.0])
+    with pytest.warns(UserWarning, match="vague ridge"):
+        d = design.optimise(
+            _two_rates(),
+            {"k": K, "b": 0.5},
+            template,
+            criterion=design.DOptimal(),
+            n_starts=1,
+            n_steps=2,
+            noise=0.05,
+            prior_information=prior,
+        )
+    assert d.ridge > 0
+    wrt, f = _fim(_two_rates(), {"k": K, "b": 0.5}, [d.best])
+    assert wrt == ["k", "b"]
+    sign, total = np.linalg.slogdet(f + d.ridge * np.eye(2))
+    assert sign > 0
+    assert d.table.loc["c", "score"] == pytest.approx(
+        0.5 * (total - 2 * math.log(d.ridge)), rel=1e-9
+    )
+
+
+@pytest.mark.parametrize("criterion", [design.DOptimal(), design.AOptimal()])
+def test_joint_time_gradient_with_a_prior(
+    criterion: design.DOptimal | design.AOptimal,
+) -> None:
+    a = _template([0.2, 1.0])
+    b = design.Candidate(
+        name="b", observables=["x"], times=design.Free([3.0], (2.0, 5.0))
+    )
+    prior = pd.DataFrame([[3.0, 0.5], [0.5, 2.0]], index=["k", "b"], columns=["k", "b"])
+    evaluation = _Evaluation(noise=fit.Noise(0.02, 0.1), prior=prior)
+    x = np.array([0.4, 0.7, 0.5])
+    pars = {"k": K, "b": 0.5}
+    value, grad = _objective(
+        _two_rates(), pars, [a, b], x, criterion=criterion, evaluation=evaluation
+    )
+    fd = _fd_gradient(
+        _two_rates(), pars, [a, b], x, criterion=criterion, evaluation=evaluation
+    )
+    assert math.isfinite(value)
+    np.testing.assert_allclose(grad, fd, rtol=1e-3, atol=1e-6 * np.abs(fd).max())
+
+
+def test_joint_pce_gradient_is_the_finite_difference() -> None:
+    samples = pd.DataFrame({"k": np.random.default_rng(0).lognormal(np.log(K), 0.3, 8)})
+    a = _template([0.4])
+    b = design.Candidate(
+        name="b", observables=["x"], times=design.Free([3.0], (2.0, 5.0))
+    )
+    pce = design.Pce(n_outer=16, n_contrastive=7, seed=1)
+    evaluation = _Evaluation(noise=0.05)
+    x = np.array([0.3, 0.5])
+    value, grad = _objective(
+        _decay(), samples, [a, b], x, criterion=pce, evaluation=evaluation
+    )
+    fd = _fd_gradient(
+        _decay(), samples, [a, b], x, criterion=pce, evaluation=evaluation
+    )
+    assert math.isfinite(value)
+    np.testing.assert_allclose(grad, fd, rtol=1e-12)
+
+
+def test_joint_templates_identify_what_neither_can_alone() -> None:
+    # one sample time each: either alone has a rank-1 information (log det -inf)
+    a = _template([0.4], bounds=(0.0, 2.0))
+    b = design.Candidate(
+        name="b", observables=["x"], times=design.Free([3.0], (2.0, 6.0))
+    )
+    pars = {"k": K, "b": 0.5}
+    with pytest.raises(ValueError, match="No start of candidate 'c'"):
+        design.optimise(
+            _two_rates(), pars, [a, b], criterion=design.DOptimal(), n_starts=1
+        )
+    d = design.optimise(
+        _two_rates(),
+        pars,
+        [a, b],
+        criterion=design.DOptimal(),
+        n_starts=3,
+        seed=0,
+        noise=0.05,
+        joint=True,
+    )
+    assert d.best.name == "c"
+    assert d.allocation.samples.keys() == {"c", "b"}
+    first = d.candidates[:2]
+    assert [c.name for c in first] == ["c", "b"]
+    assert list(d.table.index) == [c.name for c in d.candidates]
+    assert (d.table["optimum"].iloc[:2] == 0).all()
+    assert d.table["optimum"].is_monotonic_increasing
+    # rows of an optimum share its score; costs are their own
+    assert d.table.loc["c", "score"] == d.table.loc["b", "score"]
+    _, f = _fim(_two_rates(), pars, first)
+    assert d.table.loc["c", "score"] == pytest.approx(np.linalg.slogdet(f)[1], rel=1e-9)
+    assert d.history is not None
+    assert set(d.history["template"]) == {"c+b"}
+    # b's last time goes to the end of its window (the steady state pins b / k)
+    assert float(np.asarray(d.table.loc["b", "times[0]"])) == pytest.approx(6.0)
+
+
+def test_prior_moves_the_optimum() -> None:
+    # one time can't identify k and b; an informative prior on b makes it the
+    # time that is best for k given b: the maximum of log det(F(t) + P)
+    pars = {"k": K, "b": 0.5}
+    prior = pd.DataFrame(
+        [[1.0, 0.0], [0.0, 400.0]], index=["k", "b"], columns=["k", "b"]
+    )
+    d = design.optimise(
+        _two_rates(),
+        pars,
+        _template([1.0], bounds=(0.0, 5.0)),
+        criterion=design.DOptimal(),
+        n_starts=3,
+        seed=0,
+        noise=0.05,
+        prior_information=prior,
+    )
+    grid = np.linspace(0.05, 5.0, 100)
+    p = prior.to_numpy()
+    scores = []
+    for t in grid:
+        c = design.Candidate(name="g", observables=["x"], times=[float(t)])
+        _, f = _fim(_two_rates(), pars, [c])
+        scores.append(0.5 * (np.linalg.slogdet(f + p)[1] - np.linalg.slogdet(p)[1]))
+    assert d.table.loc["c", "score"] >= max(scores) - 1e-9
+    best = float(grid[int(np.argmax(scores))])
+    assert float(np.asarray(d.best.times)[0]) == pytest.approx(best, abs=0.06)
+
+
+def test_rescoring_scores_an_optimum_as_a_whole() -> None:
+    samples = pd.DataFrame(
+        {"k": np.random.default_rng(0).lognormal(np.log(K), 0.3, 16)}
+    )
+    a = design.Candidate(name="c", observables=["x"], times=[0.4])
+    b = design.Candidate(name="b", observables=["x"], times=[3.0])
+    rows = [{"template": "c", "score": 1.0}, {"template": "b", "score": 1.0}]
+    eig = design.Eig(n_outer=16, seed=5)
+    evaluation = _Evaluation(noise=0.05)
+    out, terms = _rescored(
+        _decay(),
+        samples,
+        [_Optimum(score=1.0, candidates=[a, b], rows=rows)],
+        eig,
+        evaluation=evaluation,
+        templates=[a, b],
+    )
+    info = evaluation.information(_decay(), samples, [a, b])
+    joint, se = eig.score_se(info, Allocation.whole([a, b]))
+    alone, _ = eig.score_se(info, Allocation.whole([a]))
+    assert out[0].score == pytest.approx(joint, rel=1e-12)
+    assert joint != pytest.approx(alone)
+    assert [r["se"] for r in out[0].rows] == [se, se]
+    assert [r["in_sample"] for r in out[0].rows] == [1.0, 1.0]
+    assert [c.name for c in out[0].candidates] == ["c", "b"]
+    assert set(terms) == {"c"}
+
+
+def test_joint_rescoring_scores_each_optimum_as_a_whole() -> None:
+    samples = pd.DataFrame(
+        {"k": np.random.default_rng(0).lognormal(np.log(K), 0.3, 16)}
+    )
+    a = _template([0.4])
+    b = design.Candidate(
+        name="b", observables=["x"], times=design.Free([3.0], (2.0, 5.0))
+    )
+    d = design.optimise(
+        _decay(),
+        samples,
+        [a, b],
+        criterion=design.Eig(n_outer=16, seed=3),
+        n_starts=3,
+        n_steps=2,
+        seed=0,
+        noise=0.05,
+        joint=True,
+    )
+    assert {"se", "in_sample", "tied"} <= set(d.table.columns)
+    for _, rows in d.table.groupby("optimum"):
+        assert bool((rows["score"] == rows["score"].iloc[0]).all())
+        assert bool((rows["tied"] == rows["tied"].iloc[0]).all())
+        assert bool((rows["in_sample"] == rows["in_sample"].iloc[0]).all())
+    assert not d.table.loc["c", "tied"]
+    assert d.table["optimum"].to_numpy().max() >= 1  # several optima are compared
+    assert d.table.groupby("optimum")["score"].first().is_monotonic_decreasing

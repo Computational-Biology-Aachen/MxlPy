@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
     from mxlpy import fit
     from mxlpy.design._criteria import DesignCriterion
-    from mxlpy.design._select import Design
+    from mxlpy.design._select import Design, PriorInformation
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
     from mxlpy.types import Array, DynamicModel
@@ -85,13 +85,19 @@ def optimise(
     noise: NoiseLike | None = None,
     variance_term: bool = True,
     transform: Transform | None = "log",
+    prior_information: PriorInformation | None = None,
+    ridge: float = 0.0,
+    joint: bool = False,
 ) -> Design:
     """Multistart local optimisation of the design variables (`design.Free` fields).
 
     Every template (a candidate with `design.Free` fields) is optimised on
     its own, with the samples of all its (time, observable) cells once, so
     the cost is fixed by the `Free` sizes and the criterion alone is
-    maximised. Start 0 is the template's `Free` values, the others a Latin
+    maximised. With `joint=True` the templates are one design instead: all
+    their variables are optimised together for the criterion of their
+    combined samples (e.g. complementary sampling times of two
+    experiments). Start 0 is the template's `Free` values, the others a Latin
     hypercube over the bounds (in log10 for log-scaled values, see the module
     docstring; free times are sorted). A random start whose criterion fails
     is redrawn up to 10 times; a step into a failing region (simulation
@@ -119,6 +125,22 @@ def optimise(
     and rank them by that out-of-sample score (one more evaluation per
     optimum, e.g. refits and profiles for `ExpectedShrinkage`).
 
+    Prior information P (+ `ridge` τI) enters every evaluation as in
+    `design.batch` with one model: `DOptimal` then reports
+    ½[log det(F + P) - log det P], the other information criteria use F + P.
+    Criteria on parameter samples (`Eig`, `Pce`, `Expected`, ...) have their
+    prior in the samples and ignore it. Given prior information that is
+    singular (with `ridge=0`) gets batch's vague ridge (1e-6 times the
+    weighted median largest eigenvalue of the information of the prior and
+    all start designs, one τ for every template; warns), reported in
+    `Design.ridge`. Without prior information and ridge nothing is added.
+
+    Joint designs differentiate the criterion of all templates together:
+    the analytic time gradient of D / A-optimality uses dΦ/dF at the total
+    information, every other derivative (also `Pce`'s) is a finite
+    difference, each simulating every template (2 evaluations per
+    variable).
+
     Parameters
     ----------
     model
@@ -130,7 +152,7 @@ def optimise(
         a `fit.Posterior`, for `Expected` / `Eig`)
     candidates
         Candidate(s) with `design.Free` fields; each is optimised
-        independently
+        independently (`joint=False`) or all together (`joint=True`)
     criterion
         Design criterion (larger is better)
     n_starts
@@ -143,6 +165,14 @@ def optimise(
         Maximum iterations per start (`"tnc"`: function evaluations)
     wrt, noise, variance_term, transform
         As in `design.information`
+    prior_information
+        Prior information about `wrt`, as in `design.batch` (a
+        `FisherInformation`, a labelled matrix in the design's units, or
+        priors per name)
+    ridge
+        Ridge τ added to the prior information (τI)
+    joint
+        Optimise all templates as one design (default: each on its own)
 
     Returns
     -------
@@ -157,8 +187,18 @@ def optimise(
         optimised value, `score` being the out-of-sample one; `criterion`
         and `history` are the optimised, in-sample ones), `tied` (the
         score within 2 standard errors of the best one's, paired over the
-        common parameter draws) and, for `Eig` / `Pce`, `saturated` (warns). `history` holds the criterion per (template, start,
-        iteration).
+        common parameter draws) and, for `Eig` / `Pce`, `saturated` (warns).
+        `history` holds the criterion per (template, start, iteration).
+
+        With `joint=True` every distinct optimum k lists one candidate per
+        template (k = 0 with the template names, then `"<name>#<k>"`),
+        ranked by the joint criterion: `best` is the first template's
+        candidate of the best optimum and `allocation` that whole optimum.
+        Table rows (one per candidate) share their optimum's score (and
+        `se`, `tied`, ...), have their own cost and free variables, and an
+        `optimum` column (k); `history`'s template is `"<a>+<b>"`.
+        Templates that differ only by name have mirror optima (their values
+        swapped), which are listed separately.
 
     Examples
     --------
@@ -201,23 +241,36 @@ def optimise(
     templates = _unique(
         [candidates] if isinstance(candidates, Candidate) else candidates
     )
-    rng = np.random.default_rng(seed)
-    optima: list[tuple[float, Candidate, dict[str, Any]]] = []
-    histories: list[pd.DataFrame] = []
     for template in templates:
-        variables = _free_variables(template)
-        if not variables:
+        if not _free_variables(template):
             msg = f"Candidate {template.name!r} has no design.Free variables"
             raise ValueError(msg)
-        blocks = _blocks(template)
-        start = _unit(blocks, _start_values(template))
-        _check_free_parameters(model, parameters, template, start, evaluation)
-        starts = [start, *_multistart([variables], n_starts - 1, rng)]
+        _check_free_parameters(model, parameters, template, evaluation)
+    used_ridge = 0.0
+    if prior_information is not None or ridge != 0:
+        evaluation, used_ridge = _with_prior(
+            model,
+            parameters,
+            templates,
+            criterion,
+            evaluation,
+            prior_information=prior_information,
+            ridge=ridge,
+        )
+    rng = np.random.default_rng(seed)
+    optima: list[_Optimum] = []
+    histories: list[pd.DataFrame] = []
+    for group in [templates] if joint else [[t] for t in templates]:
+        layout = [(t, _blocks(t)) for t in group]
+        label = "+".join(t.name for t in group)
+        start = np.concatenate([_unit(b, _start_values(t)) for t, b in layout])
+        variables = [_free_variables(t) for t in group]
+        starts = [start, *_multistart(variables, n_starts - 1, rng)]
         runs = [
             _local_optimum(
                 model,
                 parameters,
-                [template],
+                group,
                 x0,
                 criterion=criterion,
                 optimiser=optimiser,
@@ -228,27 +281,32 @@ def optimise(
             for k, x0 in enumerate(starts)
         ]
         histories.extend(
-            r.history.assign(template=template.name, start=k)
-            for k, r in enumerate(runs)
+            r.history.assign(template=label, start=k) for k, r in enumerate(runs)
         )
         n_failed = sum(r.failed for r in runs)
         if n_failed == len(runs):
-            msg = (
-                f"No start of candidate {template.name!r} could be evaluated: "
-                f"{runs[0].error}"
-            )
+            kind = "candidates" if len(group) > 1 else "candidate"
+            msg = f"No start of {kind} {label!r} could be evaluated: {runs[0].error}"
             raise ValueError(msg)
-        optima.extend(_distinct_optima(template, blocks, runs, n_failed))
+        optima.extend(_distinct_optima(layout, runs, n_failed))
     terms: dict[str, Any] | None = None
     if (fresh := _reseeded(criterion, rng)) is not None:
         optima, terms = _rescored(
             model, parameters, optima, fresh, evaluation=evaluation, templates=templates
         )
-    optima.sort(key=lambda o: -o[0])
-    candidates = [c for _, c, _ in optima]
-    rows = {c.name: row for _, c, row in optima}
+    optima.sort(key=lambda o: -o.score)
     if terms is not None:
-        _mark_ties(rows, terms, candidates[0].name)
+        # one tie per optimum (keyed by its first candidate), shared by its rows
+        heads = {o.candidates[0].name: o.rows[0] for o in optima}
+        _mark_ties(heads, terms, optima[0].candidates[0].name)
+        for o in optima:
+            for row in o.rows[1:]:
+                row["tied"] = o.rows[0].get("tied", False)
+    rows: dict[str, dict[str, Any]] = {}
+    for k, o in enumerate(optima):
+        for c, row in zip(o.candidates, o.rows, strict=True):
+            rows[c.name] = row | {"optimum": k} if joint else row
+    candidates = [c for o in optima for c in o.candidates]
     table = pd.DataFrame.from_dict(rows, orient="index")
     if terms is not None:
         _warn_saturated(table, criterion)
@@ -260,10 +318,58 @@ def optimise(
         criterion=criterion,
         best=candidates[0],
         candidates=candidates,
-        allocation=Allocation.whole([candidates[0]]),
+        allocation=Allocation.whole(optima[0].candidates),
         table=table,
         history=history,
+        ridge=used_ridge,
     )
+
+
+def _with_prior(
+    model: DynamicModel,
+    parameters: _Parameters,
+    templates: Sequence[Candidate],
+    criterion: DesignCriterion,
+    evaluation: _Evaluation,
+    *,
+    prior_information: PriorInformation | None,
+    ridge: float,
+) -> tuple[_Evaluation, float]:
+    """The evaluation with the prior information (+ ridge) and the ridge used.
+
+    The prior is about `wrt` at the nominal values, so the information of
+    the start designs gives it; given singular prior information with
+    `ridge=0` gets `batch`'s vague ridge from them (warns).
+    """
+    from mxlpy.design._criteria import _prior_matrix  # noqa: PLC0415
+    from mxlpy.design._select import (  # noqa: PLC0415
+        _needs_ridge,
+        _nominal_values,
+        _vague_ridge,
+    )
+
+    starts = [_with_values(t, _start_values(t)) for t in templates]
+    info = evaluation.information(model, parameters, starts)
+    info.prior = _prior_matrix(
+        prior_information,
+        info.wrt,
+        _nominal_values(info),
+        ridge=ridge,
+        log=info.log_parameters,
+    )
+    used = ridge
+    if (
+        prior_information is not None
+        and ridge == 0
+        and "jacobian" in criterion.requires
+        and _needs_ridge(criterion)
+    ):
+        info.prefetch(frozenset({"jacobian"}))
+        if not (pool := [c for c in starts if c.name not in info.failed]):
+            msg = f"No start design could be evaluated: {info.failed}"
+            raise ValueError(msg)
+        used = _vague_ridge(info, Allocation(samples={}, cost=0.0), pool)
+    return replace(evaluation, prior=info.prior), used
 
 
 def _free_variables(candidate: Candidate) -> list[tuple[str, Free]]:
@@ -387,12 +493,19 @@ def _objective(
     grad = np.zeros(len(x))
     if not math.isfinite(value):
         return value, grad
+    total = Allocation.whole(fixed)
     fd: list[int] = []
     offset = 0
     for (_, blocks), c in zip(layout, fixed, strict=True):
         size = sum(b.size for b in blocks)
         span = slice(offset, offset + size)
-        if (g := _analytic_gradient(info, c, criterion, blocks, x[span])) is not None:
+        # Pce of several experiments isn't a sum over them: its analytic
+        # gradient is that of one candidate
+        if (
+            len(fixed) == 1
+            and (g := _analytic_gradient(info, c, criterion, blocks, x[span]))
+            is not None
+        ):
             grad[span] = g
             offset += size
             continue
@@ -402,7 +515,7 @@ def _objective(
             dt = None
             if block.kind == "times" and _analytic_times(criterion):
                 floor = _TIME_FLOOR * (block.free.bounds[1] - block.free.bounds[0])
-                dt = _time_gradient(info, c, criterion, floor=floor)
+                dt = _time_gradient(info, c, criterion, floor=floor, total=total)
             if dt is None:
                 fd.extend(range(span.start, span.stop))
             else:
@@ -461,10 +574,13 @@ def _time_gradient(
     criterion: DesignCriterion,
     *,
     floor: float,
+    total: Allocation | None = None,
 ) -> Array | None:
     """dΦ/dt of a fixed candidate's times for D / A-optimality (None: not available).
 
-    dΦ/dt_k = Σ_o 2 r_ko j_koᵀ G dj_ko/dt_k with G = dΦ/dF, r the replicates
+    dΦ/dt_k = Σ_o 2 r_ko j_koᵀ G dj_ko/dt_k with G = dΦ/dF at the information
+    of `total` (default: the candidate alone; a joint design's other
+    candidates add to F), r the replicates
     of `Allocation.whole` and j the noise-weighted rows (incl. the
     prediction-dependent weights). dj/dt is a central difference of the rows
     on two shifted copies of the grid, t ± h with h = 1e-3 t + `floor` (an
@@ -482,7 +598,7 @@ def _time_gradient(
     n_obs = len(candidate.observables)
     alloc = Allocation.whole([candidate])
     j0 = info._jacobian_array(name, 0, cname)  # noqa: SLF001
-    fim = info._fisher(alloc)  # noqa: SLF001
+    fim = info._fisher(alloc if total is None else total)  # noqa: SLF001
     prior = None if info.prior is None else info.prior.to_numpy()
     g = cast("DOptimal | AOptimal", criterion)._gradient(fim, prior)  # noqa: SLF001
     h, central = _time_steps(times, floor)
@@ -690,6 +806,9 @@ class _Evaluation:
     noise: NoiseLike | None = None
     variance_term: bool = True
     transform: Transform | None = "log"
+    # Prior information (+ ridge) of every evaluation: one object, so caches
+    # keyed by its identity stay valid
+    prior: pd.DataFrame | None = field(default=None, compare=False)
 
     def information(
         self,
@@ -697,7 +816,7 @@ class _Evaluation:
         parameters: _Parameters,
         candidates: Sequence[Candidate],
     ) -> CandidateInformation:
-        return information(
+        info = information(
             model,
             parameters,
             candidates,
@@ -706,6 +825,17 @@ class _Evaluation:
             variance_term=self.variance_term,
             transform=self.transform,
         )
+        info.prior = self.prior
+        return info
+
+
+@dataclass(kw_only=True)
+class _Optimum:
+    """A distinct local optimum: its score, fixed candidates and their table rows."""
+
+    score: float
+    candidates: list[Candidate]
+    rows: list[dict[str, Any]]
 
 
 @dataclass(kw_only=True)
@@ -867,11 +997,12 @@ def _check_free_parameters(
     model: DynamicModel,
     parameters: _Parameters,
     template: Candidate,
-    start: Array,
     evaluation: _Evaluation,
 ) -> None:
     """Raise if a free parameter is one the information is about (`wrt`)."""
-    fixed = _with_values(template, _values(_blocks(template), start))
+    # the scaled box checks the start values first (e.g. min_spacing)
+    start = _values(blocks := _blocks(template), _unit(blocks, _start_values(template)))
+    fixed = _with_values(template, start)
     _require_fixed(fixed)
     wrt = set(evaluation.information(model, parameters, [fixed]).wrt)
     prefix = "parameters."
@@ -904,23 +1035,24 @@ def _reseeded(
 def _rescored(
     model: DynamicModel,
     parameters: _Parameters,
-    optima: list[tuple[float, Candidate, dict[str, Any]]],
+    optima: list[_Optimum],
     criterion: DesignCriterion,
     *,
     evaluation: _Evaluation,
     templates: Sequence[Candidate],
-) -> tuple[list[tuple[float, Candidate, dict[str, Any]]], dict[str, Any]]:
+) -> tuple[list[_Optimum], dict[str, Any]]:
     """The optima scored out of sample (by `criterion`, freshly seeded), renamed per template.
 
     The optimised value of a fixed draw is biased upwards; the score with
     independent draws ranks the optima instead (`score`, `se`), the
     optimised value stays in `in_sample`; `saturated` where the criterion
-    flags it. Optima of one template keep its start times as the key of
-    their common random numbers, so their new scores are paired. Within a
-    template, the best optimum by the new score keeps the template's name.
-    Also returns the per-outer-draw terms by the new names (for `tied`):
-    every optimum shares the outer parameter draws, the outcome noise only
-    within a template.
+    flags it. An optimum is scored as a whole (a joint one: its combined
+    samples). Candidates of one template keep its start times as the key of
+    their common random numbers, so the new scores are paired. Within the
+    optima of the same templates, the best by the new score keeps the
+    template names. Also returns the per-outer-draw terms by the new name
+    of each optimum's first candidate (for `tied`): every optimum shares
+    the outer parameter draws, the outcome noise only within a template.
     """
     outer_terms = getattr(criterion, "_outer_terms", None)
     saturated = getattr(criterion, "_saturated", None)
@@ -929,43 +1061,53 @@ def _rescored(
         for t in templates
         if isinstance(t.times, Free) and (v := t.times.value) is not None
     }
-    scored: list[tuple[float, Candidate, dict[str, Any]]] = []
+    scored: list[_Optimum] = []
     terms: dict[int, Any] = {}
-    for value, candidate, row in optima:
-        fixed = replace(candidate, _crn_times=crn.get(row["template"]))
+    for i, optimum in enumerate(optima):
+        fixed = [
+            replace(c, _crn_times=crn.get(row["template"]))
+            for c, row in zip(optimum.candidates, optimum.rows, strict=True)
+        ]
         extra: dict[str, Any] = {}
         try:
-            info = evaluation.information(model, parameters, [fixed])
-            allocation = Allocation.whole([fixed])
+            info = evaluation.information(model, parameters, fixed)
+            allocation = Allocation.whole(fixed)
             new, se = cast("Any", criterion).score_se(info, allocation)
             if callable(outer_terms):
-                terms[id(candidate)] = outer_terms(info, allocation)
+                terms[i] = outer_terms(info, allocation)
             if callable(saturated):
                 extra["saturated"] = bool(saturated(info, allocation))
         except _SimulationFailedError:
             new, se = -math.inf, math.nan
         new = float(new) if math.isfinite(new) else -math.inf
-        scored.append(
-            (new, candidate, row | {"score": new, "se": se, "in_sample": value} | extra)
-        )
-    out: list[tuple[float, Candidate, dict[str, Any]]] = []
+        rows = [
+            row | {"score": new, "se": se, "in_sample": optimum.score} | extra
+            for row in optimum.rows
+        ]
+        scored.append(_Optimum(score=new, candidates=optimum.candidates, rows=rows))
+    out: list[_Optimum] = []
     named: dict[str, Any] = {}
-    for template in dict.fromkeys(row["template"] for _, _, row in scored):
-        group = sorted(
-            (o for o in scored if o[2]["template"] == template), key=lambda o: -o[0]
+    groups = [tuple(row["template"] for row in o.rows) for o in scored]
+    for group in dict.fromkeys(groups):
+        ranked = sorted(
+            (i for i, g in enumerate(groups) if g == group),
+            key=lambda i: -scored[i].score,
         )
-        for rank, (new, candidate, row) in enumerate(group):
-            name = template if not rank else f"{template}#{rank}"
-            if id(candidate) in terms:
-                named[name] = terms[id(candidate)]
-            out.append((new, replace(candidate, name=name), row))
+        for rank, i in enumerate(ranked):
+            renamed = [
+                replace(c, name=name if not rank else f"{name}#{rank}")
+                for c, name in zip(scored[i].candidates, group, strict=True)
+            ]
+            if i in terms:
+                named[renamed[0].name] = terms[i]
+            out.append(replace(scored[i], candidates=renamed))
     return out, named
 
 
 def _distinct_optima(
-    template: Candidate, blocks: list[_Block], runs: list[_Run], n_failed: int
-) -> list[tuple[float, Candidate, dict[str, Any]]]:
-    """The distinct optima of a template's runs, ranked: (score, candidate, table row)."""
+    layout: list[tuple[Candidate, list[_Block]]], runs: list[_Run], n_failed: int
+) -> list[_Optimum]:
+    """The distinct optima of the runs of a template (or a joint group), ranked."""
     order = sorted(
         (k for k, r in enumerate(runs) if not r.failed), key=lambda k: -runs[k].value
     )
@@ -976,27 +1118,35 @@ def _distinct_optima(
     out = []
     for rank, k in enumerate(kept):
         run = runs[k]
-        values = _values(blocks, run.x)
-        fixed = _with_values(template, values)
-        if rank:
-            fixed = replace(fixed, name=f"{template.name}#{rank}")
-        # the CRN keys of the free times only matter while optimising
-        fixed = replace(fixed, _crn_times=None)
-        row: dict[str, Any] = {
-            "score": run.value,
-            "cost": Allocation.whole([fixed]).cost,
-            "template": template.name,
-            "start": k,
-            "iterations": run.iterations,
-            "converged": run.converged,
-            "failed_starts": n_failed,
-        }
-        i = 0
-        for b in blocks:
-            if b.path == "times":
-                row |= {f"times[{n}]": float(values[i + n]) for n in range(b.size)}
-            else:
-                row[b.path] = float(values[i])
-            i += b.size
-        out.append((run.value, fixed, row))
+        fixed: list[Candidate] = []
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        for template, blocks in layout:
+            size = sum(b.size for b in blocks)
+            values = _values(blocks, run.x[offset : offset + size])
+            offset += size
+            candidate = _with_values(template, values)
+            if rank:
+                candidate = replace(candidate, name=f"{template.name}#{rank}")
+            # the CRN keys of the free times only matter while optimising
+            candidate = replace(candidate, _crn_times=None)
+            row: dict[str, Any] = {
+                "score": run.value,
+                "cost": Allocation.whole([candidate]).cost,
+                "template": template.name,
+                "start": k,
+                "iterations": run.iterations,
+                "converged": run.converged,
+                "failed_starts": n_failed,
+            }
+            i = 0
+            for b in blocks:
+                if b.path == "times":
+                    row |= {f"times[{n}]": float(values[i + n]) for n in range(b.size)}
+                else:
+                    row[b.path] = float(values[i])
+                i += b.size
+            fixed.append(candidate)
+            rows.append(row)
+        out.append(_Optimum(score=run.value, candidates=fixed, rows=rows))
     return out
