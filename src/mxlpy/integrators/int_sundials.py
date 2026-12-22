@@ -58,6 +58,7 @@ from mxlpy.integrators.abstract import (
     TimeCourse,
 )
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.parallel import Cancelled, _check_cancelled
 from mxlpy.types import IntegrationFailure, NoSteadyState, Result
 
 if TYPE_CHECKING:
@@ -218,8 +219,9 @@ class Sundials(AbstractIntegrator):
 
     def _rhs(self, t: float, yv: Any, ydotv: Any, _: Any) -> int:
         try:
+            _check_cancelled()
             N_VGetNumpyArray(ydotv)[:] = self.rhs(t, N_VGetNumpyArray(yv))
-        except Exception as e:  # noqa: BLE001
+        except (Exception, Cancelled) as e:  # noqa: BLE001
             # Python errors escaping the C solver would leave it in an undefined
             # state, so stop it with an unrecoverable flag and report e as the cause
             self._cb_error = e
@@ -238,6 +240,9 @@ class Sundials(AbstractIntegrator):
         return 0
 
     def _failure(self, flag: int) -> Result[Any]:
+        if isinstance(self._cb_error, Cancelled):
+            cancelled, self._cb_error = self._cb_error, None
+            raise cancelled
         err = SundialsError(flag, self._sens_failure(flag) if self._sens else "")
         err.__cause__, self._cb_error = self._cb_error, None
         return Result(err)

@@ -3,20 +3,20 @@ revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and sys_platform == 'linux'",
-    "python_full_version < '3.13' and sys_platform == 'linux'",
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version == '3.13.*' and sys_platform == 'linux'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'linux'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 
@@ -2524,7 +2524,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.9.2" },
     { name = "mike", specifier = ">=2.1.3" },
     { name = "more-itertools", specifier = ">=10.5.0" },
-    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.18.0" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.19.0" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1.2" },
     { name = "optax", marker = "extra == 'jax'", specifier = ">=0.2.5" },
@@ -2581,18 +2581,18 @@ dev = [
 
 [[package]]
 name = "mxlpy-native"
-version = "0.18.0"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "llvmlite" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/20/fb/a4fc8465403b6e91b149237f283c453541836e576d13a5b6af1e2977ce62/mxlpy_native-0.18.0.tar.gz", hash = "sha256:1e36529262ca652ba80899e4ae7a1253ac8cd821b6987830743f8ef7a29ca36a", size = 462988, upload-time = "2026-12-17T17:21:03.238Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2d/32/8a4fb236a43bd718292082634fc0df8dd444c69c4018410778456c5d06c1/mxlpy_native-0.19.0.tar.gz", hash = "sha256:cde5ce74060bd2e884722b22f71c93cf219b428d040c6b0eb990e768fcc1effc", size = 465206, upload-time = "2026-12-22T09:02:39.094Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6d/99/43b8a8e6f3bf86dc1d4b455ce8e0ab2751bc63b425e39f7454f7df6a1f5d/mxlpy_native-0.18.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:91d4e8a60ac122db33fe5a72cd71e2baf8f83dd8e5bf8c1e493d662138b16e08", size = 354993, upload-time = "2026-12-17T17:20:57.276Z" },
-    { url = "https://files.pythonhosted.org/packages/91/73/051d3e658dc0ea49207faf256b371798f0dc5afebf38140d59a34f2f1269/mxlpy_native-0.18.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:59c7189432f805402ad7be23fbc30b312990de38050aaf83d4c86d6e3218423c", size = 1044706, upload-time = "2026-12-17T17:20:58.47Z" },
-    { url = "https://files.pythonhosted.org/packages/24/4f/231a7d97abf531bdf43008bba396dacb671b3b6e34155dbfe1ec2ea522fc/mxlpy_native-0.18.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a74329c0cd519fe823feec6deead6523dcc3899fd7e83093a4037d78d29c86b9", size = 1076024, upload-time = "2026-12-17T17:20:59.969Z" },
-    { url = "https://files.pythonhosted.org/packages/35/8d/87b8f0f528cfb11fe256d64b93c5a25081cd3dee7c533596cde7da265a4a/mxlpy_native-0.18.0-cp312-abi3-win_amd64.whl", hash = "sha256:1a19a98cfe662b9ed53f27b3537b1e8fd160cfc728c307ede1b677d23e4ee79b", size = 251818, upload-time = "2026-12-17T17:21:01.088Z" },
-    { url = "https://files.pythonhosted.org/packages/ea/0e/b90c855d648bad5f4b7f7a6bb6e6d58fcb961fb13171998456ccac8b2015/mxlpy_native-0.18.0-cp312-abi3-win_arm64.whl", hash = "sha256:ebad208caa64ada137eed99d586f9404a550bcd0d0402a6f14fd7b3d0f38b56c", size = 203977, upload-time = "2026-12-17T17:21:02.168Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/e7/85fb3004bcad8096e1c25f48e57527690f7141746528dcc43a4169ef7c1e/mxlpy_native-0.19.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:eff5b44f5ea33424de1ee60656dc14bc1453b74ca591eacffbf2609f044d0cd5", size = 355381, upload-time = "2026-12-22T09:02:33.006Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/01/437845d8b04fdbfc4153fc95aa9a6750a9452968874340a2c23f724e45af/mxlpy_native-0.19.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c32008608537c6017a00d60339b546a69e847851804e1318ddc848eee7525a74", size = 1046689, upload-time = "2026-12-22T09:02:34.342Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/ee/85046ca4ee50586fae5bca022204c5f9f27774a571d6b7d05a5499095128/mxlpy_native-0.19.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a892ebc685903e27b8b1f1de37b3b245f4f032ab2043a02109115e210f0488d3", size = 1077513, upload-time = "2026-12-22T09:02:35.711Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/27/6de76e8d488dd9a599738179895a34c4b6663ad5b686586ba342ed662fd3/mxlpy_native-0.19.0-cp312-abi3-win_amd64.whl", hash = "sha256:702854cdfcfca06f4bdea22904c92fad16af116627245714654a6275dcb3d8dd", size = 251910, upload-time = "2026-12-22T09:02:36.858Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/df/b569b43cc60640c0b970081390e24be2cc604b429ebd055048d7a20ed185/mxlpy_native-0.19.0-cp312-abi3-win_arm64.whl", hash = "sha256:5d75cbae56af5a074b531223c2dc8eb8a3c082a3cdcdc195d91c32f8dfb491f7", size = 204517, upload-time = "2026-12-22T09:02:37.902Z" },
 ]
 
 [[package]]
@@ -4426,16 +4426,16 @@ version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.15' and sys_platform == 'win32'",
-    "python_full_version == '3.14.*' and sys_platform == 'win32'",
     "python_full_version >= '3.15' and sys_platform == 'emscripten'",
-    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version >= '3.15' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'win32'",
+    "python_full_version == '3.14.*' and sys_platform == 'emscripten'",
     "python_full_version == '3.14.*' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'emscripten'",
-    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version == '3.13.*' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'emscripten'",
     "python_full_version < '3.13' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 dependencies = [

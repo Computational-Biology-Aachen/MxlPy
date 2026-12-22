@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from mxlpy.integrators._native.backends import installed, problem
+from mxlpy.integrators._native.interrupt import interruptible
 from mxlpy.integrators._native.lower import (
     NativeLoweringError,
     content_key,
@@ -728,17 +729,19 @@ class Native(AbstractIntegrator):
                 if self.jacobian_method == "analytic"
                 else None
             )
-            idid, values = entry.compiled.solve(
-                y0,
-                _parameters(self.rhs, entry.par_names),
-                t_out,
-                rtol=self.rtol,
-                atol=self.atol,
-                nmax=self.nmax,
-                method=self.method,
-                reuse_jacobian=self.reuse_jacobian,
-                jacobian=0 if jac is None else jac.compiled.address,
-            )
+            pars = _parameters(self.rhs, entry.par_names)
+            with interruptible(self.backend):
+                idid, values = entry.compiled.solve(
+                    y0,
+                    pars,
+                    t_out,
+                    rtol=self.rtol,
+                    atol=self.atol,
+                    nmax=self.nmax,
+                    method=self.method,
+                    reuse_jacobian=self.reuse_jacobian,
+                    jacobian=0 if jac is None else jac.compiled.address,
+                )
         return None if idid <= 0 else (t_out, values)
 
     def integrate(

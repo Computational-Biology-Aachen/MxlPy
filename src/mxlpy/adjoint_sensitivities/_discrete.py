@@ -35,6 +35,8 @@ from mxlpy.integrators._native.compiled import (
     native_options,
     shared,
 )
+from mxlpy.integrators._native.interrupt import interruptible
+from mxlpy.parallel import Cancelled
 from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure
 
@@ -225,6 +227,8 @@ def _compile(
 
 
 class _Llvm:
+    name = "llvm"
+
     def __init__(self) -> None:
         import mxlpy_native  # noqa: PLC0415
 
@@ -301,6 +305,8 @@ class _Wasm:
     every tape: a handle is `generation << 32 | pointer` (wasm32 pointers), and
     one of an older generation is never passed to the new instance.
     """
+
+    name = "wasm"
 
     def __init__(self) -> None:
         from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
@@ -487,7 +493,7 @@ class Tape:
         from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
         out = np.zeros(max(self.shape[0] * self.shape[1], 1))
-        with _LOCK:
+        with _LOCK, interruptible(self._backend.name):
             rc = self._backend.replay(
                 self._handle,
                 np.ascontiguousarray(segment_parameters, dtype=float).ravel(),
@@ -516,7 +522,7 @@ class Tape:
         grad = np.zeros(max(self.n_theta, 1))
         lam0 = np.zeros(max(self.n_y, 1))
         f = self._functions
-        with _LOCK:
+        with _LOCK, interruptible(self._backend.name):
             rc = self._backend.backward(
                 self._handle,
                 (f.adjoint_fn, f.derived_grad),
@@ -587,10 +593,18 @@ def forward(
         float(newton_scale), settings.max_tape_bytes,
     ]  # fmt: skip
     backend = _backend(settings.backend)
+    handle = 0
     with _LOCK:
-        rc, handle = backend.forward(
-            (f.model, f.jacobian.address, f.derived), args, pred
-        )
+        try:
+            with interruptible(settings.backend):
+                rc, handle = backend.forward(
+                    (f.model, f.jacobian.address, f.derived), args, pred
+                )
+        except Cancelled:
+            # The solve finished just before: no `Tape` owns its memory yet
+            if handle:
+                backend.free(handle)
+            raise
     if rc == _TAPE_TOO_LARGE:
         msg = f"the tape would exceed max_tape_bytes={settings.max_tape_bytes:g}"
         raise TapeTooLarge(msg)

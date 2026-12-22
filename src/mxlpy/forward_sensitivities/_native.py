@@ -139,6 +139,7 @@ def time_course(
     solver's failure. Raises `NativeUnsupported` for problems it can't run,
     `TooLarge` if `capped` and Radau would be slower than finite differences.
     """
+    from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
     from mxlpy.integrators.int_native import (  # noqa: PLC0415
         _LOCK,
@@ -186,23 +187,24 @@ def time_course(
                 if native.jacobian_method == "analytic"
                 else None
             )
-            flag, z, stats = augmented.solve_sensitivities(
-                z0,
-                pars,
-                t_out,
-                model=plain.compiled.address,
-                n=n,
-                rtol=float(native.rtol),
-                atol=float(native.atol),
-                nmax=int(native.nmax),
-                adams=method == "CVODE_Adams",
-                ism=_SENS_ISM,
-                jacobian=0 if jac is None else jac.compiled.address,
-            )
+            with interruptible(backend):
+                flag, z, stats = augmented.solve_sensitivities(
+                    z0,
+                    pars,
+                    t_out,
+                    model=plain.compiled.address,
+                    n=n,
+                    rtol=float(native.rtol),
+                    atol=float(native.atol),
+                    nmax=int(native.nmax),
+                    adams=method == "CVODE_Adams",
+                    ism=_SENS_ISM,
+                    jacobian=0 if jac is None else jac.compiled.address,
+                )
         if flag <= 0:
             return SensitivityFailure(flag, stats)
     else:
-        with _LOCK:
+        with _LOCK, interruptible(backend):
             idid, z = augmented.solve(
                 z0,
                 pars,

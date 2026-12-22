@@ -793,9 +793,14 @@ def test_cancelled_token_stops_the_compiled_fit(
 ) -> None:
     spy = _ChunkSpy()
     adapter = _native._adapter
-    monkeypatch.setattr(_native, "_adapter", lambda b: spy.wrap(adapter(b)))
     token = parallel.CancelToken()
-    token.cancel()
+
+    def cancelling_adapter(b: str) -> Any:
+        # Cancelled as the compiled fit starts: earlier stops the solve in _data()
+        token.cancel()
+        return spy.wrap(adapter(b))
+
+    monkeypatch.setattr(_native, "_adapter", cancelling_adapter)
     with token, pytest.raises(parallel.Cancelled):
         _fit(caplog, data=_data())
     _assert_native(caplog, backend)

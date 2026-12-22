@@ -13,7 +13,7 @@ src="${MXLPY_NATIVE_DIR:-$here/../mxlpy-native}"
 command -v emcc >/dev/null || { echo "emcc not found; install and activate emsdk first" >&2; exit 1; }
 cd "$src/c"
 MATH=(exp log sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh pow)
-EXPORTS='"_mxn_abi_version","_mxn_set_model","_mxn_radau","_mxn_lsoda","_mxn_cvode","_mxn_cvode_sens","_mxn_eval_rows","_malloc","_free"'
+EXPORTS='"_mxn_abi_version","_mxn_interrupt_flag","_mxn_set_model","_mxn_radau","_mxn_lsoda","_mxn_cvode","_mxn_cvode_sens","_mxn_eval_rows","_malloc","_free"'
 for f in set_fns set_cancel_fn set_priors init init_tree tree_host chunk failed_experiment nfev residual_norm params predictions jacobian free; do EXPORTS+=",\"_mxn_fit_$f\""; done
 for f in model_add model_set_vjp model_set_derived_dt model_remove model_clear run_tree run_tree_taped tree_backward tape_failed_node tape_bytes tape_cot_len tape_free tree_rows tree_x_len tree_p_len tree_get_rows tree_status tree_checkpoint tree_free; do EXPORTS+=",\"_mxn_$f\""; done
 for f in set_fns vjp; do EXPORTS+=",\"_mxn_adjoint_$f\""; done

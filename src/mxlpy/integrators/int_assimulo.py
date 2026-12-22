@@ -16,9 +16,11 @@ from mxlpy.integrators.abstract import (
     TimeCourse,
 )
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.parallel import Cancelled, _active_token
 from mxlpy.types import NoSteadyState, Result
 
 with contextlib.redirect_stderr(open(os.devnull, "w")):  # noqa: PTH123
+    from assimulo.exception import AssimuloRecoverableError  # type: ignore
     from assimulo.problem import Explicit_Problem  # type: ignore
     from assimulo.solvers import CVode  # type: ignore
     from assimulo.solvers.sundials import CVodeError  # type: ignore
@@ -26,7 +28,7 @@ with contextlib.redirect_stderr(open(os.devnull, "w")):  # noqa: PTH123
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from mxlpy.types import ArrayLike, Rhs
+    from mxlpy.types import Array, ArrayLike, Rhs
 
 
 __all__ = [
@@ -81,7 +83,8 @@ class Assimulo(AbstractIntegrator):
         number of convergence failures (`self.maxncf`), and verbosity level (`self.verbosity`).
 
         """
-        problem = Explicit_Problem(self.rhs, self.y0)
+        self._cancelled = False
+        problem = Explicit_Problem(self._cancellable_rhs, self.y0)
         if self.jacobian is not None:
             problem.jac = self.jacobian
 
@@ -91,6 +94,24 @@ class Assimulo(AbstractIntegrator):
         self.integrator.maxnef = self.maxnef
         self.integrator.maxncf = self.maxncf
         self.integrator.verbosity = self.verbosity
+
+    def _cancellable_rhs(self, t: float, y: Array) -> tuple[float, ...]:
+        """The rhs, failing once the active `CancelToken` is cancelled.
+
+        Assimulo turns errors of the rhs into a `CVodeError`, printing the
+        traceback of all but a recoverable one, so the callers of `simulate`
+        raise `Cancelled` themselves.
+        """
+        if (token := _active_token()) is not None and token.cancelled:
+            self._cancelled = True
+            raise AssimuloRecoverableError
+        return self.rhs(t, y)
+
+    def _raise_if_cancelled(self) -> None:
+        """Raise `Cancelled` if the solve failed because of a cancellation."""
+        if self._cancelled:
+            self._cancelled = False
+            raise Cancelled
 
     def reset(self) -> None:
         """Reset the integrator."""
@@ -130,6 +151,7 @@ class Assimulo(AbstractIntegrator):
                 )
             )
         except CVodeError as e:
+            self._raise_if_cancelled()
             return Result(e)
 
     def integrate_time_course(
@@ -159,6 +181,7 @@ class Assimulo(AbstractIntegrator):
                 )
             )
         except CVodeError as e:
+            self._raise_if_cancelled()
             return Result(e)
 
     def integrate_to_steady_state(
@@ -229,6 +252,7 @@ class Assimulo(AbstractIntegrator):
                     ) is not None:
                         return Result(osc)
         except CVodeError as e:
+            self._raise_if_cancelled()
             return Result(e)
 
         return Result(NoSteadyState())

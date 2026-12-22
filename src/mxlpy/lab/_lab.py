@@ -844,7 +844,7 @@ class FittingLab:
             Event that ends the run before its next step or while waiting
         cancel
             Token whose `cancel` (from another thread) stops the running step
-            at its next fit evaluation and pauses the run; the step runs
+            (also inside a simulation) and pauses the run; the step runs
             again from the start after `unpause`
 
         All steps share one process pool of `config.max_workers` workers,

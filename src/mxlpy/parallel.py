@@ -9,7 +9,7 @@ caching using multiprocessing and pickle.
 Classes:
     Cache: Cache class for storing and retrieving computation results.
     Pool: Process pool reused by every `parallelise` inside its `with` block.
-    CancelToken: Stops parallel work and fits from another thread.
+    CancelToken: Stops parallel work, simulations and fits from another thread.
 
 Functions:
     parallelise: Execute a function in parallel over a collection of inputs.
@@ -214,6 +214,8 @@ _ACTIVE_TOKEN: ContextVar[CancelToken | None] = ContextVar(
     "mxlpy_cancel_token", default=None
 )
 _ACTIVE_POOL: ContextVar[Pool | None] = ContextVar("mxlpy_pool", default=None)
+# Guards the tokens' `_flags`. Reentrant, as a signal handler may call `cancel`.
+_FLAG_LOCK = threading.RLock()
 
 
 class _Ambient:
@@ -248,12 +250,19 @@ class _Ambient:
 
 
 class CancelToken(_Ambient):
-    """Stops parallel work and fits from another thread.
+    """Stops parallel work, simulations and fits from another thread.
 
-    Inside `with token:`, `parallelise` and every evaluation of a fit's
-    objective raise `Cancelled` once `cancel` was called (from any thread).
-    Workers of a running `parallelise` are killed; a reused `Pool` starts
-    new ones when needed.
+    Inside `with token:`, `parallelise`, every simulation and every evaluation
+    of a fit's objective raise `Cancelled` once `cancel` was called (from any
+    thread). Workers of a running `parallelise` are killed; a reused `Pool`
+    starts new ones when needed.
+
+    A running simulation (or sensitivity, adjoint or steady-state solve) stops
+    within about one solver step with `Native`, and at the next evaluation of
+    the model with `Scipy`, `Sundials` and `Assimulo`. `Diffrax` can't be
+    interrupted: a running solve finishes first. `Native` runs one solve at a
+    time per process, so one waiting for another thread's solve only stops
+    once that has finished.
 
     Examples
     --------
@@ -270,6 +279,9 @@ class CancelToken(_Ambient):
         """Token that isn't cancelled yet."""
         super().__init__()
         self._event = threading.Event()
+        # Interrupt flags (ctypes ints) of the compiled solves running under this
+        # token, see `integrators._native.interrupt`
+        self._flags: list[Any] = []
 
     def __reduce__(self) -> tuple[type[CancelToken], tuple[()]]:
         """Pickle as a new token: workers never see a cancellation, they are killed."""
@@ -277,7 +289,10 @@ class CancelToken(_Ambient):
 
     def cancel(self) -> None:
         """Cancel the work running inside `with self:` (thread-safe)."""
-        self._event.set()
+        with _FLAG_LOCK:
+            self._event.set()
+            for flag in self._flags:
+                flag.value = 1
 
     def reset(self) -> None:
         """Allow new work after a cancellation."""

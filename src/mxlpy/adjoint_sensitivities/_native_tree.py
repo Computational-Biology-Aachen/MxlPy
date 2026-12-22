@@ -43,6 +43,7 @@ import numpy as np
 import pandas as pd
 
 from mxlpy.integrators._native.compiled import NativeUnsupported, cached
+from mxlpy.integrators._native.interrupt import interruptible
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -272,26 +273,30 @@ class NativeTree:
                 ],
                 dtype=float,
             )
-            rc = int(
-                call(
-                    "mxn_run_tree_taped",
-                    [
-                        *args,
-                        ("doubles", root_x),
-                        ("doubles", np.concatenate(self._root_p() or [np.zeros(1)])),
-                        ("doubles", self._root_seeds()),
-                        ("doubles", np.array([r.start.offset for r in self.roots])),
-                        ("i", self.settings.solver),
-                        ("d", self.settings.rtol),
-                        ("d", self.settings.atol),
-                        ("i", self.settings.nmax),
-                        ("i", len(self.roots) * len(self.names)),
-                        ("d", self.max_tape_bytes),
-                        ("iout", out_tape),
-                    ],
+            with interruptible(self.backend):
+                rc = int(
+                    call(
+                        "mxn_run_tree_taped",
+                        [
+                            *args,
+                            ("doubles", root_x),
+                            (
+                                "doubles",
+                                np.concatenate(self._root_p() or [np.zeros(1)]),
+                            ),
+                            ("doubles", self._root_seeds()),
+                            ("doubles", np.array([r.start.offset for r in self.roots])),
+                            ("i", self.settings.solver),
+                            ("d", self.settings.rtol),
+                            ("d", self.settings.atol),
+                            ("i", self.settings.nmax),
+                            ("i", len(self.roots) * len(self.names)),
+                            ("d", self.max_tape_bytes),
+                            ("iout", out_tape),
+                        ],
+                    )
                 )
-            )
-            tape.id, tape.handles = int(out_tape[0]), handles
+                tape.id, tape.handles = int(out_tape[0]), handles
             if rc != 0:
                 msg = (
                     f"the C executor refused the taped tree ({nt._STATUS.get(rc, rc)})"  # noqa: SLF001
@@ -512,12 +517,13 @@ class NativeTree:
                     raise _VjpFailed(RuntimeError(str(e))) from e
             assert self._tape is not None  # noqa: S101
             tape = self._tape.id
-            rc = int(
-                call(
-                    "mxn_tree_backward",
-                    [("i", tape), ("doubles", cot), ("out", grad), ("out", lam)],
+            with interruptible(self.backend):
+                rc = int(
+                    call(
+                        "mxn_tree_backward",
+                        [("i", tape), ("doubles", cot), ("out", grad), ("out", lam)],
+                    )
                 )
-            )
             node = int(call("mxn_tape_failed_node", [("i", tape)])) if rc != 0 else -1
         if rc == _OT_UNSUPPORTED:
             msg = "Cotangents of a pure prefix only weight variables"

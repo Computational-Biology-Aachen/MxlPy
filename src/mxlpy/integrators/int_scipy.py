@@ -13,7 +13,11 @@ from mxlpy.integrators.abstract import (
     AbstractIntegrator,
     TimeCourse,
 )
-from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
+from mxlpy.integrators.utils import (
+    OscillationDetector,
+    cancellable,
+    no_oscillation_detection,
+)
 from mxlpy.types import ArrayLike, Event, IntegrationFailure, NoSteadyState, Result
 
 if TYPE_CHECKING:
@@ -599,7 +603,7 @@ class Scipy(AbstractIntegrator):
             import scipy.integrate as spi  # noqa: PLC0415
 
             res = spi.solve_ivp(
-                fun=self.rhs,
+                fun=cancellable(self.rhs),
                 y0=tuple(y_current),
                 t_span=(t_current, seg_end),
                 t_eval=seg_eval,
@@ -729,7 +733,7 @@ class Scipy(AbstractIntegrator):
         import scipy.integrate as spi  # noqa: PLC0415
 
         res = spi.solve_ivp(
-            fun=self.rhs,
+            fun=cancellable(self.rhs),
             y0=self.y0,
             t_span=(time_points[0], time_points[-1]),
             t_eval=time_points,
@@ -815,7 +819,7 @@ class Scipy(AbstractIntegrator):
             import scipy.integrate as spi  # noqa: PLC0415
 
             res = spi.solve_ivp(
-                fun=self.rhs,
+                fun=cancellable(self.rhs),
                 y0=y1,
                 t_span=(t0, t_end),
                 method=self.method,
@@ -907,7 +911,7 @@ class Scipy(AbstractIntegrator):
                 import scipy.integrate as spi  # noqa: PLC0415
 
                 res = spi.solve_ivp(
-                    fun=self.rhs,
+                    fun=cancellable(self.rhs),
                     y0=tuple(y_current),
                     t_span=(t_current, seg_end),
                     events=scipy_events or None,

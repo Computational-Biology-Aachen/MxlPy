@@ -618,21 +618,23 @@ def _adapter(backend: str) -> _LlvmFit | _WasmFit:
 def _run(
     p: _Problem, *, solver: int, rtol: float, atol: float, ss_tol: float, max_nfev: int
 ) -> tuple[int, Array, int]:
+    from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     fit = _adapter(p.backend)
     args = _init_args(p, solver=solver, rtol=rtol, atol=atol, ss_tol=ss_tol)
     with _LOCK:
         fit.set_fns(pointers(p.compiled))
-        # Polled after every evaluation, also those of init: a cancelled token
-        # stops the fit within one evaluation (one ODE solve)
+        # Polled after every evaluation, also those of init. `interruptible`
+        # stops the running ODE solve, which C takes for a failed evaluation
         fit.set_cancel(on=True)
         try:
             # Taken over by the next init: every fit sets them, so none leak
             if (rc := fit.set_priors(_prior_args(p))) != 0:
                 msg = f"the compiled fit couldn't store its priors (code {rc})"
                 raise NativeUnsupported(msg)
-            rc = fit.init(args)
+            with interruptible(p.backend):
+                rc = fit.init(args)
             if rc == _START_FAILED:
                 msg = (
                     "the model can't be simulated at the start values (experiment "
@@ -648,7 +650,8 @@ def _run(
                 # Each chunk restarts lmder (fresh work arrays), so the chunk
                 # size is part of the result: the same on both backends
                 n = min(_MAXFEV_CHUNK, max_nfev - used)
-                info = fit.chunk(n)
+                with interruptible(p.backend):
+                    info = fit.chunk(n)
                 used += n
             pars = fit.params(len(p.pars))
             failed = fit.failed_experiment()
@@ -1184,6 +1187,7 @@ def _run_tree(
     max_nfev: int,
 ) -> tuple[int, Array, str]:
     """The op-tree fit in C: (MINPACK info, θ, the last failed condition)."""
+    from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     adapter = _adapter(fit.backend)
@@ -1220,7 +1224,8 @@ def _run_tree(
             # last before init, which consumes them (also when it fails)
             if fit.hosts:
                 keep = _set_hosts(adapter, fit, host)
-            rc = int(adapter.call("mxn_fit_init_tree", args))
+            with interruptible(fit.backend):
+                rc = int(adapter.call("mxn_fit_init_tree", args))
             if host.interrupt is not None:
                 raise host.interrupt
             if rc == _START_FAILED:
@@ -1236,7 +1241,8 @@ def _run_tree(
             while info == _OUT_OF_EVALUATIONS and used < max_nfev:
                 _check_cancelled()
                 n = min(_MAXFEV_CHUNK, max_nfev - used)
-                info = adapter.chunk(n)
+                with interruptible(fit.backend):
+                    info = adapter.chunk(n)
                 used += n
             if host.interrupt is not None:
                 raise host.interrupt

@@ -227,7 +227,8 @@ class LabConfig:
     timeout
         Seconds the optional analyses of a step may take: the posterior
         predictive simulations of step 5 and each requested 2D profile of
-        step 4; None for no limit
+        step 4; None for no limit. Also stops a simulation that is still
+        running then (except with `Diffrax`)
     seed
         Seed of all random numbers
     parallel
@@ -803,7 +804,7 @@ def parse_pair(label: str) -> tuple[str, str]:
 
 @contextlib.contextmanager
 def time_limit(seconds: float | None) -> Iterator[Callable[[], bool]]:
-    """Stop the fits and parallel work inside after `seconds` with `Cancelled`.
+    """Stop the simulations, fits and parallel work inside after `seconds` with `Cancelled`.
 
     Yields `expired()`, whether the limit (not a cancellation of the
     enclosing `CancelToken`, which still stops the work) raised it::

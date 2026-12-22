@@ -89,7 +89,9 @@ def _settings(integrator: IntegratorType) -> _Settings:
     backend, get = native_options(integrator)
     method = get("method")
     if method not in SOLVERS:
-        msg = f"the compiled adjoint supports the methods {list(SOLVERS)}, not {method!r}"
+        msg = (
+            f"the compiled adjoint supports the methods {list(SOLVERS)}, not {method!r}"
+        )
         raise NativeUnsupported(msg)
     return _Settings(
         backend=backend,
@@ -255,6 +257,7 @@ def vjp(
     w.r.t. `x0`, or the solver's failure. Raises `NativeUnsupported` for
     problems it can't run.
     """
+    from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     settings = _settings(integrator)
@@ -301,7 +304,7 @@ def vjp(
         ("out", pred), ("out", grad), ("out", lam0),
     ]  # fmt: skip
     run = _run_wasm if settings.backend == "wasm" else _run_llvm
-    with _LOCK:
+    with _LOCK, interruptible(settings.backend):
         rc = run(c.pointers, args)
     if rc in _SETUP_ERRORS:
         msg = f"the compiled adjoint couldn't start ({_SETUP_ERRORS[rc]})"

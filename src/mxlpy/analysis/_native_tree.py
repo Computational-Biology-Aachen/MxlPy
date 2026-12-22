@@ -1122,6 +1122,7 @@ def call_tree(
     0). `root_p`: the roots' parameter vectors (default: the checkpoints'
     values by name). Each root starts in its node's model.
     """
+    from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     call = _library(backend)
@@ -1158,26 +1159,27 @@ def call_tree(
         try:
             for i, mo in enumerate(models):
                 handles.append(_register(call, mo, None if sens is None else sens[i]))
-            rc = int(
-                call(
-                    "mxn_run_tree",
-                    [
-                        *_tree_args(wire, handles),
-                        ("doubles", root_x),
-                        ("doubles", flat(root_p)),
-                        ("null", None) if root_sens is None
-                        else ("doubles", flat([s for s, _ in root_sens])),
-                        ("null", None) if root_sens is None
-                        else ("doubles", flat([p for _, p in root_sens])),
-                        ("doubles", np.array([r.offset for r in roots], dtype=float)),
-                        ("i", solver),
-                        ("d", rtol),
-                        ("d", atol),
-                        ("i", nmax),
-                        ("i", w),
-                    ],
-                )
-            )  # fmt: skip
+            with interruptible(backend):
+                rc = int(
+                    call(
+                        "mxn_run_tree",
+                        [
+                            *_tree_args(wire, handles),
+                            ("doubles", root_x),
+                            ("doubles", flat(root_p)),
+                            ("null", None) if root_sens is None
+                            else ("doubles", flat([s for s, _ in root_sens])),
+                            ("null", None) if root_sens is None
+                            else ("doubles", flat([p for _, p in root_sens])),
+                            ("doubles", np.array([r.offset for r in roots], dtype=float)),
+                            ("i", solver),
+                            ("d", rtol),
+                            ("d", atol),
+                            ("i", nmax),
+                            ("i", w),
+                        ],
+                    )
+                )  # fmt: skip
             if rc != 0:
                 msg = f"the C executor refused the tree ({_STATUS.get(rc, rc)})"
                 raise NativeUnsupported(msg)

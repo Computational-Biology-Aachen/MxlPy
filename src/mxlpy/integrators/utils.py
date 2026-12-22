@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
+from mxlpy.parallel import _active_token
 from mxlpy.types import OscillationDetected
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
-    from mxlpy.types import Array
+    from mxlpy.types import Array, Rhs
 
 __all__ = [
     "DetectOscillations",
@@ -23,6 +24,7 @@ __all__ = [
     "RHS_CHECK_STATES",
     "NoOscillationDetection",
     "OscillationDetector",
+    "cancellable",
     "check_states",
     "rhs_disagreement",
 ]
@@ -37,6 +39,22 @@ _MIN_PEAKS_FOR_PERIOD = 2
 # How closely, and at how many states, rhs_disagreement checks generated JAX code
 RHS_CHECK_RTOL = 1e-8
 RHS_CHECK_STATES = 3
+
+
+def cancellable(rhs: Rhs) -> Rhs:
+    """`rhs`, raising `Cancelled` once the active `CancelToken` is cancelled.
+
+    `rhs` itself without an active token. For solvers written in Python or
+    passing on exceptions of the right-hand side.
+    """
+    if (token := _active_token()) is None:
+        return rhs
+
+    def checked(t: float, y: Iterable[float]) -> Any:
+        token.check()
+        return rhs(t, y)
+
+    return checked
 
 
 class OscillationDetector(Protocol):
