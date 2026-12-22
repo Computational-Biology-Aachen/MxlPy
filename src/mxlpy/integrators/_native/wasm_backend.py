@@ -250,8 +250,10 @@ class _Runtime:
 
     def rebuild(self) -> None:
         """Replace the solver instance after a trap, see the class docstring."""
-        self._instantiate()
+        # First: finalizers can run while it instantiates, and must see that
+        # their pointers are gone
         self.generation += 1
+        self._instantiate()
 
     def malloc(self, n_doubles: int) -> int:
         return self.solver["malloc"](self.store, max(n_doubles, 1) * _DOUBLE)
