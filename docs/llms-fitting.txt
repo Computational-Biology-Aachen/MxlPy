@@ -249,6 +249,41 @@ res.plot_traces(); res.plot_marginals()
 
 Strongly correlated parameters mix slowly: if R-hat is high, draw more samples.
 
+### Sequential designs (`fit.smc`, `mxlpy.design`)
+
+`fit.smc` samples the same posterior and also estimates its evidence. `SmcResult.update` adds a new experiment without refitting the old ones, so design → measure → update can be repeated until the budget is spent or one model is clearly preferred:
+
+```python
+from mxlpy import design, fit, select
+
+posts = {
+    name: fit.smc(m, data, prior=priors[name], seed=0).unwrap_or_err()
+    for name, m in models.items()
+}
+prob = select.posterior_probabilities(posts)
+while prob.max() < 0.99:
+    affordable = [
+        c for c in candidates if spent + design.Allocation.whole([c]).cost <= budget
+    ]
+    if not affordable:
+        break
+    d = design.next_experiment(
+        {name: (m, posts[name]) for name, m in models.items()},
+        None,
+        affordable,
+        criterion=design.ModelEig(seed=0),
+        model_weights=prob.to_dict(),
+        select_samples=False,  # Bayesian criteria are slow with sample selection
+    )
+    condition = d.best.to_condition(measure(d.best))  # DataFrame indexed by time
+    posts = {name: p.update(condition).unwrap_or_err() for name, p in posts.items()}
+    prob = select.posterior_probabilities(posts)
+    spent += d.allocation.cost
+```
+
+- `next_experiment(budget=...)` ranks by gain alone; filter by cost as above to rank by gain per cost.
+- `posterior_probabilities` counts all data. If a model was found on the first data, count only the later rounds: `p.predictive.sum()` is the log evidence all `update`s added (`predictive` is empty after `fit.smc`).
+
 ## Fuzzy fitting (`mxlpy.fuzzy`)
 
 Thompson sampling over a discrete grid of parameter values — a Bayesian alternative to gradient optimisation that returns success/fail counts per grid point (a posterior over each parameter).
