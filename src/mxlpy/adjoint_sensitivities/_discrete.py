@@ -180,13 +180,20 @@ def _native_jacobian(
 
 
 def _compile(
-    model: DynamicModel, wrt: list[str], outputs: list[str], backend: str
+    model: DynamicModel,
+    wrt: list[str],
+    outputs: list[str],
+    backend: str,
+    *,
+    with_events: bool = False,
 ) -> _Functions:
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
     from mxlpy.integrators.int_native import _check_jacobian  # noqa: PLC0415
 
     # Looked up on the module, so patching the adjoint's compile reaches it
-    compiled = _native._compile(model, wrt, outputs, backend)  # noqa: SLF001
+    compiled = _native._compile(  # noqa: SLF001
+        model, wrt, outputs, backend, with_events=with_events
+    )
     y0 = initial_values(model)
     if (jacobian := _native_jacobian(model, backend, compiled, y0)) is not None:
         return _Functions(adjoint=compiled, jacobian=jacobian)

@@ -18,10 +18,12 @@ in-force parameter cotangents by name, as `_tree._tree_pullback` carries them.
 
 The per-op Python path (`_tree`) stays the reference and the fallback, for
 trees this module raises `NativeUnsupported` on: no `Native` integrator,
-events, `return_rhs`, models Native can't lower, moving step boundaries
+`return_rhs`, models Native can't lower, moving step boundaries
 whose τ rows aren't constants before the call (`_tau_row`), `initialise`
-below a root, a SET of a parameter an initial assignment reads, and any node failing
-in the taped forward (including a single op's tape over `max_tape_bytes`).
+below a root, a SET of a parameter an initial assignment of a parameter reads, an
+edit below the root of a model with such assignments, and any node failing in
+the taped forward (including a single op's tape over `max_tape_bytes`). It has no
+events: a model with events runs here or not at all (`_tree._native_pullback`).
 
 Each `NativeTree` keeps its own C tape (an id of op_tree_host.c's tape table)
 and model handles until it is dropped or `release`d, so the pullbacks of a
@@ -42,6 +44,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 import pandas as pd
 
+from mxlpy._computed_names import _assigned_parameters
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.compiled import NativeUnsupported, cached, library
 from mxlpy.integrators._native.interrupt import interruptible
 
@@ -65,20 +69,27 @@ _OT_FLAG_TAPE = 1
 _OT_UNSUPPORTED = -103
 
 
+class TapedRunFailed(NativeUnsupported):
+    """The tree ran, but a scenario's simulation (or its tape) failed."""
+
+
 def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
     """Why `roots` can't run their adjoint in the C executor, None if they can.
 
     One `Native` integrator (Radau, LSODA, CVODE BDF / Adams) for every
-    scenario, no events, no `return_rhs`, models Native lowers without arrays
+    scenario, no `return_rhs`, no steady state with delayed events, models Native lowers without arrays
     or data in every structure. Moving step boundaries are op_tau rows
     (`_tau_row`).
     """
     from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+    from mxlpy.analysis._ops import ToSteadyState  # noqa: PLC0415
 
     settings = set()
+    steady = False
     stack = list(roots)
     while stack:
         n = stack.pop()
+        steady |= any(isinstance(op, ToSteadyState) for op in n.ops)
         try:
             settings.add(nt.solver_settings(executor.integrator(n.scenario)))
         except NativeUnsupported as e:
@@ -91,8 +102,8 @@ def adjoint_eligible(executor: Executor, roots: list[TreeNode]) -> str | None:
     for root in roots:
         for structure in sorted(nt._tree_structures(root)):  # noqa: SLF001
             m = executor.model_for(structure)
-            if getattr(m, "_events", None):
-                return "the model has events"
+            if steady and any(ev.is_delayed for ev in model_events(m).values()):
+                return "a steady state with delayed events"
             try:
                 nt.lowered(m)
             except NativeUnsupported as e:
@@ -162,6 +173,11 @@ class _Root:
     start: Checkpoint
     lead: list[OpRecord]
     model: int
+    # the parameters with P seeds. With events only those whose cotangents reach
+    # wrt: events whose times depend on others would be tied for nothing
+    needed: set[str]
+    # d (parameters set by initial assignments) / d (the needed ones they read)
+    assigned: pd.DataFrame
 
 
 @dataclass(eq=False)
@@ -217,7 +233,8 @@ class NativeTree:
             par_names = self.models[r.model].low.par_names
             seed = np.zeros((n_wrt, len(par_names)))
             for j, k in enumerate(par_names):
-                seed[b * len(self.names) + index[k], j] = 1.0
+                if k in r.needed:
+                    seed[b * len(self.names) + index[k], j] = 1.0
             out.append(seed.ravel())
         return np.concatenate(out) if out else np.zeros(1)
 
@@ -317,7 +334,7 @@ class NativeTree:
             codes = {int(rows.status[i.k]) for i in self.lowering.nodes} - {_OT_OK}
             why = ", ".join(str(nt._STATUS.get(c, c)) for c in sorted(codes))  # noqa: SLF001
             msg = f"the taped forward failed in {bad} ({why})"
-            raise NativeUnsupported(msg)
+            raise TapedRunFailed(msg)
         return rows
 
     # Rows -> values, cotangents ##############################################
@@ -350,6 +367,15 @@ class NativeTree:
 
         assert self.rows is not None  # noqa: S101
         mo = self.models[int(self.rows.model[run[0]])]
+        # an event may change a parameter between two rows: one run per values
+        runs: list[list[int]] = [[run[0]]]
+        for r in run[1:]:
+            if np.array_equal(self.rows.p[runs[-1][-1]], self.rows.p[r]):
+                runs[-1].append(r)
+            else:
+                runs.append([r])
+        if len(runs) > 1:
+            return pd.concat([self._frame(part) for part in runs])
         x = pd.DataFrame(
             np.array([self.rows.x[r] for r in run]),
             index=pd.Index(self.rows.t_local[run], dtype=float),
@@ -533,9 +559,15 @@ class NativeTree:
         at = 0
         for b, r in enumerate(self.roots):
             var_names = self.models[r.model].var_names
+            theta = pd.Series(grad[b * n_names : (b + 1) * n_names], index=self.names)
+            # a variable an edit further down clamps: not its initial value
+            theta = theta.drop([k for k in var_names if k in theta.index])
+            if len(r.assigned):
+                through = r.assigned.T @ theta[r.assigned.index]
+                theta = theta.drop(r.assigned.index).add(through, fill_value=0.0)
             carry = OpVjp(
                 pd.Series(lam[at : at + len(var_names)], index=var_names, dtype=float),
-                pd.Series(grad[b * n_names : (b + 1) * n_names], index=self.names),
+                theta,
             )
             at += len(var_names)
             stack: list[pd.Series] = []
@@ -558,7 +590,9 @@ def _adjoint_functions(mo: _Model, derived: list[str], backend: str) -> Any:
     return cached(
         mo.m,
         ("op_tree_adjoint", backend, tuple(derived)),
-        lambda: _discrete._compile(mo.m, list(mo.low.par_names), derived, backend),  # noqa: SLF001
+        lambda: _discrete._compile(  # noqa: SLF001
+            mo.m, list(mo.low.par_names), derived, backend, with_events=True
+        ),
     )
 
 
@@ -579,6 +613,39 @@ def _derived_dt(mo: _Model, derived: list[str], backend: str) -> Any | None:
     if not derived:
         return None
     return cached(mo.m, ("op_tree_derived_dt", backend, tuple(derived)), build)
+
+
+def _needed(
+    m: DynamicModel, wrt: list[str], lead: list[OpRecord], displacement: float
+) -> tuple[set[str], pd.DataFrame]:
+    """The parameters reaching wrt and `_Root.assigned`, `m` being synced to a root's start.
+
+    A parameter reaches wrt directly, through the expression a leading op
+    sets it to (a constant cuts it off), or through an initial assignment.
+    """
+    from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
+    from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
+
+    free = set(m.get_parameter_values())
+    needed = set(wrt) & free
+    for record in lead:
+        if not isinstance(record.op, SetValues):
+            continue
+        for name, (dp, dx) in record.jacobian.items():
+            if dp or dx:
+                needed.add(name)
+            else:
+                needed.discard(name)
+    assigned = _assigned_parameters(m)
+    sources = sorted(needed & free)
+    if not assigned or not sources:
+        return needed, pd.DataFrame(index=pd.Index([]), dtype=float)
+    names, chain, _ = _chain_factors(
+        m, sources, y0_from_model=False, displacement=displacement
+    )
+    rows = pd.DataFrame(chain, index=names, columns=sources).loc[assigned]
+    rows = rows[(rows != 0).any(axis=1)]
+    return needed | set(rows.index), rows
 
 
 def native_tree(
@@ -607,7 +674,9 @@ def native_tree(
         NoDerivatives,
         SetValues,
     )
+    from mxlpy.integrators._native.events import event_gradients  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+    from mxlpy.symbolic.jacobian import all_parameter_values  # noqa: PLC0415
 
     from . import _discrete  # noqa: PLC0415
 
@@ -621,10 +690,14 @@ def native_tree(
     if (why := adjoint_eligible(executor, roots)) is not None:
         raise NativeUnsupported(why)
     settings = nt.solver_settings(integrator)
-    table = nt._Table(executor, settings.backend)  # noqa: SLF001
+    table = nt._Table(executor, settings.backend, with_events=True)  # noqa: SLF001
     for root in roots:
         for structure in sorted(nt._tree_structures(root)):  # noqa: SLF001
             table.get(structure)
+    for mo in table.models:
+        if mo.events is not None:
+            event_gradients(mo.m, settings.backend, mo.events)
+    has_events = any(mo.events is not None for mo in table.models)
     names = sorted({k for mo in table.models for k in mo.low.par_names})
     index = {k: i for i, k in enumerate(names)}
     recorder = AdjointRecorder(
@@ -646,7 +719,8 @@ def native_tree(
         rows = [np.zeros(n_wrt) for _ in added_x]
         for k in added_p:
             row = np.zeros(n_wrt)
-            row[block[0] * len(names) + index[k]] = 1.0
+            if k in needed[-1]:
+                row[block[0] * len(names) + index[k]] = 1.0
             rows.append(row)
         return rows
 
@@ -661,6 +735,7 @@ def native_tree(
         switch_rows=switch_rows,
     )
     starts: list[_Root] = []
+    needed: list[set[str]] = []
     reported_k: dict[int, str] = {}
     # parameters set on the path to each node (its own ops included)
     set_on_path: dict[int, set[str]] = {}
@@ -698,7 +773,8 @@ def native_tree(
         )
         row = np.zeros(n_wrt)
         for k, g in dp.items():
-            row[info.root * len(names) + index[k]] += g
+            if k in root.needed:
+                row[info.root * len(names) + index[k]] += g
         return row
 
     restore = dict(model.get_parameter_values())
@@ -727,12 +803,32 @@ def native_tree(
                 ops.pop(0)
             k = table.get(cp.structure)
             mo = table.models[k]
+            m = executor.model_for(cp.structure)
+            if _assigned_parameters(m):
+                if len(nt._tree_structures(replace(root, ops=ops))) > 1:  # noqa: SLF001
+                    msg = "an edit below the root of a model with parameters set by initial assignments"
+                    raise NativeUnsupported(msg)
+                # their values follow the parameters in force; a checkpoint has
+                # none, or stale ones
+                executor._sync(m, cp.parameters)  # noqa: SLF001
+                values = all_parameter_values(m)
+                cp = replace(
+                    cp,
+                    parameters={
+                        **cp.parameters,
+                        **{p: float(values[p]) for p in _assigned_parameters(m)},
+                    },
+                )
             if set(cp.variables) != set(mo.var_names) or not set(
                 mo.low.par_names
             ) <= set(cp.parameters):
                 msg = "the checkpoint and the compiled model have other names"
                 raise NativeUnsupported(msg)
-            starts.append(_Root(cp, lead, k))
+            reach, assigned = _needed(m, list(wrt), lead, displacement)
+            if not has_events:
+                reach = set(names)
+            needed.append(reach)
+            starts.append(_Root(cp, lead, k, reach, assigned))
             add(root, ops, -1, k)
         lowering.fill_tau(tau_row, n_wrt)
     except KeyError as e:

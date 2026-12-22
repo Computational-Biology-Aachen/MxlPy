@@ -2524,7 +2524,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.9.2" },
     { name = "mike", specifier = ">=2.1.3" },
     { name = "more-itertools", specifier = ">=10.5.0" },
-    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.19.0" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.21.0" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1.2" },
     { name = "optax", marker = "extra == 'jax'", specifier = ">=0.2.5" },
@@ -2581,18 +2581,18 @@ dev = [
 
 [[package]]
 name = "mxlpy-native"
-version = "0.19.0"
+version = "0.21.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "llvmlite" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2d/32/8a4fb236a43bd718292082634fc0df8dd444c69c4018410778456c5d06c1/mxlpy_native-0.19.0.tar.gz", hash = "sha256:cde5ce74060bd2e884722b22f71c93cf219b428d040c6b0eb990e768fcc1effc", size = 465206, upload-time = "2026-12-22T09:02:39.094Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6e/6b/897e1b01c04d80f13dd01a0618d48646a5e6ef114805e75b4d877a854e10/mxlpy_native-0.21.0.tar.gz", hash = "sha256:bb25c56f275ceca38ad5be3f731223e5145d6f243395687e60ff24b7b6ca2d10", size = 502959, upload-time = "2026-12-22T14:20:46.348Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/e7/85fb3004bcad8096e1c25f48e57527690f7141746528dcc43a4169ef7c1e/mxlpy_native-0.19.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:eff5b44f5ea33424de1ee60656dc14bc1453b74ca591eacffbf2609f044d0cd5", size = 355381, upload-time = "2026-12-22T09:02:33.006Z" },
-    { url = "https://files.pythonhosted.org/packages/3d/01/437845d8b04fdbfc4153fc95aa9a6750a9452968874340a2c23f724e45af/mxlpy_native-0.19.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:c32008608537c6017a00d60339b546a69e847851804e1318ddc848eee7525a74", size = 1046689, upload-time = "2026-12-22T09:02:34.342Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/ee/85046ca4ee50586fae5bca022204c5f9f27774a571d6b7d05a5499095128/mxlpy_native-0.19.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a892ebc685903e27b8b1f1de37b3b245f4f032ab2043a02109115e210f0488d3", size = 1077513, upload-time = "2026-12-22T09:02:35.711Z" },
-    { url = "https://files.pythonhosted.org/packages/a0/27/6de76e8d488dd9a599738179895a34c4b6663ad5b686586ba342ed662fd3/mxlpy_native-0.19.0-cp312-abi3-win_amd64.whl", hash = "sha256:702854cdfcfca06f4bdea22904c92fad16af116627245714654a6275dcb3d8dd", size = 251910, upload-time = "2026-12-22T09:02:36.858Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/df/b569b43cc60640c0b970081390e24be2cc604b429ebd055048d7a20ed185/mxlpy_native-0.19.0-cp312-abi3-win_arm64.whl", hash = "sha256:5d75cbae56af5a074b531223c2dc8eb8a3c082a3cdcdc195d91c32f8dfb491f7", size = 204517, upload-time = "2026-12-22T09:02:37.902Z" },
+    { url = "https://files.pythonhosted.org/packages/37/75/5a86fdd214efea0de000c6c3aa211ce00018ceb81be9f53646412dc28e12/mxlpy_native-0.21.0-cp312-abi3-macosx_12_0_arm64.whl", hash = "sha256:d62a830790ba7f35ea6f80746a3a22cba7ebb4667bb76948bbd93f9ca4f0f80b", size = 392457, upload-time = "2026-12-22T14:20:38.781Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/27/bba1113caa816477c6322d79c7b8f0da25aa5bba50d0545250b74859e3ca/mxlpy_native-0.21.0-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:b64cee187fe39d1e4971b9152cc82125e856401857a99910a5977a06910ca8d6", size = 1163637, upload-time = "2026-12-22T14:20:40.578Z" },
+    { url = "https://files.pythonhosted.org/packages/51/0f/fb543d53b0486a5aa71a8a20484d3c301575b0dad3d72d43c1dd9a22e645/mxlpy_native-0.21.0-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:087a99a57512ae9309563996911fdd1a3269e637fa6c11878b4ecaed4aa23f93", size = 1203676, upload-time = "2026-12-22T14:20:42.137Z" },
+    { url = "https://files.pythonhosted.org/packages/75/bc/3963def599542210ff24596bcfea1764e8aabde0a9035e57b4b70fdeb162/mxlpy_native-0.21.0-cp312-abi3-win_amd64.whl", hash = "sha256:c3893842786fbeec4769d128fb4da09d972768bc5ffce621572ea2f94cd6ae84", size = 291595, upload-time = "2026-12-22T14:20:43.906Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/e4/b75f6376bba630b2713233a5dfc013b1b6547e7c39920524c279ec36b3d5/mxlpy_native-0.21.0-cp312-abi3-win_arm64.whl", hash = "sha256:fe4471f56e3ee167a79329035e9f63528e1946c8a71fe74eb7607a39c74cff23", size = 237470, upload-time = "2026-12-22T14:20:45.086Z" },
 ]
 
 [[package]]

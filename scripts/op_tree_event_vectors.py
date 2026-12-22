@@ -11,12 +11,20 @@ An event of `definition.events` is the lowered form a host compiles: `trigger` (
 decides), `roots` (`kind`: `state`, `time` = affine in time, `step`), `condition` (boolean),
 `direction`, `once`, `initial`, `persistent`, `values_at`, `priority` / `delay` (an
 expression or null) and `assign`. `expected.codes` names the failure of a node.
+
+A vector with `wrt` (parameters, and variables for their initial values) has sensitivities:
+every parameter is a direction, `S` / `P` of a row are d(variable) / d(parameter in force) by
+name, and an integrate op's `tau` is as in the other vectors.
 """
 
 from __future__ import annotations
 
+import cmath
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ALL_SOLVERS = [0, 1, 2, 3, 4, 5]
 
@@ -796,6 +804,385 @@ def _failure(  # noqa: PLR0917
     )
 
 
+H = 1e-30  # complex step
+
+Theta = dict[str, complex]
+# values at t: variables and the parameters events assign
+State = tuple[dict[str, complex], dict[str, complex]]
+
+
+def _forward(  # noqa: PLR0917
+    name: str,
+    description: str,
+    variables: dict[str, tuple[str, float]],
+    parameters: dict[str, float],
+    events: list[dict[str, Any]],
+    ops: list[dict[str, Any]],
+    times: list[float],
+    solution: Callable[[float, Theta], State],
+    *,
+    wrt: list[str] | None = None,
+    link: list[list[float]] | None = None,
+    code: str | None = None,
+    solvers: list[int] | None = None,
+) -> dict[str, Any]:
+    """`solution(t, theta)`: the closed form, analytic in theta (the variables' are initial values)."""
+    names = [*parameters, *variables] if wrt is None else wrt
+    at: Theta = {k: complex(v) for k, v in parameters.items()} | {
+        k: complex(x0) for k, (_, x0) in variables.items()
+    }
+    rows: list[Row] = []
+    derivatives = []
+    for t in times:
+        x, p = solution(t, at)
+        rows.append(
+            (t, {k: v.real for k, v in x.items()}, {k: v.real for k, v in p.items()})
+        )
+        d_x, d_p = {}, {}
+        for q in names:
+            x, p = solution(t, at | {q: at[q] + H * 1j})
+            d_x[q] = {k: complex(v).imag / H for k, v in x.items()}
+            d_p[q] = {k: complex(v).imag / H for k, v in p.items()}
+        derivatives.append((d_x, d_p))
+    v = _vector(
+        name,
+        description,
+        variables,
+        parameters,
+        events,
+        ops,
+        rows,
+        code=code,
+        solvers=solvers,
+        atol=1e-7,
+    )
+    v["wrt"] = names
+    if link:
+        v["definition"]["link"] = link
+    for row, (d_x, d_p) in zip(v["expected"]["rows"], derivatives, strict=True):
+        row["S"], row["P"] = d_x, d_p
+    return v
+
+
+def _moving(op: dict[str, Any], **tau: dict[str, float]) -> dict[str, Any]:
+    return op | {"tau": {"start": {}, "end": {}, "offset": {}} | tau}
+
+
+def _forward_dose() -> dict[str, Any]:
+    def solution(t: float, q: Theta) -> State:
+        x = q["x"] * cmath.exp(-q["k"] * t)
+        if t >= 1.5:  # noqa: PLR2004
+            x += q["dose"] * cmath.exp(-q["k"] * (t - q["t_dose"]))
+        return {"x": x}, {}
+
+    grid = [1.0, 1.5, 2.0, 4.0]
+    return _forward(
+        "event_forward_dose",
+        "A dose at a fitted time. The row on it is the derivative from the right.",
+        {"x": ("-k * x", 2.0)},
+        {"k": 0.5, "dose": 3.0, "t_dose": 1.5},
+        [_event("time - t_dose", {"x": "x + dose"}, kind="time")],
+        [RESTART, _run(4.0, grid), EMIT],
+        grid,
+        solution,
+    )
+
+
+def _forward_threshold() -> dict[str, Any]:
+    def solution(t: float, q: Theta) -> State:
+        x0, last = q["x"], 0j
+        while True:
+            hit = last + cmath.log(x0 / q["th"]) / q["k"]
+            if hit.real > t:
+                return {"x": x0 * cmath.exp(-q["k"] * (t - last))}, {}
+            x0, last = q["reset"], hit
+
+    grid = [1.0, 1.5, 2.7, 5.0]
+    return _forward(
+        "event_forward_threshold",
+        "Decay reset whenever it falls to a fitted threshold: every event moves the next.",
+        {"x": ("-k * x", 3.0)},
+        {"k": 1.0, "reset": 2.0, "th": 0.5},
+        [_event("x - th", {"x": "reset"}, direction="falling")],
+        [RESTART, _run(5.0, grid), EMIT],
+        grid,
+        solution,
+    )
+
+
+def _forward_parameter() -> dict[str, Any]:
+    # x = a t up to th; then a = b x + time
+    def solution(t: float, q: Theta) -> State:
+        at = (q["th"] - q["x"]) / q["a"]
+        if t < at.real:
+            return {"x": q["x"] + q["a"] * t}, {"a": q["a"]}
+        a = q["b"] * q["th"] + at
+        return {"x": q["th"] + a * (t - at)}, {"a": a}
+
+    grid = [0.5, 1.5, 3.0]
+    return _forward(
+        "event_forward_parameter",
+        "An event sets a fitted parameter from the state and the time: its row changes, the"
+        " fitted value only counts before.",
+        {"x": ("a", 0.5)},
+        {"a": 2.0, "b": 1.5, "th": 2.5},
+        [_event("x - th", {"a": "b * x + time"}, once=True)],
+        [RESTART, _run(3.0, grid), EMIT],
+        grid,
+        solution,
+    )
+
+
+def _forward_delay(values_at: str) -> dict[str, Any]:
+    # x = a t triggers at x = th; y = c x + time (y' = r), after d x + 0.1 time
+    def solution(t: float, q: Theta) -> State:
+        trigger = q["th"] / q["a"]
+        done = trigger + q["d"] * q["th"] + 0.1 * trigger
+        x = q["a"] * t
+        if t < done.real:
+            return {"x": x, "y": q["y"] + q["r"] * t}, {}
+        s = trigger if values_at == "trigger" else done
+        return {"x": x, "y": q["c"] * q["a"] * s + s + q["r"] * (t - done)}, {}
+
+    grid = [0.5, 1.2, 2.0, 3.0]
+    return _forward(
+        f"event_forward_delay_{values_at}",
+        f"A fitted delay that reads the state and time; the value is that of the {values_at}.",
+        {"x": ("a", 0.0), "y": ("r", 1.0)},
+        {"a": 2.0, "r": 0.5, "th": 2.0, "d": 0.4, "c": 1.5},
+        [
+            _event(
+                "x - th",
+                {"y": "c * x + time"},
+                delay="d * x + 0.1 * time",
+                values_at=values_at,
+            )
+        ],
+        [RESTART, _run(3.0, grid), EMIT],
+        grid,
+        solution,
+        wrt=["a", "r", "th", "d", "c", "y"],
+    )
+
+
+def _forward_chain() -> dict[str, Any]:
+    # at the fitted time x = 2 b sets off y = x + z, z = r t
+    def solution(t: float, q: Theta) -> State:
+        z = q["r"] * t
+        if t < 1:
+            return {"x": q["x"], "y": q["y"], "z": z}, {}
+        x = 2 * q["b"]
+        return {"x": x, "y": x + q["r"] * q["at"], "z": z}, {}
+
+    grid = [0.5, 2.0]
+    return _forward(
+        "event_forward_chain",
+        "An event set off by another one happens when that one does.",
+        {"x": ("0", 0.0), "y": ("0", 0.0), "z": ("r", 0.0)},
+        {"at": 1.0, "b": 3.0, "r": 0.7},
+        [
+            _event("x - 1", {"y": "x + z"}, values_at="execution"),
+            _event("time - at", {"x": "2 * b"}, kind="time"),
+        ],
+        [RESTART, _run(2.0, grid), EMIT],
+        grid,
+        solution,
+        wrt=["at", "b", "r", "x"],
+    )
+
+
+def _forward_tie() -> dict[str, Any]:
+    # y' = x; x + d1 at t1 and y + d2 at t2, both 1
+    def solution(t: float, q: Theta) -> State:
+        k = q["k"]
+        x = q["x"] * cmath.exp(-k * t)
+        y = q["y"] + q["x"] / k * (1 - cmath.exp(-k * t))
+        if t >= 1:
+            e = cmath.exp(-k * (t - q["t1"]))
+            x += q["d1"] * e
+            y += q["d2"] + q["d1"] / k * (1 - e)
+        return {"x": x, "y": y}, {}
+
+    grid = [0.5, 1.5, 3.0]
+    return _forward(
+        "event_forward_independent_tie",
+        "Two doses at equal fitted times into different variables: each moves with its own.",
+        {"x": ("-k * x", 1.0), "y": ("x", 0.0)},
+        {"k": 0.8, "t1": 1.0, "t2": 1.0, "d1": 2.0, "d2": 5.0},
+        [
+            _event("time - t1", {"x": "x + d1"}, kind="time"),
+            _event("time - t2", {"y": "y + d2"}, kind="time"),
+        ],
+        [RESTART, _run(3.0, grid), EMIT],
+        grid,
+        solution,
+    )
+
+
+def _forward_end() -> dict[str, Any]:
+    def solution(t: float, q: Theta) -> State:
+        def first(t: complex) -> complex:
+            x = q["x"] * cmath.exp(-q["k"] * t)
+            if t.real >= 1:
+                x += q["dose"] * cmath.exp(-q["k"] * (t - q["at"]))
+            return x
+
+        if t <= 2:  # noqa: PLR2004
+            return {"x": first(t)}, {}
+        return {"x": first(q["end"]) * cmath.exp(-3.0 * (t - q["end"]))}, {}
+
+    return _forward(
+        "event_forward_moving_end",
+        "A dose, then a step whose fitted end changes the rate.",
+        {"x": ("-k * x", 2.0)},
+        {"k": 0.5, "dose": 3.0, "at": 1.0, "end": 2.0},
+        [_event("time - at", {"x": "x + dose"}, kind="time")],
+        [
+            RESTART,
+            _moving(_run(2.0, [0.5, 1.5]), end={"end": 1.0}),
+            _set(params={"k": 3.0}),
+            _moving(_run(3.0, [2.5, 3.0]), start={"end": 1.0}),
+            EMIT,
+        ],
+        [0.5, 1.5, 2.5, 3.0],
+        solution,
+    )
+
+
+def _forward_start() -> dict[str, Any]:
+    # x = a t; at the fitted end th falls below x: y = x, y' = -y
+    def solution(t: float, q: Theta) -> State:
+        x = q["a"] * t
+        if t <= 1:
+            return {"x": x, "y": q["y"] * cmath.exp(-t)}, {}
+        return {"x": x, "y": q["a"] * q["end"] * cmath.exp(-(t - q["end"]))}, {}
+
+    return _forward(
+        "event_forward_moving_start",
+        "An event the next step's values fire moves with the step's fitted start.",
+        {"x": ("a", 0.0), "y": ("-y", 0.5)},
+        {"a": 2.0, "th": 9.0, "end": 1.0},
+        [_event("x - th", {"y": "x"})],
+        [
+            RESTART,
+            _moving(_run(1.0, [0.5]), end={"end": 1.0}),
+            _set(params={"th": 1.0}),
+            _moving(_run(3.0, [1.5, 3.0]), start={"end": 1.0}),
+            EMIT,
+        ],
+        [0.5, 1.5, 3.0],
+        solution,
+        wrt=["a", "th", "end", "y"],
+    )
+
+
+def _forward_steady(name: str, criterion: str, sens: str) -> dict[str, Any]:
+    # x <-> y; a dose adds to the total on the way
+    def solution(t: float, q: Theta) -> State:  # noqa: ARG001
+        total = q["x"] + q["y"] + q["dose"]
+        kf, kr = 2 * q["kr"], q["kr"]
+        return {
+            "x": total * kr / (kf + kr),
+            "y": total * kf / (kf + kr),
+        }, {"kf": kf}
+
+    op = STEADY | {"criterion": criterion, "sens": sens, "t_max": 1000.0}
+    return _forward(
+        name,
+        "An event on the way to a steady state changes the conserved total and a parameter.",
+        {"x": ("kr * y - kf * x", 3.0), "y": ("kf * x - kr * y", 0.5)},
+        {"kf": 1.0, "kr": 0.5, "dose": 2.0, "th": 2.0},
+        [
+            _event(
+                "x - th",
+                {"x": "x + dose", "kf": "2 * kr"},
+                direction="falling",
+                once=True,
+            )
+        ],
+        [RESTART, op, EMIT],
+        [0.0],
+        solution,
+        link=[[1.0, 1.0]],
+    )
+
+
+def _forward_settled(name: str, sens: str) -> dict[str, Any]:
+    # starts at its steady state: x doesn't move, but S has to get there; the event never fires
+    def solution(t: float, q: Theta) -> State:  # noqa: ARG001
+        return {"x": q["a"]}, {}
+
+    return _forward(
+        name,
+        "The states start steady, their sensitivities don't; the event never fires.",
+        {"x": ("k * (a - x)", 2.0)},
+        {"k": 1.0, "a": 2.0, "th": 5.0},
+        [_event("x - th", {"x": "0"})],
+        [RESTART, STEADY | {"criterion": "rhs", "sens": sens, "t_max": 1e4}, EMIT],
+        [0.0],
+        solution,
+    )
+
+
+def _forward_stopped_slow() -> dict[str, Any]:
+    # as _forward_stopped, with a slow z that starts steady: its S settles long after the states
+    def solution(t: float, q: Theta) -> State:  # noqa: ARG001
+        x = {"a": q["th"], "b": q["a"] + q["b"] - q["th"], "z": q["c"]}
+        return x, {"k": 0.0 * q["k"]}
+
+    return _forward(
+        "event_forward_steady_continuum_slow",
+        "A continuum of steady states whose states settle before their sensitivities.",
+        {"a": ("-k * a", 2.0), "b": ("k * a", 0.5), "z": ("0.1 * (c - z)", 1.5)},
+        {"k": 1.0, "th": 0.7, "c": 1.5},
+        [_event("a - th", {"k": "0"}, direction="falling")],
+        [RESTART, STEADY | {"criterion": "rhs", "t_max": 1e4}, EMIT],
+        [0.0],
+        solution,
+        link=[[1.0, 1.0, 0.0]],
+    )
+
+
+def _forward_stopped() -> dict[str, Any]:
+    # a -> b until a falls to th: every (a, b) is steady then
+    def solution(t: float, q: Theta) -> State:  # noqa: ARG001
+        return {"a": q["th"], "b": q["a"] + q["b"] - q["th"]}, {"k": 0.0 * q["k"]}
+
+    return _forward(
+        "event_forward_steady_continuum",
+        "The event switches the reaction off: a continuum of steady states, [J; L] singular.",
+        {"a": ("-k * a", 2.0), "b": ("k * a", 0.5)},
+        {"k": 1.0, "th": 0.7},
+        [_event("a - th", {"k": "0"}, direction="falling")],
+        [RESTART, STEADY | {"t_max": 1000.0}, EMIT],
+        [0.0],
+        solution,
+        link=[[1.0, 1.0]],
+    )
+
+
+def _forward_failure(  # noqa: PLR0917
+    name: str,
+    code: str,
+    description: str,
+    variables: dict[str, tuple[str, float]],
+    parameters: dict[str, float],
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    ops = [RESTART, _run(2.0, [2.0]), EMIT]
+    return _forward(
+        name,
+        description,
+        variables,
+        parameters,
+        events,
+        ops,
+        [],
+        lambda *_: ({}, {}),
+        code=code,
+    )
+
+
 STEADY = {
     "op": "steady",
     "criterion": "windows",
@@ -906,5 +1293,53 @@ def event_vectors() -> list[dict[str, Any]]:
             [_event("x - 1", {"x": "0"}, delay="1")],
             {"x": ("2 - x", 0.0)},
             op=STEADY,
+        ),
+        _forward_dose(),
+        _forward_threshold(),
+        _forward_parameter(),
+        _forward_delay("trigger"),
+        _forward_delay("execution"),
+        _forward_chain(),
+        _forward_tie(),
+        _forward_end(),
+        _forward_start(),
+        _forward_steady("event_forward_steady_ift", "windows", "ift"),
+        _forward_steady("event_forward_steady_integrate", "rhs", "integrate"),
+        _forward_stopped(),
+        _forward_stopped_slow(),
+        _forward_settled("event_forward_steady_start_ift", "ift"),
+        _forward_settled("event_forward_steady_start_integrate", "integrate"),
+        _forward_failure(
+            "event_forward_dependent_tie",
+            "tied",
+            "Two doses at equal fitted times into one variable, each reading it.",
+            {"x": ("-x", 1.0)},
+            {"t1": 1.0, "t2": 1.0, "d": 2.0},
+            [
+                _event("time - t1", {"x": "x + d"}, kind="time"),
+                _event("time - t2", {"x": "2 * x"}, kind="time"),
+            ],
+        ),
+        _forward_failure(
+            "event_forward_delayed_tie",
+            "tied",
+            "A delayed dose reads x at the time another one changes it.",
+            {"x": ("-x", 1.0)},
+            {"t1": 1.0, "t2": 1.0, "d": 0.5},
+            [
+                _event("time - t1", {"x": "2 * x"}, kind="time", delay="d"),
+                _event("time - t2", {"x": "x + 1"}, kind="time"),
+            ],
+        ),
+        _forward_failure(
+            "event_forward_grazing",
+            "grazing",
+            "s - r + (s - 1)^3 with s = r = t crosses 0 with a slope of 0.",
+            {
+                "s": ("1", 0.0),
+                "r": ("1", 0.0),
+            },
+            {"th": 0.0},
+            [_event("s - r + (s - 1) * (s - 1) * (s - 1) - th", {"r": "0"})],
         ),
     ]

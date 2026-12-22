@@ -50,6 +50,7 @@ __all__ = [
     "EventState",
     "Pending",
     "Step",
+    "event_parameters",
     "integrate_with_events",
     "model_events",
 ]
@@ -57,6 +58,14 @@ __all__ = [
 _EPS = float(np.finfo(float).eps)
 MAX_INSTANT = 10_000
 MAX_EVENTS = 100_000
+
+
+def event_parameters(rhs: Any) -> list[str]:
+    """The parameters the model's events assign."""
+    variables = set(rhs.get_variable_names()) if model_events(rhs) else set()
+    return sorted(
+        {k for ev in model_events(rhs).values() for k in ev.assignments} - variables
+    )
 
 
 def model_events(rhs: Any) -> dict[str, Event]:

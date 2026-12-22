@@ -1,0 +1,194 @@
+{
+ "name": "event_forward_chain",
+ "description": "An event set off by another one happens when that one does.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "y": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "z": {
+    "rhs": "r",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "at": 1.0,
+   "b": 3.0,
+   "r": 0.7
+  },
+  "events": [
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "execution",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "y": "x + z"
+    }
+   },
+   {
+    "trigger": "time - at",
+    "roots": [
+     {
+      "expr": "time - at",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - at) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "2 * b"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 0.0,
+     "y": 0.0,
+     "z": 0.35
+    },
+    "p": {},
+    "S": {
+     "at": {
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0
+     },
+     "b": {
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0
+     },
+     "r": {
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.5
+     },
+     "x": {
+      "x": 1.0,
+      "y": 0.0,
+      "z": 0.0
+     }
+    },
+    "P": {
+     "at": {},
+     "b": {},
+     "r": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 6.0,
+     "y": 6.7,
+     "z": 1.4
+    },
+    "p": {},
+    "S": {
+     "at": {
+      "x": 0.0,
+      "y": 0.7,
+      "z": 0.0
+     },
+     "b": {
+      "x": 2.0,
+      "y": 2.0,
+      "z": 0.0
+     },
+     "r": {
+      "x": 0.0,
+      "y": 1.0,
+      "z": 2.0
+     },
+     "x": {
+      "x": 0.0,
+      "y": 0.0,
+      "z": 0.0
+     }
+    },
+    "P": {
+     "at": {},
+     "b": {},
+     "r": {},
+     "x": {}
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "at",
+  "b",
+  "r",
+  "x"
+ ]
+}

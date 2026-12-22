@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native import calls
 from mxlpy.integrators._native.compiled import (
     CHECK_RTOL,
@@ -153,12 +154,20 @@ def _check_adjoint(
 
 
 def _compile(
-    model: DynamicModel, wrt: list[str], outputs: list[str], backend_name: str
+    model: DynamicModel,
+    wrt: list[str],
+    outputs: list[str],
+    backend_name: str,
+    *,
+    with_events: bool = False,
 ) -> _Compiled:
-    """The checked model, adjoint and derived functions, shared with parallel workers."""
+    """The checked model, adjoint and derived functions, shared with parallel workers.
+
+    Only the op tree runs events (`with_events`; these functions don't know them).
+    """
     from mxlpy.integrators._native import differentiate  # noqa: PLC0415
 
-    if getattr(model, "_events", None):
+    if model_events(model) and not with_events:
         msg = "the model has events"
         raise NativeUnsupported(msg)
     var_names = list(model.get_variable_names())

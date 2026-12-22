@@ -36,6 +36,7 @@ from mxlpy.analysis._model import (
     parameter_values,
     value_gradient,
 )
+from mxlpy.integrators._events import event_parameters, model_events
 from mxlpy.simulation import Simulation
 from mxlpy.simulator import Simulator
 
@@ -586,6 +587,14 @@ class NoDerivatives:
     result: tuple[Simulation, float] | None = field(default=None, repr=False)
     _simulator: Simulator[Any] | None = field(default=None, repr=False)
 
+    def event_values(self) -> dict[str, float]:
+        """The parameters the run's events assigned; they win over the checkpoint's."""
+        if (
+            self._simulator is None or (state := self._simulator._event_state) is None  # noqa: SLF001
+        ):
+            return {}
+        return dict(state.overrides)
+
     def set_values(
         self,
         model: DynamicModel,
@@ -1074,7 +1083,8 @@ class ForwardCarrier:
 
         Its fitted parameters and initial assignments first (the layout an
         `initialise` expects), then those `compiled` before that it still has,
-        then those it adds to the incoming `parameters` (an op may set them).
+        then those it adds to the incoming `parameters` (an op may set them)
+        and those its events assign.
         The C executor's directions of the structure (`_native_tree`).
         """
         from mxlpy._computed_names import _assigned_parameters  # noqa: PLC0415
@@ -1094,6 +1104,7 @@ class ForwardCarrier:
                     *assigned,
                     *(k for k in compiled if k in known),
                     *(k for k in free if k not in before),
+                    *event_parameters(model),
                 ]
             )
         )
@@ -1125,6 +1136,7 @@ class ForwardCarrier:
         known = {*model.get_parameter_names(), *_assigned_parameters(model)}
         if self.s is None:
             extra = [k for k in old.compiled_wrt if k in known]
+            extra += event_parameters(model)
             self.setup = _setup(
                 model,
                 self.wrt,
@@ -1575,6 +1587,10 @@ class ScenarioFailed(Exception):
         return ScenarioFailed(f"{scenario}: {self}", cause=self.cause)
 
 
+class NoEventSensitivities(ValueError):
+    """The sensitivities of a model with events can't be carried: only C has them."""
+
+
 class Executor:
     """Runs op trees on one base model with the Python integrators.
 
@@ -1718,9 +1734,12 @@ class Executor:
             try:
                 return _native_tree.run_forward(self, node, checkpoint)
             except NativeUnsupported as e:
+                self._refuse_events(node, checkpoint, str(e))
                 _LOGGER.debug("Scenario %s runs in Python: %s", s.name, e)
                 if self.on_python is not None:
                     self.on_python(s.name, str(e))
+        elif isinstance(c, ForwardCarrier):
+            self._refuse_events(node, checkpoint, "they run in Python")
         cp = checkpoint
         t = 0.0
         simulated = False
@@ -1769,6 +1788,14 @@ class Executor:
             c.step(self.model_for(cp.structure), before, cp, op)
         return cp
 
+    def _refuse_events(self, node: TreeNode, cp: Checkpoint, why: str) -> None:
+        """Raise if `node` would carry sensitivities through events in Python."""
+        structures = {cp.structure}
+        structures |= {op.structure for op in node.ops if isinstance(op, Edit)}
+        if any(model_events(self.model_for(k)) for k in structures):
+            msg = f"the model has events and {why}"
+            raise NoEventSensitivities(msg)
+
     def _edit(self, cp: Checkpoint, structure: Structure) -> Checkpoint:
         if structure == cp.structure:
             return cp
@@ -1786,12 +1813,16 @@ class Executor:
         m = self.model_for(cp.structure)
         ids = Ids.of(m)
         known = set(cp.parameters)
+        in_force = cp.parameters
+        if isinstance(self.carrier, NoDerivatives):
+            # expressions read what the run's events assigned, as in C
+            in_force = {**in_force, **self.carrier.event_values()}
         parameters = {
-            ids.name(k): evaluate_value(v, cp.parameters, cp.variables, ids)
+            ids.name(k): evaluate_value(v, in_force, cp.variables, ids)
             for k, v in op.parameters.items()
         }
         variables = {
-            ids.name(k): evaluate_value(v, cp.parameters, cp.variables, ids)
+            ids.name(k): evaluate_value(v, in_force, cp.variables, ids)
             for k, v in op.variables.items()
         }
         if unknown := sorted(set(parameters) - known):

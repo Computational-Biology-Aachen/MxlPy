@@ -64,6 +64,18 @@ def _warn_once(msg: str) -> None:
         _LOGGER.warning(msg)
 
 
+def _log_failure(e: Exception) -> None:
+    """Say why a loss gradient is NaN if it's its derivatives that failed."""
+    from mxlpy.adjoint_sensitivities._native_tree import (  # noqa: PLC0415
+        TapedRunFailed,
+    )
+
+    if isinstance(e, TapedRunFailed):
+        _warn_once(f"No loss gradient here: {e}")
+    else:
+        _LOGGER.debug("The simulation failed: %s", e)
+
+
 def _loss_derivative(
     loss_fn: Callable[..., float], n: int
 ) -> Callable[[Array], Array] | None:
@@ -230,8 +242,6 @@ class GradientResidual:
             return "the runner doesn't provide sensitivities"
         if getattr(s.runner, "derivatives", None) == "finite_difference":
             return "the runner uses finite differences"
-        if self.kind == "scenario" and getattr(s.model, "_events", None):
-            return "the model has events"
         return None
 
     def _fall_back(self, reason: str) -> None:
@@ -595,6 +605,7 @@ class GradientResidual:
                     columns=self.names,
                 )
                 if isinstance(val := tree.value, Exception):
+                    _log_failure(val)
                     return None
                 res = Result(val.leaf(scenario.name))
             elif self.kind == "steady_state":
@@ -625,6 +636,7 @@ class GradientResidual:
                 _LOGGER.debug(msg)
             return None
         if isinstance(pullback := res.value, Exception):
+            _log_failure(pullback)
             return None
         if pullback.method in ("forward", "finite_difference"):
             # No adjoint worked, so the loss alone needn't pay for sensitivities

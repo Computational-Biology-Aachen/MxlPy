@@ -40,7 +40,8 @@ tests/analysis/test_op_tree_forward.py:
 | both               | analytic or reused Jacobians (C differences every step)      |
 | both               | Native can't lower the model (arrays, data), its events or a |
 |                    | scenario value                                               |
-| `run_forward`      | the model has events (in any structure)                      |
+| `run_forward`      | the model's events can't be differentiated (then no Python   |
+|                    | executor can: the caller falls back to finite differences)   |
 | both               | `NativeOrScipy` and a node failed (Scipy repeats it)         |
 | both               | C refuses the tree (OT_BAD_TREE): a SWITCH with rows pending |
 |                    | (a run continuing across an `Edit`) or a `Push` open across  |
@@ -81,6 +82,7 @@ import numpy as np
 import pandas as pd
 import sympy
 
+from mxlpy._computed_names import _assigned_parameters, _computed_from
 from mxlpy.analysis._model import Ids, value_gradient
 from mxlpy.analysis._ops import (
     Checkpoint,
@@ -101,7 +103,7 @@ from mxlpy.analysis._ops import (
     TreeNode,
     _plus,
 )
-from mxlpy.integrators._events import model_events
+from mxlpy.integrators._events import event_parameters, model_events
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     backend_module,
@@ -119,6 +121,7 @@ if TYPE_CHECKING:
     from mxlpy.integrators._native.events import CompiledEvents
     from mxlpy.integrators._native.lower import Lowered
     from mxlpy.integrators.abstract import IntegratorType
+    from mxlpy.types import DynamicModel
 
 __all__ = ["eligible", "forward_eligible", "run", "run_forward", "value_function"]
 
@@ -143,6 +146,9 @@ _STATUS = {
     -110: "the events trigger each other without end",
     -111: "too many events",
     -112: "an event with an invalid delay or value",
+    -113: "an event's trigger only touches zero, so its time has no derivative",
+    -114: "events at the same time that depend on each other move differently",
+    -115: "an event on the way to the steady state, which has no adjoint",
 }
 # Native's methods as mxl-solvers' solver ids (also the compiled fit's)
 SOLVERS = {"Radau": 0, "LSODA": 3, "CVODE_BDF": 4, "CVODE_Adams": 5}
@@ -387,7 +393,7 @@ class _Model:
     `parameters`: the names a checkpoint of the structure carries (a SET
     may set them, a SWITCH keeps them); `defaults_x` / `defaults_p`: the
     values of the names a SWITCH to it adds (`Executor._edit`'s defaults).
-    `events`: its compiled events (values only).
+    `events`: its compiled events, with gradients after `model_sens`.
     """
 
     m: Any
@@ -456,6 +462,17 @@ class _Tau:
     end: list[tuple[Value, int]]
     offset: list[tuple[Value, int]]
     seeded: bool
+
+
+def _moves_assigned(m: DynamicModel, op: SetValues) -> bool:
+    """Whether the op sets a parameter an initial assignment of a parameter reads.
+
+    Not one only derived parameters read: C computes those from the values in force.
+    """
+    ids = Ids.of(m)
+    names = {ids.name(k) for k in op.parameters}
+    sources = _computed_from(m)
+    return any(names & set(sources[k]) for k in _assigned_parameters(m))
 
 
 class Lowering:
@@ -650,7 +667,7 @@ class Lowering:
                     if (
                         self.mode in ("forward", "adjoint")
                         and op.parameters
-                        and ForwardCarrier._moves_assignments(m, op)  # noqa: SLF001
+                        and _moves_assigned(m, op)
                     ):
                         msg = "a parameter an initial assignment reads is set"
                         raise NativeUnsupported(msg)
@@ -1295,8 +1312,7 @@ def _compiled_model(
 ) -> _Model:
     """`structure`'s model compiled by Native, with the executor's defaults.
 
-    A model with events raises `NativeUnsupported` unless `with_events` (runs
-    of values only).
+    A model with events raises `NativeUnsupported` unless `with_events`.
     """
     from mxlpy.integrators._native.compiled import shared_plain  # noqa: PLC0415
 
@@ -1731,6 +1747,10 @@ def model_sens(mo: _Model, names: list[str], n_wrt: int, backend: str) -> Sens:
     if missing := [k for k in names if k not in par_names]:
         msg = f"compiled parameters {missing} aren't Native's"
         raise NativeUnsupported(msg)
+    if mo.events is not None:
+        from mxlpy.integrators._native.events import event_gradients  # noqa: PLC0415
+
+        event_gradients(mo.m, backend, mo.events)
     return Sens(
         n_wrt=n_wrt,
         dir_par=[par_names.index(k) for k in names],
@@ -1819,7 +1839,7 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
                     lead_model = executor.model_for(start.structure)
                     executor._sync(lead_model, start.parameters)  # noqa: SLF001
                     carrier.set_values(lead_model, before, start, op)
-        table = _Table(executor, settings.backend)
+        table = _Table(executor, settings.backend, with_events=True)
         k0 = table.get(start.structure)
         start_model = table.models[k0]
         m = start_model.m
@@ -1882,7 +1902,11 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
             root_p=[p0],
             root_sens=[(np.asarray(s0, dtype=float).T, root_dp)],
         )
-        _check_status(int(rows.status[0]), s.name, fallback=settings.fallback)
+        # (no other integrator carries sensitivities through events)
+        events = any(mo.events is not None for mo in table.models)
+        _check_status(
+            int(rows.status[0]), s.name, fallback=settings.fallback and not events
+        )
         end, end_model = _replay(
             executor, lowering, info, rows=rows, start=start, dirs=dirs
         )
@@ -1893,7 +1917,8 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
     # the chain rows of the parameters set at depth 0 (`ForwardCarrier.set_values`)
     _, dp_end, clock = rows.sens_checkpoints[0]
     names = end_model.low.par_names
-    for name in info.set_names & set(carrier.setup.compiled_wrt):
+    changed = info.set_names | set(event_parameters(end_model.m))
+    for name in changed & set(carrier.setup.compiled_wrt):
         carrier._set_rows[name] = dp_end[:, names.index(name)].copy()  # noqa: SLF001
     carrier._t = clock  # noqa: SLF001
     return end
@@ -1976,6 +2001,21 @@ def _check_status(status: int, name: str, *, fallback: bool) -> None:
     raise ScenarioFailed(msg)
 
 
+def _same_parameters(rows: Rows, got: list[int]) -> list[list[int]]:
+    """An op's rows, split where an event changed a parameter (or its derivatives)."""
+    assert rows.dp is not None  # noqa: S101
+    runs: list[list[int]] = [[got[0]]]
+    for r in got[1:]:
+        last = runs[-1][-1]
+        if np.array_equal(rows.p[last], rows.p[r]) and np.array_equal(
+            rows.dp[last], rows.dp[r]
+        ):
+            runs[-1].append(r)
+        else:
+            runs.append([r])
+    return runs
+
+
 def _replay(
     executor: Executor,
     lowering: Lowering,
@@ -2027,20 +2067,23 @@ def _replay(
                     continue
                 k = int(rows.model[got[0]])
                 mo = models[k]
-                dp = rows.dp[got[0]]
-                carrier.setup = replace(carrier.setup, chain=dp[:, dirs[k]].T.copy())
-                executor._sync(  # noqa: SLF001
-                    mo.m, {**cp.parameters, **params(mo, rows.p[got[0]], cp.parameters)}
-                )
-                carrier._record(  # noqa: SLF001
-                    mo.m,
-                    rows.t_local[got],
-                    np.array([rows.x[r] for r in got]),
-                    np.transpose(np.array([rows.s[r] for r in got]), (0, 2, 1)),
-                    # C's rows have -f dO (op_tau)
-                    offset=carrier._offset() if isinstance(op, IntegrateTo) else None,  # noqa: SLF001
-                    shifted=True,
-                )
+                for run in _same_parameters(rows, got):
+                    dp = rows.dp[run[0]]
+                    chain = dp[:, dirs[k]].T.copy()
+                    carrier.setup = replace(carrier.setup, chain=chain)
+                    p = params(mo, rows.p[run[0]], cp.parameters)
+                    executor._sync(mo.m, {**cp.parameters, **p})  # noqa: SLF001
+                    carrier._record(  # noqa: SLF001
+                        mo.m,
+                        rows.t_local[run],
+                        np.array([rows.x[r] for r in run]),
+                        np.transpose(np.array([rows.s[r] for r in run]), (0, 2, 1)),
+                        # C's rows have -f dO (op_tau)
+                        offset=carrier._offset()  # noqa: SLF001
+                        if isinstance(op, IntegrateTo)
+                        else None,
+                        shifted=True,
+                    )
             case Emit(keep=keep):
                 carrier.emit(cp, op)
                 end = keep[-1] if keep is not None else t

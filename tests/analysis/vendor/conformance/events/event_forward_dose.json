@@ -1,0 +1,204 @@
+{
+ "name": "event_forward_dose",
+ "description": "A dose at a fitted time. The row on it is the derivative from the right.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 2.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "dose": 3.0,
+   "t_dose": 1.5
+  },
+  "events": [
+   {
+    "trigger": "time - t_dose",
+    "roots": [
+     {
+      "expr": "time - t_dose",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - t_dose) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "x + dose"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 4.0,
+     "grid": [
+      1.0,
+      1.5,
+      2.0,
+      4.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.2130613194252668
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -1.2130613194252668
+     },
+     "dose": {
+      "x": 0.0
+     },
+     "t_dose": {
+      "x": 0.0
+     },
+     "x": {
+      "x": 0.6065306597126334
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "t_dose": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 3.9447331054820296
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -1.4170996582230442
+     },
+     "dose": {
+      "x": 1.0
+     },
+     "t_dose": {
+      "x": 1.5
+     },
+     "x": {
+      "x": 0.4723665527410147
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "t_dose": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 3.072161231557099
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -2.6397189392928766
+     },
+     "dose": {
+      "x": 0.7788007830714049
+     },
+     "t_dose": {
+      "x": 1.1682011746071073
+     },
+     "x": {
+      "x": 0.36787944117144233
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "t_dose": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 4.0,
+    "x": {
+     "x": 1.1301849570537956
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -3.2314682423443277
+     },
+     "dose": {
+      "x": 0.2865047968601901
+     },
+     "t_dose": {
+      "x": 0.42975719529028517
+     },
+     "x": {
+      "x": 0.1353352832366127
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "t_dose": {},
+     "x": {}
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "k",
+  "dose",
+  "t_dose",
+  "x"
+ ]
+}

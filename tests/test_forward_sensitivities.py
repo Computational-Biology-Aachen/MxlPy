@@ -693,7 +693,7 @@ def test_native_steady_state() -> None:
         )
 
 
-def test_events_use_finite_differences(
+def test_events_on_scipy_use_finite_differences(
     caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(mxlpy.forward_sensitivities._core, "_WARNED", set())
@@ -711,7 +711,8 @@ def test_events_use_finite_differences(
             ).unwrap_or_err()
             assert sens.method == "finite_difference"
     warned = [r.getMessage() for r in caplog.records]
-    assert warned == ["Using finite-difference sensitivities, as the model has events"]
+    [msg] = warned
+    assert "the model has events, which need the Native integrator" in msg
     with pytest.raises(ValueError, match="events"):
         forward_sensitivities.time_course(
             model, T, ["k1"], integrator=Scipy, method="forward"

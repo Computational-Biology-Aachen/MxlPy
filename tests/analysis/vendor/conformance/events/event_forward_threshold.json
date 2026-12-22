@@ -1,0 +1,204 @@
+{
+ "name": "event_forward_threshold",
+ "description": "Decay reset whenever it falls to a fitted threshold: every event moves the next.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 3.0
+   }
+  },
+  "parameters": {
+   "k": 1.0,
+   "reset": 2.0,
+   "th": 0.5
+  },
+  "events": [
+   {
+    "trigger": "x - th",
+    "roots": [
+     {
+      "expr": "x - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - th) < 0",
+    "direction": "falling",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "reset"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 5.0,
+     "grid": [
+      1.0,
+      1.5,
+      2.7,
+      5.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.103638323514327
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -1.103638323514327
+     },
+     "reset": {
+      "x": 0.0
+     },
+     "th": {
+      "x": 0.0
+     },
+     "x": {
+      "x": 0.36787944117144233
+     }
+    },
+    "P": {
+     "k": {},
+     "reset": {},
+     "th": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 0.6693904804452895
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -1.0040857206679341
+     },
+     "reset": {
+      "x": 0.0
+     },
+     "th": {
+      "x": 0.0
+     },
+     "x": {
+      "x": 0.22313016014842982
+     }
+    },
+    "P": {
+     "k": {},
+     "reset": {},
+     "th": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.7,
+    "x": {
+     "x": 0.806466152876997
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -2.1774586127678917
+     },
+     "reset": {
+      "x": 0.4032330764384985
+     },
+     "th": {
+      "x": -1.612932305753994
+     },
+     "x": {
+      "x": 0.26882205095899897
+     }
+    },
+    "P": {
+     "k": {},
+     "reset": {},
+     "th": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 5.0,
+    "x": {
+     "x": 1.2936858238244096
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -6.4684291191220495
+     },
+     "reset": {
+      "x": 1.940528735736614
+     },
+     "th": {
+      "x": -7.762114942946457
+     },
+     "x": {
+      "x": 0.43122860794146983
+     }
+    },
+    "P": {
+     "k": {},
+     "reset": {},
+     "th": {},
+     "x": {}
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "k",
+  "reset",
+  "th",
+  "x"
+ ]
+}

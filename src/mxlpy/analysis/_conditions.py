@@ -54,6 +54,7 @@ from mxlpy.forward_sensitivities._core import (
     _setup,
 )
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._events import event_parameters
 from mxlpy.simulation import Simulation
 from mxlpy.types import Result
 
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
 
     from mxlpy.analysis._ops import Checkpoint, DerivativeCarrier, DerivativeMode, Op
     from mxlpy.analysis._spec import Value
+    from mxlpy.forward_sensitivities._core import _Setup
     from mxlpy.integrators.abstract import IntegratorType
     from mxlpy.types import Array, DynamicModel
 
@@ -74,6 +76,7 @@ __all__ = [
     "output_window",
     "overridden",
     "protocol_sensitivities",
+    "run_sensitivities",
     "replaced",
     "sensitivities",
     "simulate",
@@ -810,11 +813,9 @@ def protocol_sensitivities(
     initial assignments). Values and sensitivities are at `times` (those
     within the protocol). Lifts "protocol fits don't support forward
     sensitivities yet" (`fit._gradient.GradientResidual._forward_problem`).
-    Raises for models with events (fits then use finite differences).
+    Raises if a model with events can't run in C (fits then use finite
+    differences).
     """
-    if getattr(model, "_events", None):
-        msg = "the model has events"
-        raise ValueError(msg)
     times = np.asarray(times, dtype=float)
     ops = protocol_ops(protocol, times)
     setup = _setup(
@@ -823,14 +824,37 @@ def protocol_sensitivities(
         _output_names(model),
         y0_from_model=y0 is None,
         displacement=1e-3,
-        also=[k for k in protocol.columns if k in model.get_parameter_names()],
+        also=[
+            *(k for k in protocol.columns if k in model.get_parameter_names()),
+            *event_parameters(model),
+        ],
     )
-    carrier = ForwardCarrier(setup=setup, wrt=list(wrt))
+    keep = tuple(float(t) for t in times)
+    return run_sensitivities(
+        model, [*ops, Emit("protocol", keep)], setup, wrt, integrator, y0=y0
+    )
+
+
+def run_sensitivities(
+    model: DynamicModel,
+    ops: list[Op],
+    setup: _Setup,
+    wrt: list[str],
+    integrator: IntegratorType | None,
+    *,
+    y0: dict[str, float] | None = None,
+    tolerance: float = 1e-6,
+    rel_norm: bool = False,
+) -> Result[ForwardSensitivities]:
+    """Forward sensitivities of one run of `ops` (ending in an `Emit`) on `model` itself.
+
+    From `y0` or the model's initial values; its parameter values are restored.
+    """
+    carrier = ForwardCarrier(
+        setup=setup, wrt=list(wrt), tolerance=tolerance, rel_norm=rel_norm
+    )
     integrator = integrator or DefaultIntegrator
-    node = TreeNode(
-        Scenario(name="protocol"),
-        [Restart(), *ops, Emit("protocol", tuple(float(t) for t in times))],
-    )
+    node = TreeNode(Scenario(name="run"), [Restart(), *ops])
     executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
     start = executor.initial()
     if y0 is not None:
@@ -903,16 +927,13 @@ def sensitivities(
     they can't be carried (e.g. Native can't compile the augmented system);
     fits then fall back to finite differences. `on_python`: `Executor`'s.
     """
-    if getattr(model, "_events", None):
-        msg = "the model has events"
-        raise ValueError(msg)
     setup = _setup(
         model,
         list(wrt),
         _output_names(model),
         y0_from_model=True,
         displacement=1e-3,
-        also=_set_parameters(scenario, model),
+        also=[*_set_parameters(scenario, model), *event_parameters(model)],
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt), **_runner_steady_state(runner))
     try:

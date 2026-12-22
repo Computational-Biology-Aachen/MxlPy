@@ -22,7 +22,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import Simulator, fit
+from mxlpy import Derived, Simulator, fit
 from mxlpy.analysis import _conditions as ac
 from mxlpy.analysis import _ops
 from mxlpy.analysis._native_tree import OT_SWITCH
@@ -305,29 +305,47 @@ def test_moving_jacobian_matches_central_differences() -> None:
         assert np.abs(got - fd).max() / np.abs(fd).max() < 1e-4, k
 
 
-def test_host_exception_is_a_rejected_step(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An exception in the host callback fails that evaluation only."""
+@pytest.mark.parametrize("jacobian", [False, True])
+def test_host_exception(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, *, jacobian: bool
+) -> None:
+    """A failed trial point is a rejected step, a failed Jacobian ends the fit.
+
+    Zero rows in its place would let the fit stop as if it had converged.
+    """
     original = _native._host_rows
-    raised: list[int] = []
+    raised: list[bool] = []
 
     def host_rows(*args: Any, **kwargs: Any) -> Any:
         evaluate = original(*args, **kwargs)
-        calls = [0]
+        seen: list[bool] = []
 
-        def flaky(*a: Any, **kw: Any) -> Any:
-            calls[0] += 1
-            if calls[0] == 3:
-                raised.append(calls[0])
+        def flaky(part: int, updates: Any, want_jac: bool) -> Any:  # noqa: FBT001
+            # after the start's evaluations and its Jacobian: a trial point
+            if not raised and want_jac == jacobian and (jacobian or any(seen)):
+                raised.append(want_jac)
                 msg = "a host failure"
                 raise RuntimeError(msg)
-            return evaluate(*a, **kw)
+            seen.append(want_jac)
+            return evaluate(part, updates, want_jac)
 
         return flaky
 
     monkeypatch.setattr(_native, "_host_rows", host_rows)
-    got = _switch_fit(_switch_conditions(), NATIVE, 0.9)
-    assert raised == [3]
-    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+    start = {"k_in": 2.0, "k_out": 0.9, "t_sw": 0.9}
+    got = _fit(
+        _switch_conditions(),
+        NATIVE,
+        start=start,
+        model=_switch_model(),
+        allow_failure=jacobian,
+    )
+    assert raised == [jacobian]
+    if jacobian:
+        assert got is None
+        assert "last in experiment switch" in caplog.text
+    else:
+        assert _max_rel(got, SWITCH_TRUE) < 1e-6
 
 
 def test_moving_duration_past_the_data_at_the_start_names_the_condition(
@@ -706,12 +724,30 @@ def test_moving_condition_whose_sensitivities_run_in_python_warns(
     assert _max_rel(got, SWITCH_TRUE) < 1e-6
 
 
+def _above_one(x: float) -> float:
+    return x - 1.0
+
+
+def _uncompilable(x: float) -> float:
+    return float(np.linalg.norm([x, 1.0])) - 2.0
+
+
 def test_hosts_of_models_with_events_keep_their_runner() -> None:
-    """Native refuses events: the runner isn't replaced by the tree's Native."""
-    runner = _runner()
-    model = SimpleNamespace(_events={"e": object()})
-    part = SimpleNamespace(settings=SimpleNamespace(runner=runner, model=model))
-    assert _native._on_native(cast("Any", part), "llvm", 0, 1e-8, 1e-8) is part
+    """Events Native can't compile: the runner isn't replaced by the tree's Native."""
+
+    def moved(part: Any) -> bool:
+        return _native._on_native(part, tree_backend, 0, 1e-8, 1e-8) is not part
+
+    [tree_backend] = [b for b in ("llvm", "wasm") if problem(b) is None][:1]
+    model = sc._model()
+    settings = SimpleNamespace(runner=_runner(), model=model)
+    part = SimpleNamespace(settings=settings, fn=SimpleNamespace(func=None))
+    [x, *_] = model.get_variable_names()
+    half = {x: Derived(fn=_above_one, args=[x])}
+    model.add_event("compiles", _above_one, trigger_args=[x], assignments=half)
+    assert not _native._uncompiled_events(cast("Any", part), tree_backend)
+    model.add_event("doesn't", _uncompilable, trigger_args=[x], assignments=half)
+    assert not moved(cast("Any", part))
 
 
 def test_moving_condition_with_a_finite_difference_runner(

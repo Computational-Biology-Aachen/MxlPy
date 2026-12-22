@@ -673,7 +673,7 @@ def test_failed_native_compiles_are_cached(monkeypatch: pytest.MonkeyPatch) -> N
     integrator = _native()
     calls = []
 
-    def failing(*args: Any) -> Any:
+    def failing(*args: Any, **_: Any) -> Any:
         calls.append(args)
         msg = "nope"
         raise native_adjoint.NativeUnsupported(msg)
@@ -1095,9 +1095,8 @@ def test_protocol_finite_difference_fallbacks_warn_once(
             events, _PROTOCOL, w, wrt, integrator=Scipy
         ).unwrap_or_err()
     assert res.method == "finite_difference"
-    assert [r.getMessage() for r in caplog.records] == [
-        "Using finite-difference sensitivities, as the model has events"
-    ]
+    [record] = caplog.records
+    assert "the model has events" in record.getMessage()
     caplog.clear()
     # a runner asked for forward sensitivities runs them over the protocol's ops
     runner = KineticRunner(derivatives="forward")

@@ -4,8 +4,9 @@
 
 `lower_events` turns the event functions into the ones the C side calls (see
 `OtEvents` in op_tree.h): values only, the C code owns queue, cascade, delays
-and persistence. `compile_events` compiles and checks them, `integrate` runs one
-integration, with the rules of `mxlpy.integrators._events`.
+and persistence. `compile_events` compiles and checks them, `event_gradients` the
+derivatives sensitivities need, `integrate` runs one integration, with the rules
+of `mxlpy.integrators._events`.
 
 A trigger's sign decides whether its event fires. Where it changes is found
 from its roots: a trigger built from `Min` / `Max`, `and` / `or` or conditions
@@ -50,13 +51,19 @@ if TYPE_CHECKING:
 
     from mxlpy.types import Array, Event
 
-__all__ = ["CompiledEvents", "compile_events", "integrate", "register"]
+__all__ = [
+    "CompiledEvents",
+    "compile_events",
+    "event_gradients",
+    "integrate",
+    "register",
+]
 
 # op_tree.h
 _RISING, _FALLING, _ONCE, _INITIAL = 1, 2, 4, 8
 _NOT_PERSISTENT, _AT_EXECUTION, _PRIORITY, _DELAYED = 16, 32, 64, 128
 _ROOT_TIME, _ROOT_STEP = 1, 2
-# mxn_model_set_events' functions; the others are derivatives, unused so far
+# mxn_model_set_events' functions; the trigger's derivatives (4, 5) are unused
 _SLOTS = 14
 _SLOT = {
     "root": 0,
@@ -66,6 +73,8 @@ _SLOT = {
     "priority": 10,
     "assign": 11,
 }
+# the slots sensitivities differentiate: those of the gradient and of d/dt
+_GRADIENTS = {"root": (1, 2), "delay": (8, 9), "assign": (12, 13)}
 METHODS = {"Radau": 0, "LSODA": 1, "CVODE_BDF": 2, "CVODE_Adams": 3}
 _NO_MEMORY = -101
 _CASCADE, _LIMIT, _VALUE = -110, -111, -112
@@ -85,13 +94,20 @@ _CHECK_STATES = 3
 
 @dataclass(frozen=True)
 class Layout:
-    """The integer tables of `mxn_model_set_events`."""
+    """The integer tables of `mxn_model_set_events`.
+
+    `moving_steps`: events with a step root that reads more than time, whose
+    crossing has no derivative.
+    """
 
     flags: list[int]
     root_event: list[int]
     root_flags: list[int]
     assign_start: list[int]
     target: list[int]
+    reads_start: list[int]
+    reads: list[int]
+    moving_steps: list[int]
 
 
 def _expr(origin: str, fn: Any, args: list[Any]) -> Any:
@@ -184,6 +200,21 @@ def _inline(e: Any, body: list[tuple[str, Any]], arrays: set[str]) -> Any | None
     return None if {str(s) for s in e.free_symbols} & arrays else e
 
 
+def _reads(
+    exprs: list[Any],
+    body: list[tuple[str, Any]],
+    arrays: set[str],
+    index: dict[str, int],
+) -> list[int]:
+    """The variables and parameters `exprs` read, by index; all of them if that's unknown."""
+    names: set[str] = set()
+    for e in exprs:
+        if (full := _inline(sympy.sympify(e), body, arrays)) is None:
+            return list(index.values())
+        names |= {str(s) for s in full.free_symbols}
+    return sorted(index[k] for k in names & set(index))
+
+
 def _flags(ev: Event) -> int:
     direction = {"rising": _RISING, "falling": _FALLING, "both": _RISING | _FALLING}
     return (
@@ -217,7 +248,7 @@ def lower_events(model: Any) -> tuple[Layout, dict[str, Lowered]]:
     moving = variables | {_TIME}
 
     out: dict[str, list[Any]] = {k: [] for k in _SLOT}
-    tables = Layout([], [], [], [0], [])
+    tables = Layout([], [], [], [0], [], [0], [], [])
     for i, (name, ev) in enumerate(events.items()):
         trigger = _expr(
             f"event {name!r}'s trigger", ev.trigger_fn, _symbols(ev.trigger_args)
@@ -241,7 +272,10 @@ def lower_events(model: Any) -> tuple[Layout, dict[str, Lowered]]:
         for r in roots:
             out["root"].append(r)
             tables.root_event.append(i)
-            tables.root_flags.append(0 if full is None else _root_flag(r, variables))
+            flag = 0 if full is None else _root_flag(r, variables)
+            tables.root_flags.append(flag)
+            if flag == _ROOT_STEP and r.free_symbols - {_TIME}:
+                tables.moving_steps.append(i)
         # Only its sign counts: a boolean is -1 or 1, a step's 0 is "not triggered"
         if _is_boolean(trigger):
             trigger = sympy.Piecewise((1, trigger), (-1, True))
@@ -258,7 +292,11 @@ def lower_events(model: Any) -> tuple[Layout, dict[str, Lowered]]:
                 0.0 if ev.priority is None else ev.priority,
             )
         )
-        out["assign"] += _assignments(name, ev)
+        values = list(_assignments(name, ev))
+        out["assign"] += values
+        read = [trigger, *(out[k][-1] for k in ("condition", "delay", "priority"))]
+        tables.reads.extend(_reads([*read, *values], body, arrays, index))
+        tables.reads_start.append(len(tables.reads))
         tables.target.extend(index[k] for k in ev.assignments)
         tables.assign_start.append(len(tables.target))
         tables.flags.append(_flags(ev))
@@ -280,12 +318,20 @@ def lower_events(model: Any) -> tuple[Layout, dict[str, Lowered]]:
 
 @dataclass
 class CompiledEvents:
-    """A model's compiled event functions by slot, and their tables."""
+    """A model's compiled event functions by slot, and their tables.
+
+    `gradients`: per differentiated slot the compiled derivatives by state and
+    parameter, and by time (None: none of its outputs reads it); empty until
+    `event_gradients`.
+    """
 
     names: list[str]
     par_names: list[str]
     layout: Layout
     functions: dict[str, Any] = field(repr=False)
+    gradients: dict[str, tuple[Any, Any | None]] = field(
+        default_factory=dict, repr=False
+    )
 
 
 _CACHE: OrderedDict[Hashable, CompiledEvents] = OrderedDict()
@@ -384,6 +430,110 @@ def compile_events(model: Any, backend: str, t: float, y0: Array) -> CompiledEve
     return compiled
 
 
+def _outputs(layout: Layout, slot: str) -> int:
+    counts = {"root": len(layout.root_event), "assign": len(layout.target)}
+    return counts.get(slot, len(layout.flags))
+
+
+def event_gradients(model: Any, backend: str, compiled: CompiledEvents) -> None:
+    """Add the derivatives of `compiled`'s functions, which sensitivities need.
+
+    Checked against central differences. Raises `NativeUnsupported` if they
+    can't be compiled, or if an event's time has no derivative.
+    """
+    from mxlpy.integrators._native import differentiate  # noqa: PLC0415
+    from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+        CheckFailed,
+        NativeUnsupported,
+        _check_gradients,
+        _checked_at,
+        backend_module,
+        cached,
+        initial_values,
+        parameters,
+    )
+    from mxlpy.integrators.int_native import _SHARED, _Entry, _share  # noqa: PLC0415
+
+    if compiled.gradients:
+        return
+    if compiled.layout.moving_steps:
+        names = [compiled.names[i] for i in compiled.layout.moving_steps]
+        msg = f"the triggers of events {names} are steps in the state or a parameter"
+        raise NativeUnsupported(msg)
+    par_names = compiled.par_names
+    slots = [k for k in _GRADIENTS if k in compiled.functions]
+    content = content_key(model, events=True)
+
+    def check(gradients: dict[str, tuple[Any, Any | None]]) -> None:
+        for slot in slots:
+            try:
+                _check_gradients(
+                    gradients[slot][0],
+                    compiled.functions[slot],
+                    n=len(model.get_variable_names()),
+                    n_derived=_outputs(compiled.layout, slot),
+                    theta=list(range(len(par_names))),
+                    pars=parameters(model, par_names),
+                    y0=initial_values(model),
+                    at_y0=False,
+                )
+            except CheckFailed as e:
+                msg = f"the compiled gradients of the events' {slot} functions disagree with the model"
+                raise CheckFailed(msg) from e
+
+    def load(key: Hashable) -> dict[str, tuple[Any, Any | None]] | None:
+        """The functions another process compiled."""
+        try:
+            by_time = json.loads(cast(Any, _SHARED[key, "tables"]).names[0])
+            found = {
+                k: (
+                    cast(Any, _SHARED[key, k, "grad"]).compiled,
+                    cast(Any, _SHARED[key, k, "dt"]).compiled if k in by_time else None,
+                )
+                for k in slots
+            }
+            check(found)
+        except Exception:  # noqa: BLE001
+            return None
+        return found
+
+    def build() -> dict[str, tuple[Any, Any | None]]:
+        key = None if content is None else ("event_gradients", backend, content)
+        if key is not None and (found := load(key)) is not None:
+            return found
+        try:
+            _, lowered = lower_events(model)
+            module = backend_module(backend)
+            theta = list(range(len(par_names)))
+            gradients = {}
+            for k in slots:
+                by_time = differentiate.time_derivatives(lowered[k])
+                gradients[k] = (
+                    module.compile_model(differentiate.gradients(lowered[k], theta)),
+                    None if by_time is None else module.compile_model(by_time),
+                )
+        except Exception as e:
+            msg = f"the events can't be differentiated ({e})"
+            raise NativeUnsupported(msg) from e
+        check(gradients)
+        if key is not None:
+            for k, functions in gradients.items():
+                for role, f in zip(("grad", "dt"), functions, strict=True):
+                    if f is not None:
+                        entry = _Entry(backend, f.blob, par_names, _compiled=f)
+                        _share((key, k, role), entry)
+            meta = json.dumps([k for k, (_, dt) in gradients.items() if dt is not None])
+            _share((key, "tables"), _Entry(backend, b"", par_names, [meta]))
+        return gradients
+
+    compiled.gradients = cached(
+        model,
+        ("event_gradients", backend, events_fingerprint(model)),
+        build,
+        at=_checked_at(model, par_names),
+    )
+
+
 ###############################################################################
 # Running
 ###############################################################################
@@ -396,6 +546,9 @@ def register(
     fns = [0] * _SLOTS
     for slot, f in events.functions.items():
         fns[_SLOT[slot]] = f.address
+    for slot, functions in events.gradients.items():
+        for at, f in zip(_GRADIENTS[slot], functions, strict=True):
+            fns[at] = 0 if f is None else f.address
     la = events.layout
     rc = int(
         call(
@@ -409,8 +562,8 @@ def register(
                 ("ints", la.root_flags),
                 ("ints", la.assign_start),
                 ("ints", la.target),
-                ("null", None),
-                ("null", None),
+                ("ints", la.reads_start),
+                ("ints", la.reads),
                 ("ptrs", fns),
             ],
         )

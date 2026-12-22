@@ -363,11 +363,13 @@ def _check_gradients(
     theta: list[int],
     pars: Array,
     y0: Array,
+    at_y0: bool = True,
 ) -> None:
     """Compare the compiled derived-target gradients with central differences.
 
-    At y0 every entry the differences can evaluate must agree, at a random
-    state around it the finite ones (see `checked_entries`). Uses `eval_rows`
+    At y0 (unless not `at_y0`: functions evaluated at other states, which may
+    have a kink there) every entry the differences can evaluate must agree, at
+    a random state around it the finite ones (see `checked_entries`). Uses `eval_rows`
     with explicit output sizes: `rhs` sizes its output like the state, but
     these functions have other numbers of outputs.
     """
@@ -385,6 +387,8 @@ def _check_gradients(
 
     columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 1, seed=1)):
+        if i == 0 and not at_y0:
+            continue
         grads = gradient_fn.eval_rows(t, y[None, :], pars, n_derived * (n + m))[0]
         fd = central_differences(derived, y, pars, columns)
         for col in range(n + m):

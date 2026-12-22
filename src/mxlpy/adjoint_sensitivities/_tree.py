@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
+from mxlpy.adjoint_sensitivities import _discrete
 from mxlpy.adjoint_sensitivities._core import (
     AdjointSensitivities,
     Pullback,
@@ -42,6 +43,7 @@ from mxlpy.adjoint_sensitivities._core import (
 )
 from mxlpy.forward_sensitivities._core import _check_names, _select_times, _warn_once
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._events import model_events
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
@@ -49,7 +51,7 @@ if TYPE_CHECKING:
 
     from mxlpy.adjoint_sensitivities._core import _Method
     from mxlpy.adjoint_sensitivities._native_tree import NativeTree
-    from mxlpy.analysis._ops import OpRecord, TreeNode
+    from mxlpy.analysis._ops import Op, OpRecord, TreeNode
     from mxlpy.analysis._spec import Scenario
     from mxlpy.integrators import IntegratorType
     from mxlpy.types import Array, ArrayLike, DerivativeMethod, DynamicModel
@@ -342,7 +344,14 @@ def _op_vjp(
             return replace(after, theta=theta)
         case Edit():
             states = list(record.before.variables)
-            return replace(after, lam=after.lam.reindex(states).fillna(0.0))
+            # a clamped variable is a parameter afterwards: its value there
+            # isn't the initial value gradients call by this name
+            clamped = [k for k in states if k not in record.after.variables]
+            return replace(
+                after,
+                lam=after.lam.reindex(states).fillna(0.0),
+                theta=after.theta.drop(clamped, errors="ignore"),
+            )
         case EmitState() if cotangents is not None:
             row = cotangents.iloc[-1]
             if bad := [
@@ -684,6 +693,10 @@ class ScenarioPullback:
         )
 
 
+class EventsUnsupported(ValueError):
+    """Adjoints of a model with events only run in mxl-solvers' C executor."""
+
+
 def _native_pullback(
     model: DynamicModel,
     roots: list[TreeNode],
@@ -700,7 +713,9 @@ def _native_pullback(
     """The tree's discrete adjoint in mxl-solvers' C executor, None for the per-op path.
 
     `_native_tree.native_tree`: one taped C call; a tree it can't run
-    (logged at debug level) runs op by op in Python.
+    (logged at debug level) runs op by op in Python. That path has no events:
+    a model with events raises `EventsUnsupported` instead, or
+    `TapedRunFailed` if a simulation failed.
     """
     from mxlpy.adjoint_sensitivities import _native_tree  # noqa: PLC0415
     from mxlpy.integrators._native.compiled import NativeUnsupported  # noqa: PLC0415
@@ -719,6 +734,11 @@ def _native_pullback(
             y0=y0,
         )
     except NativeUnsupported as e:
+        if model_events(model):
+            if isinstance(e, _native_tree.TapedRunFailed):
+                raise
+            msg = f"No adjoint sensitivities through the model's events: {e}"
+            raise EventsUnsupported(msg) from e
         _LOGGER.debug("The adjoint runs op by op in Python: %s", e)
         return None
     return ScenarioPullback(
@@ -726,6 +746,102 @@ def _native_pullback(
         wrt=list(wrt),
         method="discrete_adjoint",
         _native=tree,
+    )
+
+
+def _event_run_pullback(
+    model: DynamicModel,
+    scenario: Scenario,
+    ops: list[Op],
+    wrt: list[str],
+    columns: list[str],
+    *,
+    y0: dict[str, float] | None,
+    integrator: IntegratorType,
+    displacement: float,
+    tolerance: float = 1e-6,
+    rel_norm: bool = False,
+) -> Result[Pullback]:
+    """Discrete adjoint of one run (`ops`, ending in an `Emit`) of a model with events."""
+    from mxlpy.adjoint_sensitivities._native_tree import (  # noqa: PLC0415
+        TapedRunFailed,
+    )
+    from mxlpy.analysis._ops import Restart, SetValues, TreeNode  # noqa: PLC0415
+
+    head = [SetValues(initialise=True)] if y0 is None else []
+    node = TreeNode(scenario, [*head, Restart(), *ops])
+    try:
+        native = _native_pullback(
+            model,
+            [node],
+            {id(scenario): scenario.name},
+            list(wrt),
+            columns,
+            integrator=integrator,
+            displacement=displacement,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+            y0=y0,
+        )
+    except TapedRunFailed as e:
+        return Result(e)
+    assert native is not None  # noqa: S101  (raises for models with events)
+    return Result(native.leaf(scenario.name))
+
+
+def _event_time_course_pullback(
+    model: DynamicModel,
+    times: Array,
+    wrt: list[str],
+    columns: list[str],
+    *,
+    y0: dict[str, float] | None,
+    integrator: IntegratorType,
+    displacement: float,
+) -> Result[Pullback]:
+    """Discrete adjoint of a time course of a model with events, over the op tree."""
+    from mxlpy.analysis._ops import Emit, IntegrateTo  # noqa: PLC0415
+    from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
+
+    at = tuple(float(t) for t in times)
+    return _event_run_pullback(
+        model,
+        Scenario(name="time course"),
+        [IntegrateTo(at[-1], t_eval=at), Emit("time course", at)],
+        wrt,
+        columns,
+        y0=y0,
+        integrator=integrator,
+        displacement=displacement,
+    )
+
+
+def _event_steady_state_pullback(
+    model: DynamicModel,
+    wrt: list[str],
+    columns: list[str],
+    *,
+    y0: dict[str, float] | None,
+    integrator: IntegratorType,
+    displacement: float,
+    tolerance: float,
+    rel_norm: bool,
+) -> Result[Pullback]:
+    """Adjoint of a steady state of a model with events; fails if one fires on the way."""
+    from mxlpy.analysis._ops import Emit, ToSteadyState  # noqa: PLC0415
+    from mxlpy.analysis._spec import Scenario  # noqa: PLC0415
+
+    return _event_run_pullback(
+        model,
+        Scenario(name="steady state", simulate={"kind": "steadyState"}),
+        [ToSteadyState(), Emit("steady state")],
+        wrt,
+        columns,
+        y0=y0,
+        integrator=integrator,
+        displacement=displacement,
+        tolerance=tolerance,
+        rel_norm=rel_norm,
     )
 
 
@@ -746,7 +862,7 @@ def _protocol_tree_pullback(
     `_ops.protocol_ops` + `AdjointRecorder` + `_tree_pullback`, on `model`
     itself (its parameter values are restored); the protocol-path finite
     differences (`_core._protocol_finite_difference`) stay only for models
-    with events. Every step is a fresh IVP from the previous step's end, so
+    with events outside `Native`. Every step is a fresh IVP from the previous step's end, so
     the gradient is that of this split computation. Raises `TimeDependent`
     for models reading time (their steps don't start at t = 0), which
     `_first_pullback` hands to the next method.
@@ -765,6 +881,18 @@ def _protocol_tree_pullback(
 
     times = np.asarray(time_points, dtype=float)
     columns = list(model.get_variable_names()) if columns is None else list(columns)
+    if model_events(model):
+        ops = [*protocol_ops(protocol, times), Emit("protocol", tuple(times.tolist()))]
+        return _event_run_pullback(
+            model,
+            Scenario(name="protocol"),
+            ops,
+            wrt,
+            columns,
+            y0=y0,
+            integrator=integrator,
+            displacement=displacement,
+        )
     head = [SetValues(initialise=True)] if y0 is None else []
     node = TreeNode(
         Scenario(name="protocol"),
@@ -1118,8 +1246,9 @@ def scenario_pullback(
         (Native → discrete adjoint, else from `PROTOCOL_ADJOINT_THRESHOLD`
         parameters on, as the adjoint runs per op like a protocol's; fits
         decide the same way, LM / Jacobian fits keep forward sensitivities);
-        models with events use whole-tree finite differences with a warning
-        (once)
+        models with events run with `Native` only, else (or where one has no
+        derivative) with whole-tree finite differences and a warning (once);
+        `forward` raises for them
     displacement
         Relative step of the finite differences of initial assignments
     tolerance
@@ -1137,14 +1266,24 @@ def scenario_pullback(
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)
-    events = bool(getattr(model, "_events", None))
+    events = bool(model_events(model))
+    if events and method == "forward":
+        # each op would start its events afresh
+        msg = (
+            "Forward sensitivities of scenarios don't support models with events, "
+            "use method='finite_difference'"
+        )
+        raise ValueError(msg)
     candidates: Sequence[_Method] = (
         ["finite_difference"]
-        if events and method == "auto"
+        if events and method == "auto" and not _discrete.supports(integrator)
         else _candidates(method, model, len(wrt), integrator, protocol=True)
     )
-    if events and method == "auto":
+    if events and method == "auto" and candidates[0] == "finite_difference":
         _warn_once("Using finite-difference sensitivities, as the model has events")
+    from mxlpy.adjoint_sensitivities._native_tree import (  # noqa: PLC0415
+        TapedRunFailed,
+    )
     from mxlpy.analysis._ops import (  # noqa: PLC0415
         AdjointRecorder,
         Executor,
@@ -1176,19 +1315,31 @@ def scenario_pullback(
 
     if first == "finite_difference":
         return finite_difference()
-    if first == "discrete_adjoint" and (
-        native := _native_pullback(
-            model,
-            roots,
-            reported,
-            wrt,
-            columns,
-            integrator=integrator,
-            displacement=displacement,
-            tolerance=tolerance,
-            rel_norm=rel_norm,
-        )
-    ):
+    native = None
+    if first == "discrete_adjoint":
+        try:
+            native = _native_pullback(
+                model,
+                roots,
+                reported,
+                wrt,
+                columns,
+                integrator=integrator,
+                displacement=displacement,
+                tolerance=tolerance,
+                rel_norm=rel_norm,
+            )
+        except TapedRunFailed as e:
+            if method != "auto":
+                return Result(e)
+            _warn_once(f"Using finite-difference sensitivities, as {e}")
+            return finite_difference()
+        except EventsUnsupported as e:
+            if method != "auto":
+                raise
+            _warn_once(f"Using finite-difference sensitivities: {e}")
+            return finite_difference()
+    if native is not None:
         return Result(
             replace(
                 native,

@@ -29,6 +29,7 @@ import pandas as pd
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy.analysis._native_tree import SOLVERS
+from mxlpy.analysis._spec import Scenario
 from mxlpy.fit import _native_tree as _tree
 from mxlpy.fit._gradient import GradientResidual, _TransformedGradient
 from mxlpy.fit._joint import _JointGradient
@@ -41,7 +42,8 @@ from mxlpy.fit.penalties import (
     _PenalisedGradient,
     _prior_row,
 )
-from mxlpy.fit.residuals import _apply_updates
+from mxlpy.fit.residuals import _apply_updates, scenario_residual
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.calls import Arg, call_llvm, call_wasm, pointers
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
@@ -56,6 +58,7 @@ from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
 from mxlpy.parallel import Cancelled, _active_token, _check_cancelled
 from mxlpy.simulation import _align_time
+from mxlpy.simulator import _normalise_protocol_index
 from mxlpy.types import FitFailure, Result
 
 if TYPE_CHECKING:
@@ -292,8 +295,9 @@ def _build(
     if s.postprocess_fn is not None:
         msg = "a postprocess_fn can't be compiled"
         raise NativeUnsupported(msg)
-    if getattr(model, "_events", None):
-        msg = "the model has events"
+    if model_events(model):
+        # `least_squares` runs these as scenarios (`_as_scenario`)
+        msg = "events run in the op tree"
         raise NativeUnsupported(msg)
 
     _apply_updates(values, s)
@@ -804,8 +808,8 @@ def least_squares(
     switch time as one re-lowered at every θ and run on the C executor,
     logged at INFO with its reason.
     Fits the compiled loop can't express fall back to the scipy backend with a
-    one-time warning: models that don't lower or use arrays, events, a
-    `postprocess_fn`, fitted initial values or initial values depending on
+    one-time warning: models that don't lower or use arrays, events whose
+    functions don't compile or whose times have no derivative, a `postprocess_fn`, fitted initial values or initial values depending on
     fitted parameters, relative noise, other priors (Laplace, Beta, Skewnorm,
     GaussianKde) and penalties, joint fits none of whose conditions runs in
     the tree, conditions on different integrators, no working Native backend,
@@ -825,6 +829,8 @@ def least_squares(
         return LeastSquaresMinimizer(method="lm", max_nfev=max_nfev)(
             tracked_fn, p0, bounds
         )
+    if isinstance(residual, GradientResidual) and model_events(residual.settings.model):
+        residual = _as_scenario(residual)
     to_inner = getattr(residual_fn, "to_inner", lambda x: x)
     values = cast(dict[str, float], to_inner(p0))
     if isinstance(residual, _JointGradient) or residual.kind == "scenario":
@@ -892,14 +898,47 @@ def _finish(
     loss = tracked_fn(parameters)
     if info not in _CONVERGED or not np.isfinite(loss):
         msg = (
-            "Compiled least squares stopped: the model failed at every one of 8 "
-            f"steps in a row (last in experiment {failed})"
+            "Compiled least squares stopped: the model failed at every one of 8 steps "
+            "in a row, or its sensitivities at the best parameters so far (last in "
+            f"experiment {failed})"
             if info == _EVALUATIONS_FAILED
             else f"Compiled least squares stopped with MINPACK info {info}"
         )
         _LOGGER.warning(msg)
         return Result(FitFailure(extra_info=[msg]))
     return Result(OptimisationState(parameters=parameters, residual=float(loss)))
+
+
+def _as_scenario(residual: GradientResidual) -> GradientResidual:
+    """A plain fit as that of a scenario: only the op tree runs events."""
+    s = residual.settings
+    sim: dict[str, Any]
+    match residual.kind:
+        case "steady_state":
+            sim = {"kind": "steadyState"}
+        case "time_course":
+            # (at the data's times)
+            sim = {"kind": "timeCourse", "tEval": []}
+        case "protocol_time_course":
+            protocol = _normalise_protocol_index(cast("pd.DataFrame", s.protocol))
+            ends = protocol.index.total_seconds()  # type: ignore[attr-defined]
+            steps = [
+                {
+                    "duration": float(d),
+                    "set": {
+                        str(k): v if isinstance(v, dict) else float(v)
+                        for k, v in row.items()
+                    },
+                }
+                for d, (_, row) in zip(
+                    np.diff(ends, prepend=0.0), protocol.iterrows(), strict=True
+                )
+            ]
+            sim = {"kind": "protocol", "steps": steps}
+        case _:
+            return residual
+    scenario = Scenario(name=residual.kind, simulate=sim)
+    return GradientResidual(scenario_residual, replace(s, scenario=scenario))
 
 
 def _tree_parts(
@@ -1080,6 +1119,27 @@ class _ExactJacobian(GradientResidual):
         raise RuntimeError(msg)
 
 
+def _uncompiled_events(part: GradientResidual, backend: str) -> bool:
+    """Whether the part's model has events Native can't run."""
+    from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
+    from mxlpy.analysis._ops import Executor  # noqa: PLC0415
+
+    model = part.settings.model
+    if not getattr(model, "_events", None):
+        return False
+    try:
+        nt._compiled_model(  # noqa: SLF001
+            Executor(model, cast("Any", None), in_place=True),
+            (),
+            backend,
+            with_events=True,
+        )
+    except NativeUnsupported as e:
+        _LOGGER.info("A fit condition keeps its runner's integrator: %s", e)
+        return True
+    return False
+
+
 def _on_native(
     part: GradientResidual,
     backend: str,
@@ -1094,15 +1154,13 @@ def _on_native(
     Host experiments then integrate (and differentiate) with the same C
     solver and tolerances as the tree's nodes, whatever the runner's own
     integrator. A runner without an integrator stays as it is, and so does
-    one of a model with events, which have no sensitivities yet.
+    that of a model with events Native can't compile.
     """
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     kind = _ExactJacobian if exact else GradientResidual
     runner = part.settings.runner
-    if not hasattr(runner, "integrator") or getattr(
-        part.settings.model, "_events", None
-    ):
+    if not hasattr(runner, "integrator") or _uncompiled_events(part, backend):
         return kind(part.fn.func, part.settings) if exact else part
     method = {v: k for k, v in SOLVERS.items()}[solver]
     integrator = partial(
@@ -1231,6 +1289,8 @@ def _run_tree(
             if rc == _START_FAILED:
                 name = fit.failed_name(adapter.failed_experiment())
                 msg = f"the model can't be simulated at the start values ({name})"
+                if any(h.model.events is not None for h in fit.handles):
+                    msg += ", or one of its events has no derivative there"
                 if host.errors:
                     msg += f": {host.errors[-1]}"
                 raise _StartFailed(msg)

@@ -22,6 +22,7 @@ import json
 import math
 import re
 import sys
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -45,11 +46,14 @@ from mxlpy.integrators._native.compiled import (
     shared_augmented,
     shared_plain,
 )
+from mxlpy.integrators._native.events import event_gradients
 from mxlpy.integrators.int_native import Native
 from mxlpy.integrators.int_scipy import Scipy
 from mxlpy.types import Derived, Event
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import pandas as pd
 
 VENDOR = Path(__file__).parent / "vendor"
@@ -217,6 +221,8 @@ def _compiled(
         if m.get_raw_events():
             start = Checkpoint(0.0, m.get_initial_conditions(), {})
             model.events = nt._compiled_events(m, backend, start)
+            if wrt:
+                event_gradients(m, backend, model.events)
         # SET's functions from the vector's expressions, in its order
         symbols = {v: sympy.Symbol(f"y{i}") for i, v in enumerate(model.var_names)}
         symbols |= {p: sympy.Symbol(f"p{i}") for i, p in enumerate(low.par_names)}
@@ -462,6 +468,8 @@ EVENT_CODES = {
     "value": -112,
     "unsupported": -103,
     "not_converged": -100,
+    "grazing": -113,
+    "tied": -114,
 }
 _STEP = re.compile(r"2 \* \((.*)\) - 1")
 
@@ -552,7 +560,11 @@ def test_event_conformance(
     definition = {"fns": {}, **vec["definition"]}
     m = _event_model(definition, tmp_path / f"{name}_{solver}_{backend}.py")
     vec["model"] = name
-    vec["models"] = {name: {"definition": definition, "model": m}}
+    wrt = vec.get("wrt", [])
+    directions = list(definition["parameters"])
+    vec["models"] = {
+        name: {"definition": definition, "model": m, "directions": directions}
+    }
     for node in vec["nodes"]:
         for op in node["ops"]:
             if op["op"] == "set":
@@ -567,21 +579,30 @@ def test_event_conformance(
                     op.setdefault(key, [])
             elif op["op"] == "steady":
                 op.setdefault("sens", "ift")
-    models, _, index = _compiled(vec, backend)
+    models, sens, index = _compiled(vec, backend)
     root = Checkpoint(
         0.0,
         {k: v["initial"] for k, v in definition["variables"].items()},
         definition["parameters"],
     )
+    var = {n: i for i, n in enumerate(models[0].var_names)}
+    par = {n: i for i, n in enumerate(models[0].low.par_names)}
+    # every θ is its own value: a parameter's or an initial one's
+    seeds = np.zeros((len(wrt), len(var))), np.zeros((len(wrt), len(par)))
+    for q, k in enumerate(wrt):
+        seeds[k in par][q, (par if k in par else var)[k]] = 1.0
+    n_roots = sum(node["parent"] < 0 for node in vec["nodes"])
     rows = nt.call_tree(
         backend,
         models,
         _wire(vec, models, index),
-        [root for node in vec["nodes"] if node["parent"] < 0],
+        [root] * n_roots,
         solver=solver,
         rtol=vec["solver_rtol"],
         atol=vec["solver_atol"],
         nmax=0,
+        sens=sens,
+        root_sens=[seeds] * n_roots if wrt else None,
     )
     rtol, atol = vec["rtol"], vec["atol"]
     exp = vec["expected"]
@@ -591,8 +612,6 @@ def test_event_conformance(
             assert got == EVENT_CODES[code]
         else:
             assert got == {"ok": nt.OT_OK, "skipped": nt.OT_SKIPPED}[s]
-    var = {n: i for i, n in enumerate(models[0].var_names)}
-    par = {n: i for i, n in enumerate(models[0].low.par_names)}
     assert [int(n) for n in rows.node] == [row["node"] for row in exp["rows"]]
     # the vectors' t counts on over the runs, rows.t_local doesn't
     one_run = sum(op["op"] == "emit" for n in vec["nodes"] for op in n["ops"]) == 1
@@ -603,12 +622,71 @@ def test_event_conformance(
             assert _close(float(rows.x[r][var[k]]), v, rtol, atol), f"row {r} {k}"
         for k, v in row.get("p", {}).items():
             assert _close(float(rows.p[r][par[k]]), v, rtol, atol), f"row {r} {k}"
+        for q, w in enumerate(wrt):
+            assert rows.s is not None
+            assert rows.dp is not None
+            for k, v in row["S"][w].items():
+                got = float(rows.s[r][q, var[k]])
+                assert _close(got, v, rtol, atol), f"row {r} d{k}/d{w}"
+            for k, v in row["P"][w].items():
+                got = float(rows.dp[r][q, par[k]])
+                assert _close(got, v, rtol, atol), f"row {r} d{k}/d{w}"
     for cp in exp["checkpoints"]:
         x, p, _ = rows.checkpoints[cp["node"]]
         for k, v in cp["x"].items():
             assert _close(float(x[var[k]]), v, rtol, atol)
         for k, v in cp["p"].items():
             assert _close(float(p[par[k]]), v, rtol, atol)
+    if wrt:
+        _check_event_adjoints(vec, models, index, solver=solver, backend=backend)
+
+
+def _check_event_adjoints(
+    vec: dict[str, Any],
+    models: list[nt._Model],
+    index: dict[str, int],
+    *,
+    solver: int,
+    backend: str,
+) -> None:
+    """Every variable of every row pulled back equals its forward sensitivities."""
+    definition, exp, wrt = vec["definition"], vec["expected"], vec["wrt"]
+    [mo] = models
+    n, names = len(mo.var_names), mo.low.par_names
+    root = {
+        "x": {k: v["initial"] for k, v in definition["variables"].items()},
+        "p": definition["parameters"],
+    }
+    seed = np.array([[float(p == q) for p in names] for q in wrt])
+    code = {int(k): EVENT_CODES[c] for k, c in exp["codes"].items()}
+    steady = any(op["op"] == "steady" for node in vec["nodes"] for op in node["ops"])
+    if steady and not vec["name"].startswith("event_forward_steady_start"):
+        # an event fires on the way in all but these
+        code = {0: -115}
+    with _taped(
+        vec, models, index, [[]], [(mo, root)], [seed.ravel()],
+        solver=solver, backend=backend,
+    ) as (call, tape, rows):  # fmt: skip
+        assert [int(s) for s in rows.status] == [
+            code.get(k, nt.OT_OK) for k in range(len(rows.status))
+        ]
+        if code:
+            return
+        for r, row in enumerate(exp["rows"]):
+            for i, name in enumerate(mo.var_names):
+                cot = np.zeros(len(exp["rows"]) * n)
+                cot[r * n + i] = 1.0
+                grad, lam = np.zeros(len(wrt)), np.zeros(n)
+                args = [("doubles", cot), ("out", grad), ("out", lam)]
+                assert int(call("mxn_tree_backward", [("i", tape), *args])) == 0
+                for q, w in enumerate(wrt):
+                    got = grad[q]
+                    if w in mo.var_names:
+                        got += lam[mo.var_names.index(w)]
+                    want = row["S"][w][name]
+                    assert _close(float(got), want, vec["rtol"], vec["atol"]), (
+                        f"row {r} d{name}/d{w}"
+                    )
 
 
 def _constant(integrator: Any, _: Any) -> Any:
@@ -1097,37 +1175,29 @@ def _taped_wire(
     return w, flags, list(w.op_tau)
 
 
-@pytest.mark.parametrize(("path", "solver", "backend"), ADJOINT_CASES)
-def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
-    """The adjoint vectors through MxlPy's compiled models: rows, dθ, λ per root."""
+@contextmanager
+def _taped(  # noqa: PLR0917
+    vec: dict[str, Any],
+    models: list[nt._Model],
+    index: dict[str, int],
+    derived: list[list[str]],
+    roots: list[tuple[nt._Model, dict[str, Any]]],
+    seeds: list[np.ndarray],
+    *,
+    solver: int,
+    backend: str,
+    max_tape_bytes: float = 0.0,
+) -> Iterator[tuple[Any, int, nt.Rows]]:
+    """A taped run of the vector: the library's call, the tape's id, the rows."""
     from mxlpy.adjoint_sensitivities import _discrete  # noqa: PLC0415
     from mxlpy.adjoint_sensitivities import _native_tree as _adjoint_tree  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
-    vec = json.loads(path.read_text())
-    models, _, index = _compiled(vec, backend)
-    defs = _definitions(vec)
-    derived = [list(defs[mo.structure[0]].get("derived", {})) for mo in models]
     fns = [
-        _discrete._compile(mo.m, list(mo.low.par_names), d, backend)
+        _discrete._compile(mo.m, list(mo.low.par_names), d, backend, with_events=True)
         for mo, d in zip(models, derived, strict=True)
     ]
     wire, flags, tau = _taped_wire(vec, models, index)
-    wrt = vec["wrt"]
-    roots = [
-        (models[index[node.get("model", vec.get("model"))]], r)
-        for node, r in zip(
-            [n for n in vec["nodes"] if n["parent"] < 0], vec["roots"], strict=True
-        )
-    ]
-    seeds = []
-    for mo, _ in roots:
-        p = np.zeros((len(wrt), len(mo.low.par_names)))
-        for q, name in enumerate(wrt):
-            if name in mo.low.par_names:
-                p[q, mo.low.par_names.index(name)] = 1.0
-        seeds.append(p.ravel())
-    exp = vec["expected"]
     call = library(backend)
     tape = np.full(1, -1, dtype=np.int32)
     with _LOCK:
@@ -1156,56 +1226,83 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
                         ("doubles", np.concatenate(seeds)),
                         ("doubles", np.array([r.get("offset", 0.0) for _, r in roots])),
                         ("i", solver), ("d", vec["solver_rtol"]),
-                        ("d", vec["solver_atol"]), ("i", 0), ("i", len(wrt)),
-                        ("d", 0.0), ("iout", tape),
+                        ("d", vec["solver_atol"]), ("i", 0), ("i", len(vec["wrt"])),
+                        ("d", max_tape_bytes), ("iout", tape),
                     ],
                 )
             )  # fmt: skip
             assert rc == 0
-            rows = nt.read_rows(call, models, wire, 0)
-            sizes = [
-                len(models[int(m)].var_names) + len(derived[int(m)]) for m in rows.model
-            ]
-            assert int(call("mxn_tape_cot_len", [("i", int(tape[0]))])) == sum(sizes)
-            cot = np.zeros(max(sum(sizes), 1))
-            at = 0
-            for r, given in enumerate(vec.get("cotangents", [])):
-                m = int(rows.model[r])
-                slots = [*models[m].var_names, *derived[m]]
-                for name, v in given.items():
-                    cot[at + slots.index(name)] = v
-                at += sizes[r]
-            grad = np.zeros(max(len(wrt), 1))
-            lam = np.zeros(max(sum(len(mo.var_names) for mo, _ in roots), 1))
-            back = int(
-                call(
-                    "mxn_tree_backward",
-                    [
-                        ("i", int(tape[0])),
-                        ("doubles", cot),
-                        ("out", grad),
-                        ("out", lam),
-                    ],
-                )
-            )
-            node = int(call("mxn_tape_failed_node", [("i", int(tape[0]))]))
-            again = grad.copy()
-            back2 = int(
-                call(
-                    "mxn_tree_backward",
-                    [
-                        ("i", int(tape[0])),
-                        ("doubles", cot),
-                        ("out", again),
-                        ("out", lam),
-                    ],
-                )
-            )
+            yield call, int(tape[0]), nt.read_rows(call, models, wire, 0)
         finally:
             call("mxn_tape_free", [("i", int(tape[0]))])
             call("mxn_tree_free", [])
             for h in handles:
                 call("mxn_model_remove", [("i", h)])
+
+
+@pytest.mark.parametrize(("path", "solver", "backend"), ADJOINT_CASES)
+def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
+    """The adjoint vectors through MxlPy's compiled models: rows, dθ, λ per root."""
+    vec = json.loads(path.read_text())
+    models, _, index = _compiled(vec, backend)
+    defs = _definitions(vec)
+    derived = [list(defs[mo.structure[0]].get("derived", {})) for mo in models]
+    wrt = vec["wrt"]
+    roots = [
+        (models[index[node.get("model", vec.get("model"))]], r)
+        for node, r in zip(
+            [n for n in vec["nodes"] if n["parent"] < 0], vec["roots"], strict=True
+        )
+    ]
+    seeds = []
+    for mo, _ in roots:
+        p = np.zeros((len(wrt), len(mo.low.par_names)))
+        for q, name in enumerate(wrt):
+            if name in mo.low.par_names:
+                p[q, mo.low.par_names.index(name)] = 1.0
+        seeds.append(p.ravel())
+    exp = vec["expected"]
+    with _taped(
+        vec, models, index, derived, roots, seeds, solver=solver, backend=backend
+    ) as (call, tape, rows):
+        sizes = [
+            len(models[int(m)].var_names) + len(derived[int(m)]) for m in rows.model
+        ]
+        assert int(call("mxn_tape_cot_len", [("i", tape)])) == sum(sizes)
+        cot = np.zeros(max(sum(sizes), 1))
+        at = 0
+        for r, given in enumerate(vec.get("cotangents", [])):
+            m = int(rows.model[r])
+            slots = [*models[m].var_names, *derived[m]]
+            for name, v in given.items():
+                cot[at + slots.index(name)] = v
+            at += sizes[r]
+        grad = np.zeros(max(len(wrt), 1))
+        lam = np.zeros(max(sum(len(mo.var_names) for mo, _ in roots), 1))
+        back = int(
+            call(
+                "mxn_tree_backward",
+                [
+                    ("i", tape),
+                    ("doubles", cot),
+                    ("out", grad),
+                    ("out", lam),
+                ],
+            )
+        )
+        node = int(call("mxn_tape_failed_node", [("i", tape)]))
+        again = grad.copy()
+        back2 = int(
+            call(
+                "mxn_tree_backward",
+                [
+                    ("i", tape),
+                    ("doubles", cot),
+                    ("out", again),
+                    ("out", lam),
+                ],
+            )
+        )
     rtol, atol = vec["rtol"], vec["atol"]
     for k, s in enumerate(exp["status"]):
         got = int(rows.status[k])

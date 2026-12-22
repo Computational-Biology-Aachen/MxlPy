@@ -1,0 +1,249 @@
+{
+ "name": "event_forward_moving_end",
+ "description": "A dose, then a step whose fitted end changes the rate.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 2.0
+   }
+  },
+  "parameters": {
+   "k": 0.5,
+   "dose": 3.0,
+   "at": 1.0,
+   "end": 2.0
+  },
+  "events": [
+   {
+    "trigger": "time - at",
+    "roots": [
+     {
+      "expr": "time - at",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - at) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "x + dose"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      1.5
+     ],
+     "tau": {
+      "start": {},
+      "end": {
+       "end": 1.0
+      },
+      "offset": {}
+     }
+    },
+    {
+     "op": "set",
+     "params": {
+      "k": 3.0
+     },
+     "variables": {}
+    },
+    {
+     "op": "integrate",
+     "t_end": 3.0,
+     "grid": [
+      2.5,
+      3.0
+     ],
+     "tau": {
+      "start": {
+       "end": 1.0
+      },
+      "end": {},
+      "offset": {}
+     }
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 1.5576015661428098
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -0.7788007830714049
+     },
+     "dose": {
+      "x": 0.0
+     },
+     "at": {
+      "x": 0.0
+     },
+     "end": {
+      "x": 0.0
+     },
+     "x": {
+      "x": 0.7788007830714049
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "at": {},
+     "end": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 3.281135454696244
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -2.5853008328301517
+     },
+     "dose": {
+      "x": 0.7788007830714049
+     },
+     "at": {
+      "x": 1.1682011746071073
+     },
+     "end": {
+      "x": 0.0
+     },
+     "x": {
+      "x": 0.4723665527410147
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "at": {},
+     "end": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.5,
+    "x": {
+     "x": 0.5701758469576357
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -0.7343458442054333
+     },
+     "dose": {
+      "x": 0.1353352832366127
+     },
+     "at": {
+      "x": 0.20300292485491903
+     },
+     "end": {
+      "x": 1.425439617394089
+     },
+     "x": {
+      "x": 0.08208499862389879
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "at": {},
+     "end": {},
+     "x": {}
+    }
+   },
+   {
+    "node": 0,
+    "t": 3.0,
+    "x": {
+     "x": 0.12722342804442388
+    },
+    "p": {},
+    "S": {
+     "k": {
+      "x": -0.16385470582189224
+     },
+     "dose": {
+      "x": 0.030197383422318504
+     },
+     "at": {
+      "x": 0.045296075133477755
+     },
+     "end": {
+      "x": 0.3180585701110597
+     },
+     "x": {
+      "x": 0.018315638888734182
+     }
+    },
+    "P": {
+     "k": {},
+     "dose": {},
+     "at": {},
+     "end": {},
+     "x": {}
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "k",
+  "dose",
+  "at",
+  "end",
+  "x"
+ ]
+}

@@ -20,6 +20,7 @@ from mxlpy._computed_names import (
 )
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._events import event_parameters, model_events
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.parallel import parallelise
 from mxlpy.simulation import _own_parameters
@@ -913,8 +914,18 @@ def _unsupported(
     """
     from mxlpy.forward_sensitivities import _native  # noqa: PLC0415
 
-    if getattr(model, "_events", None):
-        return "the model has events"
+    if model_events(model):
+        # only mxl-solvers' op-tree executor carries sensitivities through them
+        from mxlpy.analysis._native_tree import solver_settings  # noqa: PLC0415
+        from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
+            NativeUnsupported,
+        )
+
+        try:
+            solver_settings(integrator)
+        except NativeUnsupported as e:
+            return f"the model has events, which need the Native integrator ({e})"
+        return None
     base = _base_integrator(integrator)
     if (
         not steady_state
@@ -963,7 +974,12 @@ def _resolve(
 
     try:
         return _setup(
-            model, wrt, outputs, y0_from_model=y0_from_model, displacement=displacement
+            model,
+            wrt,
+            outputs,
+            y0_from_model=y0_from_model,
+            displacement=displacement,
+            also=event_parameters(model),
         ), outputs
     except NativeBackendUnusable:
         raise  # the user named the backend: no silent fallback
@@ -974,6 +990,51 @@ def _resolve(
             f"Using finite-difference sensitivities, as the model can't be differentiated symbolically: {e}"
         )
         return None, outputs
+
+
+def _through_events(
+    model: DynamicModel,
+    ops: list[Any],
+    wrt: list[str],
+    *,
+    setup: _Setup,
+    integrator: IntegratorType,
+    columns: list[str],
+    y0: dict[str, float] | None,
+    method: ForwardMethod,
+    tolerance: float = 1e-6,
+    rel_norm: bool = False,
+) -> Result[ForwardSensitivities] | None:
+    """Sensitivities of a model with events, in C; None: finite differences are needed."""
+    from mxlpy.analysis._conditions import run_sensitivities  # noqa: PLC0415
+    from mxlpy.analysis._ops import NoEventSensitivities  # noqa: PLC0415
+
+    try:
+        res = run_sensitivities(
+            model,
+            ops,
+            setup,
+            wrt,
+            integrator,
+            y0=y0,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+        )
+    except NoEventSensitivities as e:
+        if method == "forward":
+            msg = f"Forward sensitivities aren't supported, as {e}"
+            raise ValueError(msg) from e
+        _warn_once(f"Using finite-difference sensitivities, as {e}")
+        return None
+    if isinstance(sens := res.value, Exception):
+        return res
+    return Result(
+        ForwardSensitivities(
+            simulated=sens.simulated.loc[:, columns],
+            derivatives={k: v.loc[:, columns] for k, v in sens.derivatives.items()},
+            method="forward",
+        )
+    )
 
 
 def time_course(
@@ -1017,9 +1078,10 @@ def time_course(
         augmented system, ignoring `jacobian_method`), `finite_difference`
         perturbs every parameter and simulates again, `auto` uses forward
         sensitivities unless the model can't be differentiated symbolically,
-        has events, Native can't compile the sensitivity equations or another
-        integrator compiles the model (e.g. `Diffrax`): finite differences
-        then, with a warning. `forward` raises in these cases. `auto` also
+        has events and the integrator isn't `Native`, Native can't compile the
+        sensitivity equations or another integrator compiles the model (e.g.
+        `Diffrax`): finite differences then, with a warning. `forward` raises
+        in these cases. `auto` also
         uses finite differences, without a warning, for Native with Radau when
         the augmented system has more than 300 states and sensitivities, where
         they are faster (Radau factorises the whole system nearly every step;
@@ -1058,7 +1120,23 @@ def time_course(
     )
     columns = model.get_variable_names() + outputs
 
-    if setup is not None:
+    if setup is not None and model_events(model):
+        from mxlpy.analysis._ops import Emit, IntegrateTo  # noqa: PLC0415
+
+        times = tuple(float(t) for t in np.unique(time_points))
+        res = _through_events(
+            model,
+            [IntegrateTo(times[-1], t_eval=times), Emit("time_course", times)],
+            wrt,
+            setup=setup,
+            integrator=integrator,
+            columns=columns,
+            y0=y0,
+            method=method,
+        )
+        if res is not None:
+            return res
+    elif setup is not None:
         start = model.get_initial_conditions() if y0 is None else y0
         try:
             res = _forward_time_course(
@@ -1149,11 +1227,12 @@ def steady_state(
         Derived quantities and reactions to include. Defaults to all
     method
         `forward` uses the implicit function theorem at the steady state the
-        integrator finds (any integrator, `Native` included),
-        `finite_difference` perturbs every parameter and simulates again,
-        `auto` uses forward sensitivities unless the model can't be
-        differentiated symbolically or has events: finite differences then,
-        with a warning. `forward` raises in these cases
+        integrator finds (any integrator, but only `Native` for models with
+        events), `finite_difference` perturbs every parameter and simulates
+        again, `auto` uses forward sensitivities unless the model can't be
+        differentiated symbolically or has events and the integrator isn't
+        `Native`: finite differences then, with a warning. `forward` raises
+        in these cases
     displacement
         Relative step for the finite differences. Too small steps amplify the
         integration error, ~ (integrator tolerance) ** (1/3) works well. Too
@@ -1191,7 +1270,24 @@ def steady_state(
     )
     columns = model.get_variable_names() + outputs
 
-    if setup is not None:
+    if setup is not None and model_events(model):
+        from mxlpy.analysis._ops import Emit, ToSteadyState  # noqa: PLC0415
+
+        res = _through_events(
+            model,
+            [ToSteadyState(), Emit("steady_state")],
+            wrt,
+            setup=setup,
+            integrator=integrator,
+            columns=columns,
+            y0=y0,
+            method=method,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+        )
+        if res is not None:
+            return res
+    elif setup is not None:
         start = model.get_initial_conditions() if y0 is None else y0
         res = _forward_steady_state(
             model,

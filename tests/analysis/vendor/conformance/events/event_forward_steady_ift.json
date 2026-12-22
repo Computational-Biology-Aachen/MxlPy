@@ -1,0 +1,162 @@
+{
+ "name": "event_forward_steady_ift",
+ "description": "An event on the way to a steady state changes the conserved total and a parameter.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "kr * y - kf * x",
+    "initial": 3.0
+   },
+   "y": {
+    "rhs": "kf * x - kr * y",
+    "initial": 0.5
+   }
+  },
+  "parameters": {
+   "kf": 1.0,
+   "kr": 0.5,
+   "dose": 2.0,
+   "th": 2.0
+  },
+  "events": [
+   {
+    "trigger": "x - th",
+    "roots": [
+     {
+      "expr": "x - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - th) < 0",
+    "direction": "falling",
+    "once": true,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "x + dose",
+     "kf": "2 * kr"
+    }
+   }
+  ],
+  "link": [
+   [
+    1.0,
+    1.0
+   ]
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-08,
+     "t_max": 1000.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 1.8333333333333333,
+     "y": 3.6666666666666665
+    },
+    "p": {
+     "kf": 1.0
+    },
+    "S": {
+     "kf": {
+      "x": 0.0,
+      "y": 0.0
+     },
+     "kr": {
+      "x": 0.0,
+      "y": 0.0
+     },
+     "dose": {
+      "x": 0.33333333333333337,
+      "y": 0.6666666666666667
+     },
+     "th": {
+      "x": 0.0,
+      "y": 0.0
+     },
+     "x": {
+      "x": 0.33333333333333337,
+      "y": 0.6666666666666667
+     },
+     "y": {
+      "x": 0.33333333333333337,
+      "y": 0.6666666666666667
+     }
+    },
+    "P": {
+     "kf": {
+      "kf": 0.0
+     },
+     "kr": {
+      "kf": 2.0
+     },
+     "dose": {
+      "kf": 0.0
+     },
+     "th": {
+      "kf": 0.0
+     },
+     "x": {
+      "kf": 0.0
+     },
+     "y": {
+      "kf": 0.0
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "kf",
+  "kr",
+  "dose",
+  "th",
+  "x",
+  "y"
+ ]
+}

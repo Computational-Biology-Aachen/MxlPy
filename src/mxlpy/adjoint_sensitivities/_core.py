@@ -30,6 +30,7 @@ from mxlpy.forward_sensitivities._core import (
     _warn_once,
 )
 from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.simulator import Simulator, _normalise_protocol_index
 from mxlpy.symbolic.jacobian import (
@@ -1040,6 +1041,11 @@ def _check_times(times: Array) -> None:
 ###############################################################################
 
 
+_EVENT_ADJOINTS = (
+    "Models with events only have discrete adjoints, with the Native integrator"
+)
+
+
 def uses_adjoint(
     model: DynamicModel,
     n_wrt: int,
@@ -1053,13 +1059,13 @@ def uses_adjoint(
     can't integrate forward sensitivities, so these would fall back to finite
     differences). Otherwise from `ADJOINT_THRESHOLD` variables x parameters /
     initial values on, and for protocols (whose adjoints run per step) from
-    `PROTOCOL_ADJOINT_THRESHOLD` parameters / initial values on. Never for
-    models with events.
+    `PROTOCOL_ADJOINT_THRESHOLD` parameters / initial values on. Models with
+    events only have adjoints with `Native`.
     """
-    if getattr(model, "_events", None):
-        return False
     if integrator is not None and _discrete.supports(integrator):
         return True
+    if model_events(model):
+        return False
     if protocol:
         return n_wrt >= PROTOCOL_ADJOINT_THRESHOLD
     return len(model.get_variable_names()) * n_wrt >= ADJOINT_THRESHOLD
@@ -1074,14 +1080,17 @@ def _candidates(
     protocol: bool,
 ) -> list[_Method]:
     """Methods to try in order; only the last one's errors propagate."""
-    events = bool(getattr(model, "_events", None))
-    # protocols: forward sensitivities over their ops (#288 Phase 2c), but
-    # not through events
-    fallback: _Method = "finite_difference" if protocol and events else "forward"
+    events = bool(model_events(model))
+    # protocols: forward sensitivities over their ops (#288 Phase 2c), which
+    # raise where a model's events can't be differentiated
+    fallback: list[_Method] = ["forward"]
+    if protocol and events:
+        fallback.append("finite_difference")
     discrete = _discrete.supports(integrator)
-    if method in ("adjoint", "discrete_adjoint", "continuous_adjoint") and events:
-        msg = "Adjoint sensitivities aren't supported for models with events"
-        raise ValueError(msg)
+    if events and (
+        method == "continuous_adjoint" or (method == "adjoint" and not discrete)
+    ):
+        raise ValueError(_EVENT_ADJOINTS)
     if method == "discrete_adjoint":
         if not discrete:
             from mxlpy.integrators._native.backends import installed  # noqa: PLC0415
@@ -1095,20 +1104,17 @@ def _candidates(
         return ["continuous_adjoint"]
     adjoints: list[_Method] = [
         *(["discrete_adjoint"] if discrete else []),
-        "continuous_adjoint",
+        *([] if events else ["continuous_adjoint"]),
     ]
     if method == "adjoint":
         return adjoints
     if method == "forward":
-        if protocol and events:
-            msg = "Forward sensitivities of protocols don't support events, use finite_difference"
-            raise ValueError(msg)
         return ["forward"]
     if method == "finite_difference":
         return ["finite_difference"]
     if uses_adjoint(model, n_wrt, integrator, protocol=protocol):
-        return [*adjoints, fallback]
-    return [fallback]
+        return [*adjoints, *fallback]
+    return fallback
 
 
 ###############################################################################
@@ -1165,7 +1171,7 @@ def time_course_pullback(
         `forward` and `finite_difference` contract forward sensitivities (see
         `forward_sensitivities`); `auto` uses adjoints for large problems and
         `Native` (see `uses_adjoint`) and forward sensitivities otherwise, or if
-        adjoints aren't possible (models with events)
+        adjoints aren't possible (models with events outside `Native`)
     displacement
         Relative step of the finite differences of initial assignments
 
@@ -1232,8 +1238,9 @@ def protocol_time_course_pullback(
         Integrator, as for `time_course_pullback`
     method
         As for `time_course_pullback`: `auto` uses adjoints where they are
-        cheaper (see `uses_adjoint`) and forward sensitivities otherwise, or
-        finite differences for models with events. Adjoints and forward
+        cheaper (see `uses_adjoint`) and forward sensitivities otherwise
+        (finite differences where they can't be computed for a model's
+        events). Adjoints and forward
         sensitivities run over the protocol's ops, a fresh IVP per step
         (#288 Phase 2c; with `Native`, the discrete adjoint is one taped
         C op-tree run), whose gradient is that of this split computation
@@ -1295,9 +1302,6 @@ def _time_course_pullback(
     candidates = _candidates(
         method, model, len(wrt), integrator, protocol=protocol is not None
     )
-    if method == "auto" and protocol is not None and getattr(model, "_events", None):
-        # Without events, auto would use forward sensitivities or adjoints
-        _warn_once("Using finite-difference sensitivities, as the model has events")
     return _first_pullback(
         candidates,
         (),
@@ -1365,9 +1369,12 @@ def _fall_back(candidate: _Method, fallback: _Method, error: Exception) -> None:
     """Report trying the next method; warns once on reaching finite differences."""
     _LOGGER.debug("Using %s instead of %s: %s", fallback, candidate, error)
     if fallback == "finite_difference":
-        _warn_once(
-            f"Using finite-difference sensitivities, as the {candidate} method failed"
-        )
+        from mxlpy.analysis._ops import NoEventSensitivities  # noqa: PLC0415
+
+        why = f"the {candidate} method failed"
+        if isinstance(error, NoEventSensitivities):
+            why = str(error)
+        _warn_once(f"Using finite-difference sensitivities, as {why}")
 
 
 def _build(
@@ -1399,6 +1406,20 @@ def _build(
             y0=y0,
             integrator=integrator,
             method=method,
+            displacement=displacement,
+        )
+    if method == "discrete_adjoint" and model_events(model):
+        from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
+            _event_time_course_pullback,
+        )
+
+        return _event_time_course_pullback(
+            model,
+            times,
+            wrt,
+            columns,
+            y0=y0,
+            integrator=integrator,
             displacement=displacement,
         )
     if method == "discrete_adjoint":
@@ -1674,7 +1695,8 @@ def steady_state_pullback(
     method
         Any adjoint method solves the adjoint system, `forward` and
         `finite_difference` contract forward sensitivities, `auto` uses the
-        adjoint unless the model can't be differentiated symbolically
+        adjoint unless the model can't be differentiated symbolically or has
+        events (whose adjoints need `Native` and fail if one fires on the way)
     displacement
         Relative step of the finite differences of initial assignments
     tolerance
@@ -1692,7 +1714,12 @@ def steady_state_pullback(
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)
-    if method in ("auto", "adjoint", "discrete_adjoint", "continuous_adjoint"):
+    if method == "continuous_adjoint" and model_events(model):
+        raise ValueError(_EVENT_ADJOINTS)
+    # an event on the way to the steady state has no adjoint, so auto doesn't try
+    if method in ("adjoint", "discrete_adjoint", "continuous_adjoint") or (
+        method == "auto" and not model_events(model)
+    ):
         try:
             return _adjoint_steady_state(
                 model,
@@ -1812,9 +1839,23 @@ def _adjoint_steady_state(
     with `Aᵀ μ = w` (minimum-norm least squares, as `A` has more rows than
     columns), one solve for all parameters.
     """
-    if getattr(model, "_events", None):
-        msg = "Adjoint sensitivities aren't supported for models with events"
-        raise ValueError(msg)
+    if model_events(model):
+        if not _discrete.supports(integrator):
+            raise ValueError(_EVENT_ADJOINTS)
+        from mxlpy.adjoint_sensitivities._tree import (  # noqa: PLC0415
+            _event_steady_state_pullback,
+        )
+
+        return _event_steady_state_pullback(
+            model,
+            wrt,
+            columns,
+            y0=y0,
+            integrator=integrator,
+            displacement=displacement,
+            tolerance=tolerance,
+            rel_norm=rel_norm,
+        )
     var_names = model.get_variable_names()
     outputs = [c for c in columns if c not in var_names]
     compiled_wrt, chain, s0 = _chain_factors(

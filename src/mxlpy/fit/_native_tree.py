@@ -24,7 +24,8 @@ rejection cap stay in C. Each fit logs (INFO) which conditions run on the
 host and why.
 
 Host experiments (`_reason`, `_add_part`): a condition that isn't an
-analysis scenario, a model without dynamics or with events, expression step
+analysis scenario, a model without dynamics, events Native can't
+differentiate, expression step
 durations (moving switch times, Phase 3b), initial assignments (their chain
 factors run in Python), fitted initial values, a `postprocess_fn`, noise or data the compiled residual can't express, data times that
 don't map one to one onto the recorded run, data of a target the run's
@@ -43,8 +44,8 @@ at the start, the fit fails naming the condition). It takes initial
 assignments, fitted initial values and a `postprocess_fn` too (the function
 alone is differenced, along the exact sensitivities of what it takes). A
 node of it that `run_forward` refuses runs on the Python carrier, with a
-warning. Models with events (no sensitivities yet) and conditions without
-exact sensitivities (`_inexact`) stay Python hosts.
+warning (or by finite differences, if its model has events). Conditions
+without exact sensitivities (`_inexact`) stay Python hosts.
 """
 
 from __future__ import annotations
@@ -63,15 +64,18 @@ from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy.analysis import _native_tree as nt
 from mxlpy.analysis._conditions import _ops, _retimed
+from mxlpy.analysis._model import Ids
 from mxlpy.analysis._ops import (
     Discard,
     Emit,
     Executor,
     IntegrateTo,
     Restart,
+    SetValues,
     ToSteadyState,
 )
 from mxlpy.analysis._switch_times import bind_durations, moves
+from mxlpy.integrators._events import event_parameters
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     initial_values,
@@ -186,8 +190,6 @@ def _reason(residual: GradientResidual) -> str | None:
         return "it isn't an analysis scenario"
     if not isinstance(model, (KineticModelBuilder, OdeModelBuilder)):
         return "the model has no dynamics"
-    if getattr(model, "_events", None):
-        return "the model has events"
     if moves(s.scenario):
         return MOVING
     if s.v_names:
@@ -232,17 +234,20 @@ def _model_for(
     mo: nt._Model,
     source: dict[str, str],
     keys: dict[tuple[Any, ...], int],
+    also: frozenset[str] = frozenset(),
 ) -> int:
     """The handle of a structure's model and the fitted names it reads (registered once).
 
     `source`: model parameter -> the fitted name it takes its value from;
     the structure reads those it has (an edit may drop one). The sensitivity
     directions follow θ's order, so `aug_direct` applies whenever the
-    structure reads every fitted name.
+    structure reads every fitted name; the parameters its events assign and
+    `also`, those the chain sets by expression, come after them.
     """
     low = mo.low
     reads = {k: v for k, v in source.items() if k in low.par_names}
-    key = (id(mo.rhs), tuple(sorted(reads.items())))
+    extra = [k for k in low.par_names if k in also and k not in reads]
+    key = (id(mo.rhs), id(mo.events), tuple(sorted(reads.items())), tuple(extra))
     if (h := keys.get(key)) is not None:
         return h
     by_theta = {v: k for k, v in reads.items()}
@@ -250,6 +255,8 @@ def _model_for(
         msg = "two parameters take the value of one fitted name"
         raise NativeUnsupported(msg)
     names = [by_theta[t] for t in fit.theta if t in by_theta]
+    names += [k for k in event_parameters(mo.m) if k not in names]
+    names += [k for k in extra if k not in names]
     model = replace(mo, fns=[])
     keys[key] = len(fit.handles)
     fit.handles.append(
@@ -359,13 +366,23 @@ def _add_part(
     # every structure of the chain: its handle, and this part's values of it
     executor = Executor(model, cast("Any", None), in_place=True)
     own: dict[int, nt._Model] = {}
+    ids = Ids.of(model)
+    by_expression = frozenset(
+        ids.name(k)
+        for op in itertools.chain(ops, *map(_ops, chain[:-1]))
+        if isinstance(op, SetValues)
+        for k, v in op.parameters.items()
+        if not isinstance(v, (int, float))
+    )
     handle_of: dict[tuple[str, ...], int] = {}
 
     def resolve(current: int, structure: tuple[str, ...]) -> int:
         del current
         if (h := handle_of.get(structure)) is None:
-            mo = nt._compiled_model(executor, structure, fit.backend)  # noqa: SLF001
-            h = handle_of[structure] = _model_for(fit, mo, source, keys)
+            mo = nt._compiled_model(  # noqa: SLF001
+                executor, structure, fit.backend, with_events=True
+            )
+            h = handle_of[structure] = _model_for(fit, mo, source, keys, by_expression)
             own[h] = mo
         return h
 
@@ -572,7 +589,7 @@ def build(
         # moving conditions alone: a tree without nodes (C needs one model)
         residual, source, _ = parts[fit.hosts[0].index]
         executor = Executor(residual.settings.model, cast("Any", None), in_place=True)
-        mo = nt._compiled_model(executor, (), fit.backend)  # noqa: SLF001
+        mo = nt._compiled_model(executor, (), fit.backend, with_events=True)  # noqa: SLF001
         _model_for(fit, mo, source, keys)
     for p, name in zip(fit.hosts, fit.host_names, strict=True):
         where = "re-lowered at every θ (native host)" if p.native else "in Python"

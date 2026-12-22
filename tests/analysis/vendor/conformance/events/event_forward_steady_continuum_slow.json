@@ -1,0 +1,172 @@
+{
+ "name": "event_forward_steady_continuum_slow",
+ "description": "A continuum of steady states whose states settle before their sensitivities.",
+ "definition": {
+  "variables": {
+   "a": {
+    "rhs": "-k * a",
+    "initial": 2.0
+   },
+   "b": {
+    "rhs": "k * a",
+    "initial": 0.5
+   },
+   "z": {
+    "rhs": "0.1 * (c - z)",
+    "initial": 1.5
+   }
+  },
+  "parameters": {
+   "k": 1.0,
+   "th": 0.7,
+   "c": 1.5
+  },
+  "events": [
+   {
+    "trigger": "a - th",
+    "roots": [
+     {
+      "expr": "a - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(a - th) < 0",
+    "direction": "falling",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "k": "0"
+    }
+   }
+  ],
+  "link": [
+   [
+    1.0,
+    1.0,
+    0.0
+   ]
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-07,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "rhs",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-08,
+     "t_max": 10000.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "a": 0.7,
+     "b": 1.8,
+     "z": 1.5
+    },
+    "p": {
+     "k": 0.0
+    },
+    "S": {
+     "k": {
+      "a": 0.0,
+      "b": 0.0,
+      "z": 0.0
+     },
+     "th": {
+      "a": 1.0,
+      "b": -1.0,
+      "z": 0.0
+     },
+     "c": {
+      "a": 0.0,
+      "b": 0.0,
+      "z": 1.0
+     },
+     "a": {
+      "a": 0.0,
+      "b": 1.0,
+      "z": 0.0
+     },
+     "b": {
+      "a": 0.0,
+      "b": 1.0,
+      "z": 0.0
+     },
+     "z": {
+      "a": 0.0,
+      "b": 0.0,
+      "z": 0.0
+     }
+    },
+    "P": {
+     "k": {
+      "k": 0.0
+     },
+     "th": {
+      "k": 0.0
+     },
+     "c": {
+      "k": 0.0
+     },
+     "a": {
+      "k": 0.0
+     },
+     "b": {
+      "k": 0.0
+     },
+     "z": {
+      "k": 0.0
+     }
+    }
+   }
+  ],
+  "checkpoints": []
+ },
+ "wrt": [
+  "k",
+  "th",
+  "c",
+  "a",
+  "b",
+  "z"
+ ]
+}

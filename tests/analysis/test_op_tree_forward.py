@@ -257,11 +257,18 @@ def test_run_forward_raises_for_python(ops: tuple[Any, ...], reason: str) -> Non
     assert carrier.recorded == before["recorded"]
 
 
-def test_forward_events_run_in_python() -> None:
+def test_events_never_run_in_python() -> None:
+    """The Python carrier has no jumps: it refuses instead of leaving them out."""
     ex = _forward_executor()
-    ex.model._events = {"e": object()}  # type: ignore[attr-defined]
-    with pytest.raises(NativeUnsupported, match="events"):
-        _native_tree.run_forward(ex, _run(*RUN), ex.initial())
+    ex.model.add_event(  # type: ignore[attr-defined]
+        "e",
+        lambda t: t - 0.5,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=lambda x: x + 1, args=["x"])},
+    )
+    ex.native = False
+    with pytest.raises(_ops.NoEventSensitivities, match="run in Python"):
+        ex.run(_run(*RUN), ex.initial(), None, record=True)
 
 
 def test_singular_steady_state_runs_in_python(caplog: pytest.LogCaptureFixture) -> None:
