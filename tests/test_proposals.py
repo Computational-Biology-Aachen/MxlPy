@@ -121,6 +121,8 @@ def _check(
     )
 
 
+# Takes about a minute on one core, in the setup of whichever test a worker runs
+# first: every test that uses it needs a longer timeout
 @pytest.fixture(scope="module")
 def degradation() -> select.Adequacy:
     return _check(_degrading(), select.CorrectionLibrary(additive=["P"]))
@@ -330,6 +332,7 @@ def test_missing_degradation_is_proposed(
     assert "base" not in degradation_proposals.rivals(include_base=False)
 
 
+@pytest.mark.timeout(900)
 def test_input_validation(degradation: select.Adequacy) -> None:
     for kwargs in ({"max_terms": 0}, {"n_proposals": 0}):
         with pytest.raises(ValueError, match="at least 1"):
@@ -342,6 +345,7 @@ def test_input_validation(degradation: select.Adequacy) -> None:
         select.propose_mechanisms(degradation, correction="base")
 
 
+@pytest.mark.timeout(900)
 def test_zero_correction_has_nothing_to_explain(
     degradation: select.Adequacy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -352,6 +356,7 @@ def test_zero_correction_has_nothing_to_explain(
         select.propose_mechanisms(degradation, correction="additive P")
 
 
+@pytest.mark.timeout(900)
 def test_dense_rows(degradation: select.Adequacy) -> None:
     rows = _proposals._states(degradation, "additive P")
     assert list(rows.states.columns) == ["S", "P"]  # no inputs: same parameters
@@ -437,6 +442,7 @@ def test_missing_intermediate_is_proposed() -> None:
     assert model.get_parameter_values()["kz_v1_P"] == pytest.approx(0.7, rel=0.1)
 
 
+@pytest.mark.timeout(900)
 def test_not_best_correction_warns(
     degradation: select.Adequacy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -559,6 +565,7 @@ def test_build_model_avoids_existing_names() -> None:
     assert set(proposal.p0) == {"k_mass_action_P_P_2"}
 
 
+@pytest.mark.timeout(900)
 def test_dense_rows_stay_inside_the_data_range(degradation: select.Adequacy) -> None:
     late = {}
     for k, c in as_conditions(degradation._data).items():
