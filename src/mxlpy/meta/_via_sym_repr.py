@@ -2014,12 +2014,6 @@ def generate_model_code_mxlweb(
 
     name_map = canonical_identifier_map(model.ids)
     subs = {sympy.Symbol(k): sympy.Symbol(v) for k, v in name_map.items()}
-    if events := _event_names(model):
-        msg = (
-            f"mxlweb has no events, can't export {sorted(events)}; "
-            "remove them on a copy (remove_event) to export the model without"
-        )
-        raise NotImplementedError(msg)
     sr = model_to_symbolic_repr(model, custom_fns=custom_fns)
     if sr.terms:
         msg = f"mxlweb has no generic terms, can't export {sorted(sr.terms)}"
@@ -2256,6 +2250,42 @@ def generate_model_code_mxlweb(
                 )
         return "\n".join(out)
 
+    def _gen_event(k: str, el: SymbolicEvent) -> str:
+        def expr(v: float | SymbolicFn) -> str:
+            return (
+                sympy_to_inline_mxlweb(v.expr, used, subs)
+                if isinstance(v, SymbolicFn)
+                else repr(v)
+            )
+
+        assignments = "".join(
+            f'          "{name_map[target]}": {expr(fn)},\n'
+            for target, fn in el.assignments.items()
+        )
+        fields = [
+            f"trigger: {expr(el.trigger)}",
+            f"assignments: {{\n{assignments}        }}",
+            f'direction: "{el.direction}"',
+        ]
+        if el.once:
+            fields.append("once: true")
+        if isinstance(el.delay, SymbolicFn) or el.delay > 0:
+            fields.append(f"delay: {expr(el.delay)}")
+        if el.condition is not None:
+            fields.append(f"condition: {expr(el.condition)}")
+        if el.priority is not None:
+            fields.append(f"priority: {expr(el.priority)}")
+        if el.fire_at_initial_time:
+            fields.append("fireAtInitialTime: true")
+        if el.values_at != "trigger":
+            fields.append(f'valuesAt: "{el.values_at}"')
+        if not el.persistent_trigger:
+            fields.append("persistentTrigger: false")
+        if name_map[k] != k:
+            fields.append(f"displayName: {k!r}")
+        body = "".join(f"        {f},\n" for f in fields)
+        return f'      .addEvent("{name_map[k]}", {{\n{body}      }})'
+
     def _gen_data(k: str) -> str:
         name = name_map[k]
         tex_name = tex_names.get(k, valid_tex_identifier(k))
@@ -2279,6 +2309,7 @@ def generate_model_code_mxlweb(
         lines.extend(_gen_rxn(k, v, used, subs) for k, v in sr.reactions.items())
     lines.extend(_gen_srg(v, used, subs) for v in sr.surrogates.values())
     lines.extend(_gen_rdo(k, v, used, subs) for k, v in sr.readouts.items())
+    lines.extend(_gen_event(k, v) for k, v in sr.events.items())
     lines[:0] = [
         f'      .addCustomUnit("{k}", {json.dumps(v)})' for k, v in unit_customs.items()
     ]

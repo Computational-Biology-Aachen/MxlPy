@@ -1,10 +1,10 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Event support of the exports: mxlweb raises, RHS / LaTeX diff warn, LaTeX keeps them."""
+"""Event support of the exports: mxlweb and LaTeX keep them, RHS / LaTeX diff warn."""
 
 from __future__ import annotations
 
-import pytest
+from typing import TYPE_CHECKING
 
 from mxlpy import Derived, KineticModelBuilder
 from mxlpy.meta import (
@@ -15,6 +15,9 @@ from mxlpy.meta import (
     generate_model_code_py,
     generate_mxlpy_code,
 )
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _decay(k: float, x: float) -> float:
@@ -46,9 +49,21 @@ def _model(*, with_event: bool = True) -> KineticModelBuilder:
     return model
 
 
-def test_mxlweb_raises_on_events() -> None:
-    with pytest.raises(NotImplementedError, match="reset"):
-        generate_model_code_mxlweb(_model())
+def test_mxlweb_keeps_events() -> None:
+    code = generate_model_code_mxlweb(_latex_event_model())
+    fall = code[code.index('.addEvent("fall"') : code.index('.addEvent("cross"')]
+    assert 'direction: "falling"' in fall
+    assert '"k": new Num(0.0)' in fall
+    assert "delay: new Mul([new Num(0.5), " in fall
+    assert "persistentTrigger: false" in fall
+    assert "once" not in fall
+    cross = code[code.index('.addEvent("cross"') : code.index('.addEvent("cond"')]
+    assert "delay: 0.5," in cross
+    assert "fireAtInitialTime: true" in cross
+    assert 'valuesAt: "execution"' in cross
+    assert "condition: new GreaterThan(" in code
+    assert "GreaterThan" in code.split("export function")[0]
+    assert ".addEvent(" not in generate_model_code_mxlweb(_model(with_event=False))
 
 
 def test_rhs_export_warns_events_omitted(caplog: pytest.LogCaptureFixture) -> None:

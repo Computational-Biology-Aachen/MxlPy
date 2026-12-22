@@ -97,6 +97,8 @@ DATA_SPEC_VERSION = "0.3"
 ARRAY_SPEC_VERSION = "0.4"
 # Written by a model with terms or hidden-state blocks (ADR 0008 §6).
 TERMS_SPEC_VERSION = "0.5"
+# Written by a model with events (ADR 0017).
+EVENTS_SPEC_VERSION = "0.6"
 # The schema is maintained in the shared, language-agnostic `mxl-schemas` repo
 # so it can be consumed by both mxlpy and mxlweb. It is intentionally not
 # vendored into this package. The URL is pinned to the major spec version, so a
@@ -299,6 +301,18 @@ def mxl_json_data_file(
     return out or None
 
 
+def _event_nodes(event: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every expression of an `events` entry."""
+    return [
+        *(
+            event[k]
+            for k in ("trigger", "delay", "condition", "priority")
+            if k in event
+        ),
+        *(a["fn"] for a in event["assignments"]),
+    ]
+
+
 def _dynamic_arrays(section: Mapping[str, Any], data: Mapping[str, Any]) -> bool:
     """Whether an array in the model section depends on more than data and numbers."""
     data = {k: np.asarray(v, dtype=float) for k, v in data.items()}
@@ -307,6 +321,10 @@ def _dynamic_arrays(section: Mapping[str, Any], data: Mapping[str, Any]) -> bool
         for kind in ("derived", "reactions", "readouts", "variables")
         for k, v in section.get(kind, {}).items()
         if "fn" in v
+    } | {
+        f"events:{k}:{i}": mathml_to_sympy(mml.node_from_dict(node))
+        for k, v in section.get("events", {}).items()
+        for i, node in enumerate(_event_nodes(v))
     }
     derived = [
         (k.removeprefix("derived:"), e)
@@ -334,6 +352,8 @@ def _envelope(
         for b in section.get("nn_blocks", {}).values()
     )
     base = TERMS_SPEC_VERSION if uses_terms else SPEC_VERSION
+    if section.get("events"):
+        base = EVENTS_SPEC_VERSION
     if not (data := model.get_raw_data()):
         return {"spec_version": base}
     try:
@@ -342,6 +362,42 @@ def _envelope(
         raise SerializationError(str(e)) from e
     version = ARRAY_SPEC_VERSION if dynamic else DATA_SPEC_VERSION
     return {"spec_version": max(base, version), "data_ref": data_ref}
+
+
+def _events_to_dict(model: KineticModelBuilder) -> dict[str, dict[str, Any]]:
+    """The `events` section; fields with `Event`'s defaults are left out."""
+
+    def node(origin: str, value: float | Derived) -> dict[str, Any]:
+        return _stoich_to_node_dict(value, origin=origin)
+
+    events: dict[str, dict[str, Any]] = {}
+    for name, ev in model.get_raw_events().items():
+        entry: dict[str, Any] = {
+            "trigger": _fn_to_node_dict(
+                ev.trigger_fn, origin=f"{name}:trigger", args=ev.trigger_args
+            ),
+            "assignments": [
+                {"target": target, "fn": node(f"{name}:{target}", fn)}
+                for target, fn in ev.assignments.items()
+            ],
+            "direction": ev.direction,
+        }
+        if ev.once:
+            entry["once"] = True
+        if ev.is_delayed:
+            entry["delay"] = node(f"{name}:delay", ev.delay)
+        if ev.condition is not None:
+            entry["condition"] = node(f"{name}:condition", ev.condition)
+        if ev.priority is not None:
+            entry["priority"] = node(f"{name}:priority", ev.priority)
+        if ev.fire_at_initial_time:
+            entry["fire_at_initial_time"] = True
+        if ev.values_at != "trigger":
+            entry["values_at"] = ev.values_at
+        if not ev.persistent_trigger:
+            entry["persistent_trigger"] = False
+        events[name] = entry
+    return events
 
 
 def model_to_dict(
@@ -459,6 +515,8 @@ def model_to_dict(
         model_section["nn_blocks"] = nn_blocks
     if terms := _terms_to_dict(model, customs):
         model_section["terms"] = terms
+    if events := _events_to_dict(model):
+        model_section["events"] = events
     if customs:
         model_section["units"] = customs
 
@@ -1321,6 +1379,50 @@ def steady_state_model_from_dict(data: Mapping[str, Any]) -> SteadyStateModelBui
     return model
 
 
+def _add_events(
+    model: KineticModelBuilder, spec: Mapping[str, Any], arrays: Collection[str]
+) -> None:
+    def derived(node: dict[str, Any]) -> Derived:
+        fn, args = _node_dict_to_fn(node, arrays)
+        return Derived(fn=fn, args=args)
+
+    def number(node: dict[str, Any]) -> float | Derived:
+        return float(node["value"]) if node["type"] == "Num" else derived(node)
+
+    for name, entry in spec.get("events", {}).items():
+        trigger, condition = entry["trigger"], entry.get("condition")
+        direction = entry.get("direction", "both")
+        if not isinstance(mathml_to_sympy(mml.node_from_dict(trigger)), sympy.Expr):
+            # -1 (false) or 1 (true); the boolean itself is the exact condition
+            if condition is None:
+                condition = (
+                    {"type": "Not", "children": [trigger]}
+                    if direction == "falling"
+                    else trigger
+                )
+            one, minus_one = ({"type": "Num", "value": v} for v in (1.0, -1.0))
+            trigger = {"type": "Piecewise", "children": [one, trigger, minus_one]}
+        assignments = {a["target"]: derived(a["fn"]) for a in entry["assignments"]}
+        if len(assignments) < len(entry["assignments"]):
+            msg = f"event {name!r} assigns a target twice"
+            raise SerializationError(msg)
+        trigger_fn, trigger_args = _node_dict_to_fn(trigger, arrays)
+        model.add_event(
+            name,
+            trigger_fn,
+            trigger_args=trigger_args,
+            assignments=assignments,
+            direction=direction,
+            once=entry.get("once", False),
+            delay=number(entry["delay"]) if "delay" in entry else 0.0,
+            condition=None if condition is None else derived(condition),
+            priority=number(entry["priority"]) if "priority" in entry else None,
+            fire_at_initial_time=entry.get("fire_at_initial_time", False),
+            values_at=entry.get("values_at", "trigger"),
+            persistent_trigger=entry.get("persistent_trigger", True),
+        )
+
+
 def model_from_dict(
     data: Mapping[str, Any],
     *,
@@ -1409,6 +1511,7 @@ def model_from_dict(
             **_names_from_dict(rdt),
         )
     _add_terms_and_blocks(model, spec, weights_by_ref or {}, customs, arrays)
+    _add_events(model, spec, arrays)
 
     return model
 
