@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import KineticModelBuilder, Simulator, fns, make_protocol
+from mxlpy import KineticModelBuilder, Scipy, Simulator, fns, make_protocol
 
 
 def get_model() -> KineticModelBuilder:
@@ -232,3 +232,24 @@ def test_protocol_time_course_skips_steps_without_duration() -> None:
     ):
         got = run(k, ends)
         np.testing.assert_allclose(got["x"], expected["x"], rtol=1e-8)
+
+
+@pytest.mark.parametrize("integrator", [Scipy, None])
+def test_protocol_time_points_on_a_step_end_but_for_rounding(
+    integrator: type[Scipy] | None,
+) -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameter("k", 0.0)
+        .add_variable("x", 0.0)
+        .add_reaction("v", fns.constant, args=["k"], stoichiometry={"x": 1})
+    )
+    protocol = make_protocol([(2.0, {"k": 1.0}), (1.0, {"k": 2.0})])
+    times = [1.0, float(np.nextafter(2.0, 0.0)), 3.0]
+    res = (
+        Simulator(model, integrator=integrator)
+        .simulate_protocol_time_course(protocol, times)
+        .get_result()
+        .unwrap_or_err()
+    )
+    assert list(res.get_combined().index) == [0.0, 1.0, 2.0, 3.0]

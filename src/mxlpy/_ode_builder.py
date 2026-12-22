@@ -2739,11 +2739,11 @@ class OdeModelBuilder(TermsMixin, HiddenStatesMixin):
         *,
         variables: pd.DataFrame,
         include_readouts: bool,
-    ) -> dict[float, dict[str, float]]:
+    ) -> list[dict[str, float]]:
         if (cache := self._cache) is None:
             cache = self._create_cache()
 
-        args_by_time: dict[float, dict[str, float]] = {}
+        rows: list[dict[str, float]] = []
         for time, values in variables.iterrows():
             args: dict[str, float] = self._get_args(
                 variables=cast(dict, values.to_dict()),
@@ -2755,8 +2755,8 @@ class OdeModelBuilder(TermsMixin, HiddenStatesMixin):
                     self._readouts[name].calculate_inpl(name, args)
             for name in cache.array_names:
                 args.pop(name)
-            args_by_time[time] = args  # type: ignore
-        return args_by_time
+            rows.append(args)
+        return rows
 
     def get_args_time_course(
         self,
@@ -2820,8 +2820,10 @@ class OdeModelBuilder(TermsMixin, HiddenStatesMixin):
                 variables=variables,
                 include_readouts=include_readouts,
             ),
+            # a time can have two rows, before and after an event
+            index=variables.index.to_numpy(),
             dtype=float,
-        ).T
+        )
 
         return args.loc[
             :,
@@ -2954,10 +2956,12 @@ class OdeModelBuilder(TermsMixin, HiddenStatesMixin):
         if (cache := self._cache) is None:
             cache = self._create_cache()
 
-        rhs_by_time = {}
-        for time, variables in args.iterrows():
-            rhs_by_time[time] = self._get_right_hand_side(
-                args=cast(dict, variables.to_dict()),
-                cache=cache,
+        rows = []
+        for _, variables in args.iterrows():
+            rows.append(
+                self._get_right_hand_side(
+                    args=cast(dict, variables.to_dict()),
+                    cache=cache,
+                )
             )
-        return pd.DataFrame(rhs_by_time).T
+        return pd.DataFrame(rows, index=args.index.to_numpy())

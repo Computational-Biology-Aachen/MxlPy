@@ -638,13 +638,17 @@ class Simulator(Generic[M]):
             _LOGGER.warning(msg)
 
         # Continue with logic
-        full_time_points = protocol.index.join(pd.Index(time_points), how="outer")
+        # A time point that is a step's end but for rounding is that end
+        ends = protocol.index.to_numpy(dtype=float)
+        points = cast(np.ndarray, time_points)
+        on_end = np.isclose(points[:, None], ends[None, :], rtol=1e-12, atol=1e-12)
+        full_time_points = pd.Index(np.union1d(ends, points[~on_end.any(axis=1)]))
 
         for t_end, pars in protocol.iterrows():
             if t_end == t_start:
                 # a step without duration
                 continue
-            self.model.update_addressable(cast(dict, pars.to_dict()))
+            self.update_parameters(cast(dict, pars.to_dict()))
 
             self.simulate_time_course(
                 time_points=full_time_points[

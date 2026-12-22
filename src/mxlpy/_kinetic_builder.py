@@ -2751,7 +2751,8 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         """Add an event to the model.
 
         Events are zero-crossing conditions that apply state or parameter
-        assignments when their trigger function changes sign.
+        assignments when their trigger function changes sign. See
+        :class:`Event` for the rules.
 
         Examples
         --------
@@ -2786,7 +2787,7 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         delay
             Time between trigger and execution (default ``0.0``), a number or
             a :class:`Derived` evaluated at trigger time; see :class:`Event`
-            for the stacking / fire-once semantics. Scipy integrator only;
+            for the stacking / fire-once semantics;
             ``simulate_to_steady_state`` raises for models with delayed events.
         condition
             Exact boolean form of the trigger, for state checks (initial time,
@@ -3498,11 +3499,11 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
         *,
         variables: pd.DataFrame,
         include_readouts: bool,
-    ) -> dict[float, dict[str, float]]:
+    ) -> list[dict[str, float]]:
         if (cache := self._cache) is None:
             cache = self._create_cache()
 
-        args_by_time = {}
+        rows = []
         for time, values in variables.iterrows():
             args = self._get_args(
                 variables=cast(dict, values.to_dict()),
@@ -3514,8 +3515,8 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                     self._readouts[name].calculate_inpl(name, args)
             for name in cache.array_names:
                 args.pop(name)
-            args_by_time[time] = args
-        return args_by_time
+            rows.append(args)
+        return rows
 
     def get_args_time_course(
         self,
@@ -3579,8 +3580,10 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
                 variables=variables,
                 include_readouts=include_readouts,
             ),
+            # a time can have two rows, before and after an event
+            index=variables.index.to_numpy(),
             dtype=float,
-        ).T
+        )
 
         return args.loc[
             :,
@@ -3874,14 +3877,16 @@ class KineticModelBuilder(TermsMixin, HiddenStatesMixin):
             cache = self._create_cache()
         var_names = self.get_variable_names()
 
-        rhs_by_time = {}
+        rows = []
         for time, variables in args.iterrows():
-            rhs_by_time[time] = self._get_right_hand_side(
-                args=cast(dict, {"time": time} | variables.to_dict()),
-                var_names=var_names,
-                cache=cache,
+            rows.append(
+                self._get_right_hand_side(
+                    args=cast(dict, {"time": time} | variables.to_dict()),
+                    var_names=var_names,
+                    cache=cache,
+                )
             )
-        return pd.DataFrame(rhs_by_time).T
+        return pd.DataFrame(rows, index=args.index.to_numpy())
 
     def get_flux_contributions_time_course(
         self, variable: str, args: pd.DataFrame
