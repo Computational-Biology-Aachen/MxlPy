@@ -15,13 +15,16 @@ import logging
 import sys
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from types import SimpleNamespace
+from typing import Any, ClassVar, cast
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from mxlpy import Simulator, fit
 from mxlpy.analysis import _conditions as ac
+from mxlpy.analysis import _ops
 from mxlpy.analysis._native_tree import OT_SWITCH
 from mxlpy.fit import _native
 from mxlpy.fit import _native_tree as native_tree
@@ -29,9 +32,6 @@ from mxlpy.fit._problem import setup_problem
 from mxlpy.integrators import Native
 from mxlpy.integrators._native.backends import problem
 from mxlpy.runners import KineticRunner, default_runner
-
-if TYPE_CHECKING:
-    import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).parent))
 import test_scenario_condition as sc
@@ -402,6 +402,316 @@ def test_moving_conditions_alone_fit_in_the_compiled_loop(
     assert tree.wire.parent == []
     assert [p.native for p in tree.hosts] == [True]
     assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def _assigned_switch_model() -> Any:
+    """`_switch_model` whose x starts at 3 k_in, by an initial assignment."""
+    from mxlpy import InitialAssignment, fns  # noqa: PLC0415
+
+    m = _switch_model()
+    m.add_parameter("three", 3.0)
+    m.update_variable("x", InitialAssignment(fn=fns.mul, args=["three", "k_in"]))
+    return m
+
+
+def _mixed_outputs(df: pd.DataFrame) -> pd.DataFrame:
+    """Nonlinear, across columns and across rows; changes its argument in place."""
+    df["x"] = df["x"] * df["y"] / df["y"].max()
+    df["y"] = df["y"].diff()
+    return df
+
+
+SWITCH_START = {"k_in": 2.0, "k_out": 0.9, "t_sw": 0.9}
+
+
+def test_structures_of_a_chain_keep_the_models_defaults() -> None:
+    """A later node adding k_out back takes the model's value, not the one a parent set."""
+    raw = {
+        "lead": {
+            "parameters": {"k_out": 0.9},
+            "stages": [
+                {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]}},
+                {
+                    "edits": [DROP_K_OUT],
+                    "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0]},
+                },
+            ],
+        },
+        "back": {
+            "from": "lead",
+            "stages": [
+                {
+                    "edits": [{"addParameter": "spare", "value": 1.0}],
+                    "simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]},
+                }
+            ],
+        },
+    }
+    scenarios = sc._scenarios(**raw)
+    chain = {k: scenarios[k] for k in raw}
+    m = sc._model()
+    times = np.array([2.0, 3.0, 4.0])
+    got = ac.simulate(m, chain["back"], times, _runner()).unwrap_or_err()
+    want = _ops.Executor(m, lambda _: partial(Native, **RUNNER_TOL)).execute(
+        _ops.lower(chain), {"back"}
+    )["back"]
+    assert want is not None
+    a = got.get_variables().loc[times, ["x", "y"]].to_numpy()
+    b = want[["x", "y"]].to_numpy()
+    assert np.abs(a - b).max() / np.abs(b).max() < 1e-8
+
+
+@pytest.mark.parametrize("falls_back", [False, True])
+@pytest.mark.parametrize("native", [True, False])
+def test_default_rows_are_at_the_models_values(
+    monkeypatch: pytest.MonkeyPatch, *, falls_back: bool, native: bool
+) -> None:
+    """y0 = k_out² of a child adding y back, after a parent set k_out: central differences.
+
+    `falls_back`: C refuses every node, after its leading ops ran.
+    """
+    from mxlpy import InitialAssignment  # noqa: PLC0415
+    from mxlpy.analysis import _native_tree  # noqa: PLC0415
+
+    if falls_back:
+
+        def refuse(*_: Any, **__: Any) -> Any:
+            msg = "refused"
+            raise _native_tree.NativeUnsupported(msg)
+
+        monkeypatch.setattr(_native_tree, "call_tree", refuse)
+    original = _ops.Executor.__init__
+
+    def init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **(kwargs | {"native": native}))
+
+    monkeypatch.setattr(_ops.Executor, "__init__", init)
+    clamp = [{"clampVariable": "y", "to": 0.5}]
+    spare = [{"addParameter": "spare", "value": 1.0}]
+
+    def run(*t: float) -> dict[str, Any]:
+        return {"kind": "timeCourse", "tEval": list(t)}
+
+    lead = {
+        "parameters": {"k_out": 0.9},
+        "stages": [
+            {"simulate": run(0.0, 1.0)},
+            {"edits": clamp, "simulate": run(0.0, 1.0)},
+        ],
+    }
+    scenarios = sc._scenarios(
+        lead=lead,
+        base={"from": "lead", "stages": [{"simulate": run(0.0, 1.0, 2.0)}]},
+        edited={
+            "from": "lead",
+            "stages": [{"edits": spare, "simulate": run(0.0, 1.0, 2.0)}],
+        },
+    )
+    times = np.array([3.0, 4.0])
+    point = {"k_in": 1.3, "k_out": 0.6}
+
+    def model(**updates: float) -> Any:
+        m = sc._model()
+        m.update_variable("y", InitialAssignment(fn=lambda k: k * k, args=["k_out"]))
+        m.update_parameters(point | updates)
+        return m
+
+    def values(name: str, **updates: float) -> np.ndarray:
+        res = ac.simulate(model(**updates), scenarios[name], times, _runner())
+        frame = res.unwrap_or_err().get_variables()
+        return np.asarray(frame.loc[times, ["x", "y"]], dtype=float)
+
+    for name in ("base", "edited"):
+        sens = ac.sensitivities(
+            model(), scenarios[name], times, list(point), _runner()
+        ).unwrap_or_err()
+        got = np.asarray(sens.derivatives["k_out"].loc[times, ["x", "y"]], dtype=float)
+        h = 1e-5
+        fd = (values(name, k_out=0.6 + h) - values(name, k_out=0.6 - h)) / (2 * h)
+        assert np.abs(got - fd).max() / np.abs(fd).max() < 1e-5, name
+
+
+def _switch_data(
+    model: Any, postprocess_fn: Any = None, *, root: bool = False
+) -> dict[str, fit.Condition]:
+    """The moving condition alone, its data simulated on `model`.
+
+    `root`: from the model's initial values instead of a steady state.
+    """
+    raw = _switch_scenario()
+    if root:
+        del raw["switch"]["from"]
+    scenario = sc._scenarios(**raw)["switch"]
+    res = ac.simulate(model, scenario, np.asarray(SWITCH_TIMES), _runner())
+    data = cast("pd.DataFrame", res.unwrap_or_err().get_combined())
+    if postprocess_fn is not None:
+        data = postprocess_fn(data.copy())
+    return {"switch": fit.Condition(data[["x", "y"]], scenario=scenario)}
+
+
+@pytest.mark.parametrize(
+    ("make", "postprocess_fn", "start"),
+    [
+        (_assigned_switch_model, None, SWITCH_START),
+        (_switch_model, _mixed_outputs, SWITCH_START),
+        (_switch_model, None, {"k_in": 1.2, "k_out": 0.6, "t_sw": 1.1, "x": 0.5}),
+        (_assigned_switch_model, _mixed_outputs, SWITCH_START),
+    ],
+    ids=["initial assignment", "postprocess", "fitted y0", "both"],
+)
+def test_moving_condition_with_another_host_reason_is_native(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    make: Any,
+    postprocess_fn: Any,
+    start: dict[str, float],
+) -> None:
+    """Exact Jacobians in the compiled loop, against central differences."""
+    spy = _Spy(monkeypatch)
+    evaluators: list[Any] = []
+    original = _native._host_rows
+
+    def host_rows(*args: Any, **kwargs: Any) -> Any:
+        evaluators.append(original(*args, **kwargs))
+        return evaluators[-1]
+
+    monkeypatch.setattr(_native, "_host_rows", host_rows)
+    m = make()
+    truth = {
+        k: float((m.get_parameter_values() | m.get_initial_conditions())[k])
+        for k in start
+    }
+    conditions = _switch_data(make(), postprocess_fn, root=True)
+    with caplog.at_level(logging.WARNING):
+        got = _fit(
+            conditions, NATIVE, start=start, model=m, postprocess_fn=postprocess_fn
+        )
+    assert caplog.text == ""
+    [tree] = spy.fits
+    assert [(p.reason, p.native) for p in tree.hosts] == [(native_tree.MOVING, True)]
+    for k, v in truth.items():
+        assert abs(got[k] - v) / max(abs(v), 1.0) < 1e-6, k
+
+    [evaluate] = evaluators
+    _, jac = evaluate(0, start, True)  # noqa: FBT003
+    for j, (k, v) in enumerate(start.items()):
+        h = 1e-3 * v  # below, the solver's noise dominates the difference
+        up, _ = evaluate(0, start | {k: v + h}, False)  # noqa: FBT003
+        down, _ = evaluate(0, start | {k: v - h}, False)  # noqa: FBT003
+        fd = (up - down) / (2 * h)
+        # max |jac - fd| / max |fd|
+        assert np.abs(jac[:, j] - fd).max() / np.abs(fd).max() < 1e-5, k
+
+
+def test_moving_condition_fitting_initial_values_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No fitted parameter: the session's one model has no directions."""
+    spy = _Spy(monkeypatch)
+    m = _switch_model()
+    truth = float(m.get_initial_conditions()["x"])
+    got = _fit(
+        _switch_data(_switch_model(), root=True), NATIVE, start={"x": 0.5}, model=m
+    )
+    [tree] = spy.fits
+    assert [p.native for p in tree.hosts] == [True]
+    assert abs(got["x"] - truth) / max(abs(truth), 1.0) < 1e-6
+
+
+def test_postprocess_fn_with_a_one_sided_domain() -> None:
+    """A derivative where only one side of the difference is finite, and none."""
+
+    class Sens:
+        simulated = pd.DataFrame({"x": [1.0, 4.0], "gone": [np.nan, 1.0]})
+        derivatives: ClassVar = {
+            "k": pd.DataFrame({"x": [1.0, 1.0], "gone": [np.nan, 0.0]})
+        }
+
+    part = object.__new__(_native._ExactJacobian)
+    part.names = ["x"]
+    part._columns = ["x", "gone"]
+    part._predict = lambda *_, **__: None  # type: ignore[method-assign]
+
+    def only_from(limit: float) -> Any:
+        return lambda df: df.assign(x=np.where(df["x"] >= limit, df["x"] ** 2, np.nan))
+
+    part.settings = SimpleNamespace(postprocess_fn=only_from(1.0))  # type: ignore[assignment]
+    d = part._derivative(cast("Any", Sens), "k", {"k": 1.0})
+    assert np.abs(d["x"].to_numpy() / [2.0, 8.0] - 1).max() < 1e-5
+
+    part.settings = SimpleNamespace(  # type: ignore[assignment]
+        postprocess_fn=lambda df: df.assign(x=np.where(df["x"] == 1.0, 1.0, np.nan))
+    )
+    with pytest.raises(ValueError, match=r"no finite derivative w\.r\.t\. 'k'"):
+        part._derivative(cast("Any", Sens), "k", {"k": 1.0})
+
+
+def test_moving_conditions_without_exact_jacobians_stay_python_hosts() -> None:
+    """Values without sensitivities: named derived parameters, terms."""
+    from mxlpy import fns  # noqa: PLC0415
+    from mxlpy.fit._gradient import GradientResidual  # noqa: PLC0415
+
+    def inexact(m: Any, names: list[str], postprocess_fn: Any) -> str | None:
+        part = object.__new__(GradientResidual)
+        part.kind, part.names = "scenario", names
+        part.settings = cast(
+            "Any",
+            SimpleNamespace(model=m, runner=_runner(), postprocess_fn=postprocess_fn),
+        )
+        return native_tree._inexact(part)
+
+    m = _switch_model()
+    m.add_derived("ratio", fn=fns.div, args=["k_in", "k_out"])
+    for function in (None, lambda df: df):
+        assert inexact(m, ["x"], function) is None
+        assert "['ratio']" in str(inexact(m, ["x", "ratio"], function))
+    m.add_term("leak", fns.mul, args=["k_out", "x"], target="x", mechanism="additive")
+    assert inexact(m, ["x"], None) is None
+    assert "['leak']" in str(inexact(m, ["leak"], None))
+    assert "term contributions" in str(inexact(m, ["x"], lambda df: df))
+
+
+def test_data_of_a_derived_parameter_fits_by_finite_differences() -> None:
+    """Forward sensitivities have no derived parameters: `GradientResidual` falls back."""
+
+    def make() -> Any:
+        m = _switch_model()
+        m.add_derived("ratio", fn=lambda a, b: a / b, args=["k_in", "k_out"])
+        return m
+
+    [(name, c)] = _switch_data(make()).items()
+    data = cast("pd.DataFrame", c.data).assign(ratio=2.0)
+    conditions = {name: fit.Condition(data, scenario=c.scenario)}
+    for minimizer in (NATIVE, SCIPY):
+        got = _fit(conditions, minimizer, start=SWITCH_START, model=make())
+        assert _max_rel(got, SWITCH_TRUE) < 1e-5
+
+
+def test_moving_condition_whose_sensitivities_run_in_python_warns(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A step sets s_in, which an initial assignment reads: Python's carrier, once warned."""
+    from mxlpy import InitialAssignment, fns  # noqa: PLC0415
+
+    spy = _Spy(monkeypatch)
+    m = _switch_model()
+    m.add_parameter("s_twice", InitialAssignment(fn=fns.twice, args=["s_in"]))
+    with caplog.at_level(logging.WARNING):
+        got = _fit(_switch_data(_switch_model()), NATIVE, start=SWITCH_START, model=m)
+    [tree] = spy.fits
+    assert [p.native for p in tree.hosts] == [True]
+    warned = [r.getMessage() for r in caplog.records]
+    assert len(warned) == 1
+    assert "Scenario 'switch' of a fit's moving condition runs" in warned[0]
+    assert _max_rel(got, SWITCH_TRUE) < 1e-6
+
+
+def test_hosts_of_models_with_events_keep_their_runner() -> None:
+    """Native refuses events: the runner isn't replaced by the tree's Native."""
+    runner = _runner()
+    model = SimpleNamespace(_events={"e": object()})
+    part = SimpleNamespace(settings=SimpleNamespace(runner=runner, model=model))
+    assert _native._on_native(cast("Any", part), "llvm", 0, 1e-8, 1e-8) is part
 
 
 def test_moving_condition_with_a_finite_difference_runner(

@@ -24,10 +24,9 @@ rejection cap stay in C. Each fit logs (INFO) which conditions run on the
 host and why.
 
 Host experiments (`_reason`, `_add_part`): a condition that isn't an
-analysis scenario, a model without dynamics or with events, initial
-assignments (their chain factors run in Python), fitted initial values, a
-`postprocess_fn`, expression step durations (moving switch times, Phase
-3b), noise or data the compiled residual can't express, data times that
+analysis scenario, a model without dynamics or with events, expression step
+durations (moving switch times, Phase 3b), initial assignments (their chain
+factors run in Python), fitted initial values, a `postprocess_fn`, noise or data the compiled residual can't express, data times that
 don't map one to one onto the recorded run, data of a target the run's
 model lacks or a SWITCH C refuses. An edit may drop a fitted parameter and
 a later one add it back: C writes θ into the structure's default, as into
@@ -40,7 +39,12 @@ runs it on the C executor's forward sensitivities (`run_forward`, exact
 dτ/dθ rows) from inside the callback. Its Jacobian is never by finite
 differences, and a trial θ whose run ends before an observation, or whose
 duration is negative or non-finite, fails the evaluation (a rejected step;
-at the start, the fit fails naming the condition).
+at the start, the fit fails naming the condition). It takes initial
+assignments, fitted initial values and a `postprocess_fn` too (the function
+alone is differenced, along the exact sensitivities of what it takes). A
+node of it that `run_forward` refuses runs on the Python carrier, with a
+warning. Models with events (Native can't run them) and conditions without
+exact sensitivities (`_inexact`) stay Python hosts.
 """
 
 from __future__ import annotations
@@ -184,6 +188,8 @@ def _reason(residual: GradientResidual) -> str | None:
         return "the model has no dynamics"
     if getattr(model, "_events", None):
         return "the model has events"
+    if moves(s.scenario):
+        return MOVING
     if s.v_names:
         return "initial values are fitted"
     if s.postprocess_fn is not None:
@@ -192,8 +198,28 @@ def _reason(residual: GradientResidual) -> str | None:
         isinstance(v, InitialAssignment) for v in _raw_initial_values(model).values()
     ):
         return "the model has initial assignments"
-    if moves(s.scenario):
-        return MOVING
+    return None
+
+
+def _inexact(residual: GradientResidual) -> str | None:
+    """Why a moving condition has no exact Jacobian (it's a Python host then).
+
+    The runner gives no sensitivities (e.g. asked for finite differences), or
+    the compared values have none: term contributions and derived parameters
+    the data names, or term contributions a `postprocess_fn` takes
+    (`fit.residuals.predicted`).
+    """
+    if (why := residual._sensitivity_problem()) is not None:  # noqa: SLF001
+        return why
+    model = cast("Any", residual.settings.model)
+    terms = set(model.get_term_names())
+    if residual.settings.postprocess_fn is not None and terms:
+        return (
+            "its postprocess_fn takes term contributions, which have no sensitivities"
+        )
+    without = terms | set(model.get_derived_parameter_names())
+    if named := sorted(without & set(residual.names)):
+        return f"its data has {named}, which have no sensitivities"
     return None
 
 
@@ -531,9 +557,11 @@ def build(
                 why = f"unknown name {e}"
         # with non-constant noise, two blocks per data point
         rows = int(np.asarray(residual.mask).sum()) * residual.n_blocks
-        # exact Jacobians only if the runner gives sensitivities (a runner
-        # asked for finite differences keeps them, as a Python host)
-        native = why == MOVING and residual._forward_problem() is None  # noqa: SLF001
+        native = False
+        if why == MOVING:
+            inexact = _inexact(residual)
+            native = inexact is None
+            why = why if native else f"{why}; {inexact}"
         fit.hosts.append(HostPart(i, rows, why, native=native))
         fit.host_names.append(_label(residual, i, labels))
     if not fit.wire.parent:

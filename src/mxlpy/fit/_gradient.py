@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from mxlpy.analysis import Scenario
     from mxlpy.fit.abstract import FitResidual, _Settings
     from mxlpy.fit.losses import _BoundNoise
+    from mxlpy.forward_sensitivities import ForwardSensitivities
     from mxlpy.minimizers.abstract import Bounds, Residual
     from mxlpy.runners import SensitivityRunner
     from mxlpy.types import Array
@@ -210,7 +211,15 @@ class GradientResidual:
         return cast(Any, residual_fn) in _KINDS
 
     def _forward_problem(self) -> str | None:
-        """Why the runner's sensitivities can't be used, if they can't."""
+        """Why the prediction isn't differentiated by sensitivities, if it isn't."""
+        if (reason := self._sensitivity_problem()) is not None:
+            return reason
+        if self.settings.postprocess_fn is not None:
+            return "a postprocess_fn can't be differentiated"
+        return None
+
+    def _sensitivity_problem(self) -> str | None:
+        """Why the runner doesn't give the simulation's sensitivities, if it doesn't."""
         s = self.settings
         method = (
             "steady_state_sensitivities"
@@ -223,8 +232,6 @@ class GradientResidual:
             return "the runner uses finite differences"
         if self.kind == "scenario" and getattr(s.model, "_events", None):
             return "the model has events"
-        if s.postprocess_fn is not None:
-            return "a postprocess_fn can't be differentiated"
         return None
 
     def _fall_back(self, reason: str) -> None:
@@ -286,12 +293,16 @@ class GradientResidual:
                 res = runner.protocol_time_course(s.model, s.protocol, times)
         if isinstance(val := res.value, Exception):
             return None
-        prediction = predicted(val, self.names)
-        if s.postprocess_fn is not None:
-            prediction = s.postprocess_fn(prediction)
+        prediction = self._postprocessed(predicted(val, self.names))
         if self._steady:
             return prediction.iloc[-1].loc[self.names]
         return _align_time(prediction, s.data.index).loc[:, self.names]
+
+    def _postprocessed(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """The simulated values as compared with the data."""
+        if (postprocess := self.settings.postprocess_fn) is None:
+            return frame
+        return postprocess(frame)
 
     def _from_pullback(self, pullback: Pullback) -> pd.DataFrame | pd.Series:
         """The prediction of a pullback's simulation."""
@@ -640,7 +651,12 @@ class GradientResidual:
                 from mxlpy.analysis import _conditions  # noqa: PLC0415
 
                 res = _conditions.sensitivities(
-                    s.model, cast(Any, s.scenario), self._times(), wrt, runner
+                    s.model,
+                    cast(Any, s.scenario),
+                    self._times(),
+                    wrt,
+                    runner,
+                    on_python=self._on_python,
                 )
             elif self.kind == "steady_state":
                 res = runner.steady_state_sensitivities(s.model, wrt)
@@ -667,16 +683,35 @@ class GradientResidual:
             return None
         if isinstance(sens := res.value, Exception):
             return None
+        if s.postprocess_fn is None and (
+            missing := [
+                k for k in self.names if k not in sens.derivatives[wrt[0]].columns
+            ]
+        ):
+            self._fall_back(f"{missing} have no sensitivities")
+            return None
         # The prediction itself always comes from the runner, like the loss,
         # as the augmented solve differs within the integration tolerance
         columns = []
         for name in wrt:
-            d = sens.derivatives[name].loc[:, self.names]
+            d = self._derivative(sens, name, updates)
             d = d.iloc[-1] if self._steady else _align_time(d, s.data.index)
             if self.scaled:
                 d = d / s.scale
             columns.append(np.asarray(d, dtype=float).ravel()[self.mask])
         return np.column_stack(columns)
+
+    def _derivative(
+        self,
+        sens: ForwardSensitivities,
+        name: str,
+        updates: dict[str, float],  # noqa: ARG002
+    ) -> pd.DataFrame:
+        """D (the compared columns) / d `name`, at the simulation's rows."""
+        return sens.derivatives[name].loc[:, self.names]
+
+    def _on_python(self, scenario: str, reason: str) -> None:
+        """A scenario's forward sensitivities ran in Python instead of in C."""
 
     def _finite_difference(self, updates: dict[str, float]) -> Array:
         base = self._pred_vector(self._predict(updates))

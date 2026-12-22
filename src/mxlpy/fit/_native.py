@@ -55,9 +55,11 @@ from mxlpy.integrators._native.compiled import (
 from mxlpy.minimizers._scipy import LeastSquaresMinimizer
 from mxlpy.minimizers.abstract import OptimisationState
 from mxlpy.parallel import Cancelled, _active_token, _check_cancelled
+from mxlpy.simulation import _align_time
 from mxlpy.types import FitFailure, Result
 
 if TYPE_CHECKING:
+    from mxlpy.forward_sensitivities import ForwardSensitivities
     from mxlpy.minimizers.abstract import Bounds, Residual
     from mxlpy.types import Array
 
@@ -996,27 +998,73 @@ class _ExactJacobian(GradientResidual):
 
     A moving condition's Jacobian is its forward sensitivities with the exact
     switch-time terms; where they fail, the evaluation fails (a rejected
-    step) instead of differencing across the moving boundaries.
+    step) instead of differencing across the moving boundaries. A
+    `postprocess_fn` is differenced on its own, along the sensitivities of
+    the values it takes (`_derivative`), without simulating again.
     """
 
-    def residuals(self, updates: dict[str, float]) -> Array:
-        """As `GradientResidual.residuals`; raises if the run ends before the data.
+    # the columns of the frame a `postprocess_fn` takes
+    _columns: list[str]
+
+    def _forward_problem(self) -> str | None:
+        return self._sensitivity_problem()
+
+    def _postprocessed(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """As `GradientResidual._postprocessed`; raises if the run ends before the data.
 
         A trial θ that shortens the protocol past an observation fails (a
         rejected step) instead of dropping that observation's residual, which
         would reward the optimizer for shortening it.
         """
-        pred = self._predict(updates)
-        # the prediction is aligned to the data's times: a time the run didn't
-        # reach is a row of NaN
-        if (
-            isinstance(pred, pd.DataFrame)
-            and not self._steady
-            and (missing := [float(t) for t in pred.index[pred.isna().all(axis=1)]])
-        ):
-            msg = f"the data times {missing} are past the run's end"
+        if not self._steady:
+            # a time the run didn't reach is a row of NaN; checked before a
+            # `postprocess_fn`, which may give such rows itself (e.g. `diff`)
+            at_data = _align_time(frame, self.settings.data.index)
+            gone = at_data.index[at_data.isna().all(axis=1)]
+            if len(gone) > 0:
+                msg = (
+                    f"the data times {[float(t) for t in gone]} are past the run's end"
+                )
+                raise ValueError(msg)
+        self._columns = list(frame.columns)
+        return super()._postprocessed(frame)
+
+    def _derivative(
+        self, sens: ForwardSensitivities, name: str, updates: dict[str, float]
+    ) -> pd.DataFrame:
+        """As `GradientResidual._derivative`, through a `postprocess_fn`.
+
+        The function's directional derivative along S_θ = d frame / dθ, by
+        central differences (one-sided where one side isn't finite). Entries
+        the frame lacks (NaN, a value the row's structure doesn't have) don't
+        move.
+        """
+        if (postprocess := self.settings.postprocess_fn) is None:
+            return super()._derivative(sens, name, updates)
+        self._predict(updates)  # sets `_columns`
+        frame = sens.simulated.loc[:, self._columns]
+        s = sens.derivatives[name].loc[:, self._columns].where(frame.notna(), 0.0)
+        # cube root of the double precision, the optimal relative central step
+        h = 6e-6 * (abs(updates[name]) or 1.0)
+
+        def at(step: float) -> pd.DataFrame:
+            # a new frame every time: the function may change it in place
+            return postprocess(frame + step * s).loc[:, self.names]
+
+        up, base, down = at(h), at(0.0), at(-h)
+        d = (up - down) / (2 * h)
+        for one_sided in ((up - base) / h, (base - down) / h):
+            d = d.where(np.isfinite(d), one_sided)
+        if (~np.isfinite(d) & np.isfinite(base)).any(axis=None):
+            msg = f"the postprocess_fn has no finite derivative w.r.t. {name!r}"
             raise ValueError(msg)
-        return super().residuals(updates)
+        return d
+
+    def _on_python(self, scenario: str, reason: str) -> None:
+        _warn_once(
+            f"Scenario {scenario!r} of a fit's moving condition runs its"
+            f" sensitivities in Python (slower) instead of compiled code: {reason}"
+        )
 
     def _fall_back(self, reason: str) -> None:
         # this evaluation fails; the next trial point tries forward again (a
@@ -1042,13 +1090,16 @@ def _on_native(
 
     Host experiments then integrate (and differentiate) with the same C
     solver and tolerances as the tree's nodes, whatever the runner's own
-    integrator. A runner without an integrator stays as it is.
+    integrator. A runner without an integrator stays as it is, and so does
+    one of a model with events, which Native can't run.
     """
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
     kind = _ExactJacobian if exact else GradientResidual
     runner = part.settings.runner
-    if not hasattr(runner, "integrator"):
+    if not hasattr(runner, "integrator") or getattr(
+        part.settings.model, "_events", None
+    ):
         return kind(part.fn.func, part.settings) if exact else part
     method = {v: k for k, v in SOLVERS.items()}[solver]
     integrator = partial(
