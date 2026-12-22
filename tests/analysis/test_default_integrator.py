@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import Model, analysis
+from mxlpy import Derived, Model, Simulator, analysis
 from mxlpy.analysis import _integrator, _native_tree
 from mxlpy.analysis._integrator import (
     Fallbacks,
@@ -204,7 +204,7 @@ def test_tolerances_of_both_integrators(
     expected = radau5_tolerances(1e-6, 1e-8) if method == "Radau" else (1e-6, 1e-8)
     assert (native.rtol, native.atol) == expected
 
-    monkeypatch.setattr(Native, "_solve", lambda *_: None)
+    monkeypatch.setattr(Native, "_solve", lambda *_, **__: None)
     integrator.integrate(t_end=1.0).unwrap_or_err()
     scipy = integrator.integrator
     assert isinstance(scipy, Scipy)
@@ -267,7 +267,7 @@ def test_solve_failure_falls_back(
     _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
-    def fail(*_: Any) -> None:
+    def fail(*_: Any, **__: Any) -> None:
         if failure == "error":
             msg = "solver blew up"
             raise RuntimeError(msg)
@@ -288,7 +288,7 @@ def test_failed_point_needs_scipy_to_fail_too(
     _python_executor(monkeypatch)
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
-    monkeypatch.setattr(Native, "_solve", lambda *_: None)
+    monkeypatch.setattr(Native, "_solve", lambda *_, **__: None)
     m = _model()
     m.add_parameter("broken", 0.0)
     # inf / nan rates with broken = 1, which Scipy fails on as well
@@ -321,7 +321,7 @@ def test_scipy_retries_from_the_state_the_solve_started_at(
     )
     first = integrator.integrate(t_end=1.0).unwrap_or_err()
     assert isinstance(integrator.integrator, Native)
-    monkeypatch.setattr(Native, "_solve", lambda *_: None)
+    monkeypatch.setattr(Native, "_solve", lambda *_, **__: None)
     second = integrator.integrate_time_course(
         time_points=[1.0, 2.0, 3.0]
     ).unwrap_or_err()
@@ -342,6 +342,51 @@ def test_scipy_retries_from_the_state_the_solve_started_at(
     assert integrator.integrator.t0 == 0.0  # type: ignore[attr-defined]
 
 
+def test_scipy_takes_over_the_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fallback in the middle of a simulation fires no event twice and drops none."""
+    from mxlpy.integrators.int_native import Native  # noqa: PLC0415
+
+    m = _model()
+    m.add_event(
+        "bolus",
+        _late,
+        trigger_args=["time"],
+        assignments={"x": Derived(fn=_more, args=["x"])},
+        delay=1.0,
+        once=True,
+    )
+
+    def run(integrator: Any, *, fail: bool) -> pd.DataFrame:
+        sim = Simulator(m, integrator=integrator).simulate(1.0, steps=4)
+        with monkeypatch.context() as patch:
+            if fail:
+                patch.setattr(Native, "_solve", lambda *_, **__: None)
+            sim.simulate(3.0, steps=4)
+        assert isinstance(sim.integrator, Scipy) or isinstance(
+            sim.integrator.integrator,  # type: ignore[attr-defined]
+            Scipy if fail else Native,
+        )
+        return sim.get_result().unwrap_or_err().get_variables()
+
+    default = partial(
+        NativeOrScipy, method="Radau", rtol=TOL, atol=TOL, fallbacks=Fallbacks()
+    )
+    want = run(partial(Scipy, method="Radau", rtol=TOL, atol=TOL), fail=False)
+    for fail in (False, True):
+        got = run(default, fail=fail)
+        # max |got - Scipy| / |Scipy|; the bolus triggers at 0.5 and executes at 1.5
+        np.testing.assert_allclose(got.index, want.index, rtol=1e-12)
+        np.testing.assert_allclose(got, want, rtol=1e-6)
+
+
+def _late(time: float) -> float:
+    return time - 0.5
+
+
+def _more(x: float) -> float:
+    return x + 1.0
+
+
 # Explicit integrators ########################################################
 
 
@@ -357,7 +402,7 @@ def test_explicit_integrator_has_no_fallback(monkeypatch: pytest.MonkeyPatch) ->
     a = _analysis(SCENARIOS, **EXTRA)
     analysis.execute(_model(), a, integrator=_scipy())
 
-    monkeypatch.setattr(Native, "_solve", lambda *_: None)
+    monkeypatch.setattr(Native, "_solve", lambda *_, **__: None)
     with pytest.raises(ScenarioFailed, match="high"):
         analysis.execute(
             _model(),

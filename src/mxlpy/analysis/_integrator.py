@@ -22,7 +22,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 from mxlpy.integrators._native.backends import installed
 from mxlpy.integrators.abstract import AbstractIntegrator
@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Hashable
 
     from mxlpy.analysis._spec import Scenario
+    from mxlpy.integrators._events import EventState
     from mxlpy.integrators.abstract import (
         IntegratorProtocol,
         IntegratorType,
@@ -133,7 +134,7 @@ class NativeOrScipy(AbstractIntegrator):
     same structure after it (lowering, compiling and checking it again would
     fail again, or rarely pass for other values only). A solve Native fails (a
     failed result or an error) is repeated by Scipy from the state the solve
-    started at, and Scipy runs the rest of the simulation.
+    started at (its events included), and Scipy runs the rest of the simulation.
 
     Parameters
     ----------
@@ -150,6 +151,8 @@ class NativeOrScipy(AbstractIntegrator):
 
     """
 
+    supports_events: ClassVar[bool] = True
+
     def __init__(
         self,
         rhs: Rhs,
@@ -162,7 +165,7 @@ class NativeOrScipy(AbstractIntegrator):
         fallbacks: Fallbacks,
     ) -> None:
         """Compile the model with Native, or take Scipy if that fails."""
-        from mxlpy.integrators._native.lower import fingerprint  # noqa: PLC0415
+        from mxlpy.integrators._native.lower import events_fingerprint  # noqa: PLC0415
         from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 
         self._scipy = partial(
@@ -172,8 +175,7 @@ class NativeOrScipy(AbstractIntegrator):
         self._native: Native | None = None
         key: Hashable | None = None
         try:
-            # Native's compile cache takes the same key first
-            key = fingerprint(rhs)
+            key = events_fingerprint(rhs)
             if key not in fallbacks.uncompilable:
                 r, a = (
                     radau5_tolerances(rtol, atol) if method == "Radau" else (rtol, atol)
@@ -183,9 +185,27 @@ class NativeOrScipy(AbstractIntegrator):
             self._fall_back("can't compile the model", e)
             if key is not None:
                 fallbacks.uncompilable.add(key)
-        self.integrator: IntegratorProtocol = (
+        self.integrator: Native | Scipy = (
             self._scipy() if self._native is None else self._native
         )
+
+    @property
+    def t0(self) -> float:
+        """The clock of the integrator running."""
+        return self.integrator.t0
+
+    @property
+    def event_state(self) -> EventState:
+        """What the model's events carry over, whichever integrator runs."""
+        return self.integrator.event_state
+
+    @event_state.setter
+    def event_state(self, state: EventState) -> None:
+        self.integrator.event_state = state
+
+    def continue_from(self, t0: float, state: EventState) -> None:
+        """Start at `t0` instead of 0, with what the events carried over."""
+        self.integrator.continue_from(t0, state)
 
     def _fall_back(self, why: str, error: Exception) -> None:
         reason = f"{why}: {type(error).__name__}"
@@ -203,7 +223,7 @@ class NativeOrScipy(AbstractIntegrator):
     ) -> Result[TimeCourse]:
         if (native := self._native) is None:
             return solve(self.integrator)
-        t0, y0 = native.t0, native.y0
+        t0, y0, events = native.t0, native.y0, native.event_state.copy()
         try:
             res = solve(native)
         except _SOLVE_ERRORS as e:
@@ -216,6 +236,7 @@ class NativeOrScipy(AbstractIntegrator):
         scipy = self._scipy()
         # Scipy starts where Native's failed solve started; reset() still
         # returns to the initial state, like Native's
+        scipy.continue_from(native._t0_orig, events)  # noqa: SLF001
         scipy.t0, scipy.y0 = t0, y0
         self._native = None
         self.integrator = scipy
