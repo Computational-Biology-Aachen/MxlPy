@@ -590,7 +590,7 @@ def _vague_ridge(
         "The prior information (with the scheduled experiments) is singular: added a "
         f"vague ridge {tau:.3g} so the criteria can rank the candidates; "
         "pass ridge= to set it",
-        stacklevel=3,
+        skip_file_prefixes=(_PACKAGE,),
     )
     return tau
 
