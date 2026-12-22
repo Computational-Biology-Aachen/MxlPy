@@ -1757,67 +1757,61 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
     settings = solver_settings(executor.integrator(s))
     n_lead = _lead(node)
 
-    # the leading ops' checkpoint (pure), to compile and lower against
-    lead_cp = cp
-    for op in node.ops[:n_lead]:
-        match op:
-            case Edit(structure=structure):
-                lead_cp = executor._edit(lead_cp, structure)  # noqa: SLF001
-            case SetValues():
-                lead_cp = executor._set(lead_cp, op)  # noqa: SLF001
-    table = _Table(executor, settings.backend)
-    k0 = table.get(lead_cp.structure)
-    start_model = table.models[k0]
-    m = start_model.m
-    setup = carrier.setup
-    if setup.var_names != start_model.var_names:
-        msg = "the sensitivities are compiled for other variables"
-        raise NativeUnsupported(msg)
-    n_wrt = len(carrier.wrt)
-    # each model's directions, as `ForwardCarrier._switch` compiles them
-    directions: dict[int, list[str]] = {k0: list(setup.compiled_wrt)}
-
-    switch_rows = forward_switch_rows(
-        carrier, table, directions, {k0: set(lead_cp.parameters)}
-    )
-
-    lowering = Lowering(
-        table.models,
-        settings.backend,
-        resolve=table,
-        tolerance=carrier.tolerance,
-        rel_norm=carrier.rel_norm,
-        gradient=True,
-        mode="forward",
-        switch_rows=switch_rows,
-    )
-    try:
-        info = lowering.node(
-            node, list(node.ops[n_lead:]), -1, k0, record=carrier.recording
-        )
-    except KeyError as e:
-        raise NativeUnsupported(str(e)) from e
-    lowering.wire.flags[0] |= OT_NODE_CHECKPOINT
-    sens = [
-        model_sens(mo, directions[i], n_wrt, settings.backend)
-        for i, mo in enumerate(table.models)
-    ]
-    dirs = [x.dir_par for x in sens]
-
     # From here on the carrier moves: restored if the node runs in Python after all
     saved = _carrier_state(carrier)
     try:
+        # the leading ops first: an `Edit` compiles the sensitivities for its structure
         start = cp
         for op in node.ops[:n_lead]:
             before = start
             match op:
                 case Edit(structure=structure):
                     start = executor._edit(start, structure)  # noqa: SLF001
-                    carrier.step(m, before, start, op)
+                    lead_model = executor.model_for(structure)
+                    carrier.step(lead_model, before, start, op)
                 case SetValues():
                     start = executor._set(start, op)  # noqa: SLF001
-                    executor._sync(m, start.parameters)  # noqa: SLF001
-                    carrier.set_values(m, before, start, op)
+                    lead_model = executor.model_for(start.structure)
+                    executor._sync(lead_model, start.parameters)  # noqa: SLF001
+                    carrier.set_values(lead_model, before, start, op)
+        table = _Table(executor, settings.backend)
+        k0 = table.get(start.structure)
+        start_model = table.models[k0]
+        m = start_model.m
+        setup = carrier.setup
+        if setup.var_names != start_model.var_names:
+            msg = "the sensitivities are compiled for other variables"
+            raise NativeUnsupported(msg)  # noqa: TRY301
+        n_wrt = len(carrier.wrt)
+        # each model's directions, as `ForwardCarrier._switch` compiles them
+        directions: dict[int, list[str]] = {k0: list(setup.compiled_wrt)}
+
+        switch_rows = forward_switch_rows(
+            carrier, table, directions, {k0: set(start.parameters)}
+        )
+
+        lowering = Lowering(
+            table.models,
+            settings.backend,
+            resolve=table,
+            tolerance=carrier.tolerance,
+            rel_norm=carrier.rel_norm,
+            gradient=True,
+            mode="forward",
+            switch_rows=switch_rows,
+        )
+        try:
+            info = lowering.node(
+                node, list(node.ops[n_lead:]), -1, k0, record=carrier.recording
+            )
+        except KeyError as e:
+            raise NativeUnsupported(str(e)) from e
+        lowering.wire.flags[0] |= OT_NODE_CHECKPOINT
+        sens = [
+            model_sens(mo, directions[i], n_wrt, settings.backend)
+            for i, mo in enumerate(table.models)
+        ]
+        dirs = [x.dir_par for x in sens]
         executor._sync(m, start.parameters)  # noqa: SLF001
         # after the leading ops: their chain rows are the rows' constants
         lowering.fill_tau(
@@ -1849,7 +1843,7 @@ def run_forward(executor: Executor, node: TreeNode, cp: Checkpoint) -> Checkpoin
         )
     except NativeUnsupported:
         _restore(carrier, saved)
-        executor._sync(m, cp.parameters)  # noqa: SLF001
+        executor._sync(executor.model_for(cp.structure), cp.parameters)  # noqa: SLF001
         raise
     # the chain rows of the parameters set at depth 0 (`ForwardCarrier.set_values`)
     _, dp_end, clock = rows.sens_checkpoints[0]

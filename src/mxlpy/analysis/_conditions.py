@@ -58,7 +58,7 @@ from mxlpy.simulation import Simulation
 from mxlpy.types import Result
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
 
     from numpy.typing import NDArray
 
@@ -505,6 +505,8 @@ def _execute_on_executor(
     times: Array | None,
     runner: Any,
     carrier: DerivativeCarrier,
+    *,
+    on_python: Callable[[str, str], None] | None = None,
 ) -> DerivativeCarrier:
     """Run a condition's chain on `_ops.Executor` with a derivative carrier (#288 Phase 2a).
 
@@ -516,7 +518,13 @@ def _execute_on_executor(
     a failed simulation.
     """
     integrator = getattr(runner, "integrator", None) or DefaultIntegrator
-    executor = Executor(model, lambda _: integrator, carrier=carrier, in_place=True)
+    executor = Executor(
+        model,
+        lambda _: integrator,
+        carrier=carrier,
+        in_place=True,
+        on_python=on_python,
+    )
     restore = dict(model.get_parameter_values())
     wrt = carrier.wrt if isinstance(carrier, ForwardCarrier) else None
     # expression durations at the current values (#288 Phase 3b); the cache
@@ -525,6 +533,7 @@ def _execute_on_executor(
     scenario = bind_durations({"": scenario}, model)[""]
     try:
         chain = scenario.chain()
+        executor.prepare(_ops(chain[-1]))
         cp = executor.initial()
         if len(chain) > 1:
             prefix = given[-2]
@@ -549,6 +558,8 @@ def _execute_on_executor(
                 _, cp, snapshot = hit
                 _resume_from(carrier, snapshot)
             else:
+                for s in chain[:-1]:
+                    executor.prepare(_ops(s))
                 for s in chain[:-1]:
                     cp = executor.run(TreeNode(s, _ops(s)), cp, None, record=False)
                 _PREFIXES[key] = (prefix, cp, _snapshot(carrier))
@@ -882,13 +893,15 @@ def sensitivities(
     times: Array | None,
     wrt: list[str],
     runner: Any,
+    *,
+    on_python: Callable[[str, str], None] | None = None,
 ) -> Result[ForwardSensitivities]:
     """Values and forward sensitivities of the condition's recorded run.
 
     A chain of `stages` returns the rows `simulate` does, at `times` on its
     cumulative clock (a boundary belongs to the earlier stage). Raises if
     they can't be carried (e.g. Native can't compile the augmented system);
-    fits then fall back to finite differences.
+    fits then fall back to finite differences. `on_python`: `Executor`'s.
     """
     if getattr(model, "_events", None):
         msg = "the model has events"
@@ -903,7 +916,9 @@ def sensitivities(
     )
     carrier = ForwardCarrier(setup=setup, wrt=list(wrt), **_runner_steady_state(runner))
     try:
-        _execute_on_executor(model, scenario, times, runner, carrier)
+        _execute_on_executor(
+            model, scenario, times, runner, carrier, on_python=on_python
+        )
     except ScenarioFailed as e:
         return Result(_failure(e))
     return Result(_forward_chain(carrier.recorded, _stage_times(scenario, times)))

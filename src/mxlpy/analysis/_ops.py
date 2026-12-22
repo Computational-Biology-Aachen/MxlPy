@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -39,7 +40,8 @@ from mxlpy.simulation import Simulation
 from mxlpy.simulator import Simulator
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
+    from contextlib import AbstractContextManager
 
     from mxlpy.adjoint_sensitivities import Pullback
     from mxlpy.analysis._spec import Node, Scenario, Value
@@ -688,6 +690,10 @@ class ForwardCarrier:
     tolerance: float = 1e-6
     rel_norm: bool = False
     recording: bool = True
+    # a structure's model at its default values (`Executor.at_defaults`)
+    at_defaults: Callable[[DynamicModel], AbstractContextManager[None]] = field(
+        default=lambda _: nullcontext(), repr=False
+    )
     # the run's clock and its output segments (values, derivatives)
     _t: float = field(default=0.0, repr=False)
     _segments: list[tuple[pd.DataFrame, dict[str, pd.DataFrame]]] = field(
@@ -1035,9 +1041,13 @@ class ForwardCarrier:
             for j, k in enumerate(self.wrt)
             if k in (variables if k in self._wrt_variables else parameters)
         ]
-        compiled, chain, s0 = _chain_factors(
-            model, [self.wrt[j] for j in cols], y0_from_model=True, displacement=1e-3
-        )
+        with self.at_defaults(model):
+            compiled, chain, s0 = _chain_factors(
+                model,
+                [self.wrt[j] for j in cols],
+                y0_from_model=True,
+                displacement=1e-3,
+            )
         n = len(self.wrt)
         x_rows: dict[str, Array] = {k: np.zeros(n) for k in model.get_variable_names()}
         p_rows: dict[str, Array] = {k: np.zeros(n) for k in model.get_parameter_names()}
@@ -1582,6 +1592,9 @@ class Executor:
         forward sensitivities, of a `Native` integrator in mxl-solvers' C
         op-tree executor (`_native_tree`); False runs everything in Python
         (the reference)
+    on_python
+        Called with a scenario's name and the reason for every node carrying
+        forward sensitivities that runs in Python although `native`
 
     """
 
@@ -1593,6 +1606,7 @@ class Executor:
         carrier: DerivativeCarrier | None = None,
         in_place: bool = False,
         native: bool = True,
+        on_python: Callable[[str, str], None] | None = None,
     ) -> None:
         """Run scenarios of `model`."""
         self.model = model
@@ -1600,8 +1614,11 @@ class Executor:
         self.carrier: DerivativeCarrier = (
             NoDerivatives() if carrier is None else carrier
         )
+        if isinstance(self.carrier, ForwardCarrier):
+            self.carrier.at_defaults = self.at_defaults
         self.in_place = in_place
         self.native = native
+        self.on_python = on_python
         self._models: dict[Structure, DynamicModel] = {}
         self._defaults: dict[Structure, Checkpoint] = {}
         self._data: Mapping[str, tuple[float, ...]] = {}
@@ -1639,6 +1656,28 @@ class Executor:
         self.model_for(structure)
         return self._defaults[structure]
 
+    def prepare(self, ops: Iterable[Op]) -> None:
+        """Create the structures `ops` switch to, at the base model's own values.
+
+        An `in_place` base model takes the values `SetValues` sets, which
+        must not become the defaults of a structure created after it.
+        """
+        for op in ops:
+            if isinstance(op, Edit):
+                self.model_for(op.structure)
+
+    @contextmanager
+    def at_defaults(self, m: DynamicModel) -> Iterator[None]:
+        """The structure's model `m` at its default parameter values meanwhile."""
+        [structure] = [k for k, v in self._models.items() if v is m]
+        base = self.in_place and m is self.model
+        current = dict(m.get_parameter_values()) if base else parameter_values(m)
+        self._sync(m, self._defaults[structure].parameters)
+        try:
+            yield
+        finally:
+            self._sync(m, current)
+
     def _sync(self, m: DynamicModel, parameters: Mapping[str, float]) -> None:
         _sync(m, parameters, free=self.in_place and m is self.model)
 
@@ -1673,6 +1712,8 @@ class Executor:
                 return _native_tree.run_forward(self, node, checkpoint)
             except NativeUnsupported as e:
                 _LOGGER.debug("Scenario %s runs in Python: %s", s.name, e)
+                if self.on_python is not None:
+                    self.on_python(s.name, str(e))
         cp = checkpoint
         t = 0.0
         simulated = False

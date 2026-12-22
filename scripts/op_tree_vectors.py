@@ -3175,6 +3175,56 @@ def _sl_from_moving(mode: str) -> dict[str, Any]:
     )
 
 
+def _sl_from_edited(to: str) -> dict[str, Any]:
+    stages = [
+        {"simulate": _tc(0.0, 1.0)},
+        {"edits": [{"clampVariable": "y", "to": 0.5}], "simulate": _tc(0.0, 1.0)},
+    ]
+    child: dict[str, Any] = {
+        "clamped": {
+            "from": "parent",
+            "parameters": {"a": _times(2.0, "k")},
+            "simulate": {
+                "kind": "protocol",
+                "steps": [{"duration": _times(2.0, "k"), "set": {"r": 0.4}}],
+            },
+        },
+        "base": {
+            "from": "parent",
+            "stages": [
+                {"simulate": _tc(0.0, 0.5)},
+                {
+                    "edits": [{"addParameter": "m", "value": 3.0}],
+                    "simulate": _tc(0.0, 1.0),
+                },
+            ],
+        },
+    }[to]
+    scenarios: dict[str, Any] = {"parent": {"stages": stages}, "child": child}
+    if to == "clamped":
+        # after a moving end in the clamped structure: its output offset moves
+        scenarios["grandchild"] = {"from": "child", "simulate": _tc(0.0, 1.0)}
+    return _sl_vector(
+        f"scenario_from_{to}_forward",
+        "A `from` chain over several structures, one call per node: the parent's second"
+        " stage clamps y, whose initial value is fitted (a parameter there, without a"
+        " unit row). "
+        + (
+            "The child continues in the clamped structure with a set and a moving step,"
+            " the grandchild after its moving end."
+            if to == "clamped"
+            else "The child's first stage goes back to the unedited structure on the host"
+            " (its leading edit): y is added at its fitted initial value (S row 1); its"
+            " second stage is a SWITCH."
+        ),
+        "forced_isomer",
+        scenarios,
+        "forward",
+        wrt=["k", "y"],
+        run="grandchild" if to == "clamped" else "child",
+    )
+
+
 SCENARIO_LOWERING = [
     lambda: _sl_stages("values"),
     lambda: _sl_stages("forward"),
@@ -3193,6 +3243,8 @@ SCENARIO_LOWERING = [
     lambda: _sl_moving("theta1"),
     lambda: _sl_from_moving("forward"),
     lambda: _sl_from_moving("adjoint"),
+    lambda: _sl_from_edited("clamped"),
+    lambda: _sl_from_edited("base"),
 ]
 
 
