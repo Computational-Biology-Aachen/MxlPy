@@ -1,0 +1,140 @@
+{
+ "name": "event_queue_persistence_time",
+ "description": "The same at an exact time stop, where the strict `time > 1` isn't true yet.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "a": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "b": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {},
+  "events": [
+   {
+    "trigger": "min(time - 1, 5 - x)",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     },
+     {
+      "expr": "5 - x",
+      "kind": "state"
+     }
+    ],
+    "condition": "time > 1 and x < 5",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "a": "1"
+    }
+   },
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "b": "1"
+    }
+   },
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": "2",
+    "delay": null,
+    "assign": {
+     "x": "10"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 10.0,
+     "a": 0.0,
+     "b": 1.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

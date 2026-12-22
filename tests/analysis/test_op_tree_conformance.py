@@ -17,8 +17,10 @@ Python executor's agreement with the C one runs in
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
+import re
 import sys
 from functools import partial
 from pathlib import Path
@@ -38,11 +40,14 @@ from mxlpy.analysis._switch_times import bind_durations
 from mxlpy.integrators._native.backends import problem
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
+    library,
     lower_checked,
     shared_augmented,
     shared_plain,
 )
 from mxlpy.integrators.int_native import Native
+from mxlpy.integrators.int_scipy import Scipy
+from mxlpy.types import Derived, Event
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -193,7 +198,7 @@ def _compiled(
     sens: list[nt.Sens] = []
     index: dict[str, int] = {}
     for name, spec in _definitions(vec).items():
-        m = MODELS[name]()
+        m = MODELS[name]() if "model" not in spec else spec["model"]
         for d, expr in spec.get("derived", {}).items():
             fn, args = DERIVED[expr]
             m.add_derived(d, fn, args=args)
@@ -209,6 +214,9 @@ def _compiled(
             rhs=entry.compiled,
             entry=entry,
         )
+        if m.get_raw_events():
+            start = Checkpoint(0.0, m.get_initial_conditions(), {})
+            model.events = nt._compiled_events(m, backend, start)
         # SET's functions from the vector's expressions, in its order
         symbols = {v: sympy.Symbol(f"y{i}") for i, v in enumerate(model.var_names)}
         symbols |= {p: sympy.Symbol(f"p{i}") for i, p in enumerate(low.par_names)}
@@ -443,6 +451,166 @@ def test_conformance(path: Path, solver: int, backend: str) -> None:
         assert _close(offset, cp["offset"], 1e-12, 1e-12)
 
 
+###############################################################################
+# Events
+###############################################################################
+
+EVENTS = sorted((VENDOR / "conformance" / "events").glob("*.json"))
+EVENT_CODES = {
+    "cascade": -110,
+    "limit": -111,
+    "value": -112,
+    "unsupported": -103,
+    "not_converged": -100,
+}
+_STEP = re.compile(r"2 \* \((.*)\) - 1")
+
+
+def _event_model(definition: dict[str, Any], module: Path) -> Model:
+    """The vector's model; its functions are written to a module, as Native reads their source."""
+    source = []
+    args: list[list[str]] = []
+    names = {*definition["variables"], *definition["parameters"], "time"}
+
+    def function(expr: str) -> int:
+        # Python's source has no arithmetic on conditions
+        expr = _STEP.sub(r"1.0 if \1 else -1.0", expr)
+        args.append(
+            sorted(names & set(re.findall(r"[a-zA-Z_]\w*", expr.replace("-", " "))))
+        )
+        i = len(args) - 1
+        source.append(f"def f{i}({', '.join(args[i])}):\n    return {expr}\n")
+        return i
+
+    def optional(expr: str | None) -> int | None:
+        return None if expr is None else function(expr)
+
+    rates = {k: function(v["rhs"]) for k, v in definition["variables"].items()}
+    events = [
+        {
+            **{k: optional(ev[k]) for k in ("trigger", "condition", "delay", "priority")},
+            "assign": {k: function(v) for k, v in ev["assign"].items()},
+        }
+        for ev in definition["events"]
+    ]  # fmt: skip
+    module.write_text("\n\n".join(source))
+    spec = importlib.util.spec_from_file_location(module.stem, module)
+    assert spec is not None
+    assert spec.loader is not None
+    functions = importlib.util.module_from_spec(spec)
+    sys.modules[module.stem] = functions
+    spec.loader.exec_module(functions)
+
+    def derived(i: int) -> Derived:
+        return Derived(fn=getattr(functions, f"f{i}"), args=args[i])
+
+    m = Model()
+    m.add_parameters(definition["parameters"])
+    m.add_variables({k: v["initial"] for k, v in definition["variables"].items()})
+    for k, i in rates.items():
+        m.add_reaction(
+            f"rate_{k}",
+            getattr(functions, f"f{i}"),
+            args=args[i],
+            stoichiometry={k: 1.0},
+        )
+    events_of = {}
+    for n, (ev, fns) in enumerate(zip(definition["events"], events, strict=True)):
+        events_of[f"e{n}"] = Event(
+            trigger_fn=getattr(functions, f"f{fns['trigger']}"),
+            trigger_args=args[fns["trigger"]],
+            assignments={k: derived(i) for k, i in fns["assign"].items()},
+            condition=derived(fns["condition"]),
+            delay=0.0 if fns["delay"] is None else derived(fns["delay"]),
+            priority=None if fns["priority"] is None else derived(fns["priority"]),
+            direction=ev["direction"],
+            once=ev["once"],
+            fire_at_initial_time=ev["initial"],
+            values_at=ev["values_at"],
+            persistent_trigger=ev["persistent"],
+        )
+    m.add_events(events_of)
+    return m
+
+
+@pytest.mark.parametrize(
+    ("path", "solver", "backend"),
+    [
+        pytest.param(path, solver, backend, id=f"{path.stem}-{solver}-{backend}")
+        for path in EVENTS
+        for solver in json.loads(path.read_text())["solvers"]
+        if solver in nt.SOLVERS.values()
+        for backend in BACKENDS
+    ],
+)
+def test_event_conformance(
+    path: Path, solver: int, backend: str, tmp_path: Path
+) -> None:
+    """The models are lowered from Python functions, so this also tests the events' lowering."""
+    vec = json.loads(path.read_text())
+    name = vec["name"]
+    definition = {"fns": {}, **vec["definition"]}
+    m = _event_model(definition, tmp_path / f"{name}_{solver}_{backend}.py")
+    vec["model"] = name
+    vec["models"] = {name: {"definition": definition, "model": m}}
+    for node in vec["nodes"]:
+        for op in node["ops"]:
+            if op["op"] == "set":
+                op.setdefault("pre", None)
+                op.setdefault("post", None)
+                for key in (
+                    "pre_params",
+                    "pre_variables",
+                    "post_params",
+                    "post_variables",
+                ):
+                    op.setdefault(key, [])
+            elif op["op"] == "steady":
+                op.setdefault("sens", "ift")
+    models, _, index = _compiled(vec, backend)
+    root = Checkpoint(
+        0.0,
+        {k: v["initial"] for k, v in definition["variables"].items()},
+        definition["parameters"],
+    )
+    rows = nt.call_tree(
+        backend,
+        models,
+        _wire(vec, models, index),
+        [root for node in vec["nodes"] if node["parent"] < 0],
+        solver=solver,
+        rtol=vec["solver_rtol"],
+        atol=vec["solver_atol"],
+        nmax=0,
+    )
+    rtol, atol = vec["rtol"], vec["atol"]
+    exp = vec["expected"]
+    for k, s in enumerate(exp["status"]):
+        got = int(rows.status[k])
+        if (code := exp["codes"].get(str(k))) is not None:
+            assert got == EVENT_CODES[code]
+        else:
+            assert got == {"ok": nt.OT_OK, "skipped": nt.OT_SKIPPED}[s]
+    var = {n: i for i, n in enumerate(models[0].var_names)}
+    par = {n: i for i, n in enumerate(models[0].low.par_names)}
+    assert [int(n) for n in rows.node] == [row["node"] for row in exp["rows"]]
+    # the vectors' t counts on over the runs, rows.t_local doesn't
+    one_run = sum(op["op"] == "emit" for n in vec["nodes"] for op in n["ops"]) == 1
+    for r, row in enumerate(exp["rows"]):
+        if one_run:
+            assert _close(float(rows.t_local[r]), row["t"], rtol, atol)
+        for k, v in row["x"].items():
+            assert _close(float(rows.x[r][var[k]]), v, rtol, atol), f"row {r} {k}"
+        for k, v in row.get("p", {}).items():
+            assert _close(float(rows.p[r][par[k]]), v, rtol, atol), f"row {r} {k}"
+    for cp in exp["checkpoints"]:
+        x, p, _ = rows.checkpoints[cp["node"]]
+        for k, v in cp["x"].items():
+            assert _close(float(x[var[k]]), v, rtol, atol)
+        for k, v in cp["p"].items():
+            assert _close(float(p[par[k]]), v, rtol, atol)
+
+
 def _constant(integrator: Any, _: Any) -> Any:
     return integrator
 
@@ -494,6 +662,159 @@ def test_c_executor_equals_python(
             assert list(got.columns) == list(want.columns)
             np.testing.assert_array_equal(got.index, want.index)
             np.testing.assert_array_equal(got.to_numpy(), want.to_numpy())
+
+
+def _dose(x: float, amount: float) -> float:
+    return x + amount
+
+
+def _over(x: float, limit: float) -> float:
+    return x - limit
+
+
+def _halved(k: float) -> float:
+    return 0.5 * k
+
+
+def _due(time: float, at: float) -> float:
+    return time - at
+
+
+def _next(at: float) -> float:
+    return at + 1.5
+
+
+def _event_analysis_model() -> Model:
+    """Periodic doses, and a threshold that changes a rate constant once."""
+    m = _decay()
+    m.add_parameters({"at": 1.0, "amount": 1.0, "limit": 2.2})
+    m.add_event(
+        "dose",
+        _due,
+        trigger_args=["time", "at"],
+        assignments={
+            "x": Derived(fn=_dose, args=["x", "amount"]),
+            "at": Derived(fn=_next, args=["at"]),
+        },
+    )
+    m.add_event(
+        "slow",
+        _over,
+        trigger_args=["x", "limit"],
+        assignments={"k": Derived(fn=_halved, args=["k"])},
+        once=True,
+        delay=0.25,
+    )
+    return m
+
+
+def _influx(a: float, k: float, x: float) -> float:
+    return a - k * x
+
+
+def _filling_model() -> Model:
+    """x fills up to a / k; on its way the influx rises once."""
+    m = Model()
+    m.add_parameters({"a": 2.0, "k": 1.0, "limit": 1.0})
+    m.add_variables({"x": 0.0})
+    m.add_reaction("v", _influx, args=["a", "k", "x"], stoichiometry={"x": 1})
+    m.add_event(
+        "open",
+        _over,
+        trigger_args=["x", "limit"],
+        assignments={"a": Derived(fn=_next, args=["a"])},
+        once=True,
+    )
+    return m
+
+
+@pytest.mark.parametrize("steady", [False, True], ids=["runs", "steady"])
+@pytest.mark.parametrize("integrator", [*BACKENDS, "scipy"])
+def test_events_in_c_equal_python(
+    integrator: str, *, steady: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runs of an event model: output times on events, protocols, `pre`, stages, `from`.
+
+    The C op tree, against `Simulator` with Native (same steps) and with Scipy.
+    """
+    times = [0.0, 0.5, 1.0, 2.5, 3.0, 5.0]
+    runs = {
+        "grid": {"simulate": {"kind": "timeCourse", "tEval": times}},
+        "child": {
+            "from": "grid",
+            "parameters": {"amount": 2.0},
+            "simulate": {"kind": "timeCourse", "tEval": times},
+        },
+        "steps": {
+            "simulate": {
+                "kind": "protocol",
+                "tEval": times,
+                "steps": [
+                    {"duration": 1, "set": {"amount": 2.0}},
+                    # x is over the lower limit when the step starts
+                    {"duration": 4, "set": {"limit": 1.0}},
+                ],
+            },
+        },
+        "prepared": {
+            "pre": [{"kind": "timeCourse", "tEval": [0.0, 2.0]}],
+            "simulate": {"kind": "timeCourse", "tEval": times},
+        },
+        "staged": {
+            "stages": [
+                {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]}},
+                {"simulate": {"kind": "timeCourse", "tEval": [0.0, 1.0, 2.0]}},
+            ]
+        },
+    }
+    settled = {
+        "settled": {
+            "pre": [{"kind": "steadyState"}],
+            "simulate": {"kind": "timeCourse", "tEval": times},
+        },
+        "steady": {"simulate": {"kind": "steadyState"}},
+    }
+    calls: list[int] = []
+    original = nt.call_tree
+    monkeypatch.setattr(
+        nt, "call_tree", lambda *a, **k: calls.append(1) or original(*a, **k)
+    )
+    m = _filling_model() if steady else _event_analysis_model()
+    [a] = analysis.from_file(
+        {
+            "kind": "analysis",
+            "analyses": [{"id": "a", "scenarios": settled if steady else runs}],
+        }
+    )
+    before = m.get_parameter_values()
+    out = {}
+    for native in (True, False):
+        backend = BACKENDS[0] if integrator == "scipy" else integrator
+        choice: Any = partial(Native, backend=backend, rtol=1e-9, atol=1e-10)
+        if integrator == "scipy" and not native:
+            choice = partial(Scipy, rtol=1e-9, atol=1e-10)
+        calls.clear()
+        ex = _ops.Executor(m, partial(_constant, choice), native=native)
+        out[native] = ex.execute(_ops.lower(a.scenarios), set(a.scenarios))
+        assert len(calls) == int(native)
+    assert m.get_parameter_values() == before
+    rtol = 1e-6 if integrator == "scipy" else 1e-12
+    for name, want in out[False].items():
+        got = out[True][name]
+        assert want is not None
+        assert got is not None
+        assert got.index.is_unique
+        assert list(got.columns) == list(want.columns)
+        np.testing.assert_allclose(got.index, want.index, rtol=1e-14)
+        np.testing.assert_allclose(got.to_numpy(), want.to_numpy(), rtol=rtol)
+    if not steady:
+        grid = out[True]["grid"]
+        assert grid is not None
+        # the state after the dose at its time, and `slow` acting on later rates only
+        assert grid["x"].loc[1.0] == pytest.approx(4 * np.exp(-0.5) + 1, rel=1e-7)
+        rate = grid["v"] / grid["x"]
+        assert rate.iloc[0] == pytest.approx(0.5)
+        assert rate.iloc[-1] == pytest.approx(0.25)
 
 
 def test_zero_length_step_fails_as_in_python(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -807,7 +1128,7 @@ def test_adjoint_conformance(path: Path, solver: int, backend: str) -> None:
                 p[q, mo.low.par_names.index(name)] = 1.0
         seeds.append(p.ravel())
     exp = vec["expected"]
-    call = nt._library(backend)
+    call = library(backend)
     tape = np.full(1, -1, dtype=np.int32)
     with _LOCK:
         handles = [

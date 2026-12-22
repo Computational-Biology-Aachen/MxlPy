@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 import pandas as pd
 
-from mxlpy.integrators._native.compiled import NativeUnsupported, cached
+from mxlpy.integrators._native.compiled import NativeUnsupported, cached, library
 from mxlpy.integrators._native.interrupt import interruptible
 
 if TYPE_CHECKING:
@@ -141,12 +141,11 @@ class _Tape:
 
 
 def _finalize(tape: _Tape) -> None:
-    from mxlpy.analysis._native_tree import _library  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
     try:
         with _LOCK:
-            tape.release(_library(tape.backend))
+            tape.release(library(tape.backend))
     except Exception:  # noqa: BLE001  wasmtime is gone once the interpreter shuts down
         pass
 
@@ -226,7 +225,7 @@ class NativeTree:
         """Run the taped forward into a new tape of this tree (holding Native's lock)."""
         from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
 
-        call = nt._library(self.backend)  # noqa: SLF001
+        call = library(self.backend)
         if self._tape is None:
             self._tape = _Tape(self.backend)
             weakref.finalize(self, _finalize, self._tape).atexit = False
@@ -485,12 +484,11 @@ class NativeTree:
 
     def release(self) -> None:
         """Free this tree's C tape and model handles now, not when it is dropped."""
-        from mxlpy.analysis import _native_tree as nt  # noqa: PLC0415
         from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
         if self._tape is not None:
             with _LOCK:
-                self._tape.release(nt._library(self.backend))  # noqa: SLF001
+                self._tape.release(library(self.backend))
 
     # Backward #################################################################
 
@@ -507,7 +505,7 @@ class NativeTree:
         n_lam = sum(len(self.models[r.model].var_names) for r in self.roots)
         lam = np.zeros(max(n_lam, 1))
         with _LOCK:
-            call = nt._library(self.backend)  # noqa: SLF001
+            call = library(self.backend)
             if self._tape is None or not self._tape.live:
                 NativeTree.reforwards += 1
                 _LOGGER.debug("re-running the taped forward: its tape was freed")

@@ -5,19 +5,50 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+import sys
+from functools import partial
+from typing import Any
 
 import numpy as np
+import pandas as pd
 import pytest
 
-from mxlpy import Derived, Event, Model, Scipy, Simulator
+from mxlpy import (
+    Derived,
+    Event,
+    Model,
+    Scipy,
+    Simulator,
+    fit,
+    forward_sensitivities,
+    make_protocol,
+)
 from mxlpy._kinetic_builder import ArityMismatchError
+from mxlpy.integrators._native.backends import problem
 from mxlpy.integrators.abstract import MockIntegrator
+from mxlpy.runners import KineticRunner
+from mxlpy.simulation import _align_time
+from mxlpy.types import InitialAssignment, NoSteadyState
 
-if TYPE_CHECKING:
-    from collections.abc import Iterable
+# What the tests simulate with: every integrator that runs events, with the same rules
+INTEGRATOR: Any = Scipy
 
-    from mxlpy.types import Array
+
+def _native(backend: str) -> Any:
+    from mxlpy.integrators import Native  # noqa: PLC0415
+
+    return partial(Native, backend=backend, method="LSODA")
+
+
+@pytest.fixture(autouse=True, params=["scipy", "llvm", "wasm"])
+def _integrator(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if request.param != "scipy":
+        if (reason := problem(request.param)) is not None:
+            pytest.skip(reason)
+        monkeypatch.setattr(sys.modules[__name__], "INTEGRATOR", _native(request.param))
+
 
 # ---------------------------------------------------------------------------
 # Helper rate functions (no lambdas per codebase convention)
@@ -158,7 +189,7 @@ def test_event_apply_assignments_chains_through_earlier_targets() -> None:
     """A later assignment must see an earlier one's newly computed value.
 
     This matches the order the integrator applies tied/simultaneous
-    assignments in during a real simulation (see Scipy._apply_tied_events).
+    assignments in during a real simulation (see integrators/_events.py).
     """
 
     def echo(v: float) -> float:
@@ -200,7 +231,7 @@ def _decay_model_with_dose() -> Model:
 def test_time_triggered_event_resets_variable() -> None:
     """x decays, then at t=5 it is reset to 2."""
     model = _decay_model_with_dose()
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     variables = result.get_variables()
@@ -237,7 +268,7 @@ def test_parameter_assignment_event() -> None:
             assignments={"k": Derived(fn=set_k_zero, args=[])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=20).get_result().unwrap_or_err()
 
     variables = result.get_variables()
@@ -277,7 +308,7 @@ def test_direction_rising_only() -> None:
             direction="rising",
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=5).get_result().unwrap_or_err()
     variables = result.get_variables()
 
@@ -313,7 +344,7 @@ def test_once_fires_once() -> None:
             once=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
     variables = result.get_variables()
     x = variables["x"]
@@ -421,7 +452,7 @@ def test_event_sees_live_parameter_after_update_parameter() -> None:
             assignments={"x": Derived(fn=echo_k, args=["k"])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.update_parameter("k", 42.0)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
@@ -448,7 +479,7 @@ def test_simulate_to_steady_state_applies_events() -> None:
             assignments={"k": Derived(fn=set_zero, args=[])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate_to_steady_state(tolerance=1e-6).get_result().unwrap_or_err()
 
     x = result.get_variables()["x"]
@@ -494,7 +525,7 @@ def test_tied_events_both_apply() -> None:
             assignments={"hit_b": Derived(fn=mark_hit, args=[])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     hit_b = result.get_variables()["hit_b"]
@@ -535,15 +566,11 @@ def test_tied_event_does_not_fire_candidate_in_wrong_direction() -> None:
             direction="rising",
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     hit_b = result.get_variables()["hit_b"]
     assert float(hit_b.iloc[-1]) == pytest.approx(0.0)
-
-
-def always_zero() -> float:
-    return 0.0
 
 
 def set_ten() -> float:
@@ -554,64 +581,38 @@ def echo_shared(shared: float) -> float:
     return shared
 
 
-def test_apply_tied_events_applies_in_declaration_order() -> None:
-    """Tied events must apply in declaration order, not scipy's winning-root order.
+def test_tied_events_apply_in_declaration_order() -> None:
+    """Simultaneous events without priorities run in declaration order, whichever is located first.
 
-    Directly exercises Scipy._apply_tied_events with a fake solve_ivp result
-    where the *second*-declared event ("second") is reported as the winning
-    root (index 1) and the *first*-declared event ("first") is only found to
-    be tied afterwards. "first" sets `shared`; "second" reads `shared` into
-    `result`. If tied events were applied in scipy's report order (second,
-    then first) "second" would read the stale pre-event value of `shared`.
+    "second" reads what "first" assigns, so it must run after it.
     """
-    events = {
-        "first": Event(
-            trigger_fn=always_zero,
-            trigger_args=[],
+    model = (
+        Model()
+        .add_variable("shared", 0.0)
+        .add_variable("result", 0.0)
+        .add_event(
+            "first",
+            trigger_at_t5,
+            trigger_args=["time"],
             assignments={"shared": Derived(fn=set_ten, args=[])},
-        ),
-        "second": Event(
-            trigger_fn=always_zero,
-            trigger_args=[],
+        )
+        .add_event(
+            "second",
+            trigger_at_t5,
+            trigger_args=["time"],
             assignments={"result": Derived(fn=echo_shared, args=["shared"])},
             # With the default values_at="trigger" it would read the
             # trigger-time `shared` whatever the order (SBML semantics).
             values_at="execution",
-        ),
-    }
-
-    def dummy_rhs(t: float, y: Iterable[float]) -> tuple[float, ...]:  # noqa: ARG001
-        return (0.0, 0.0)
-
-    def get_dependent(t: float, y: Array) -> dict[str, float]:
-        return {"time": t, "shared": float(y[0]), "result": float(y[1])}
-
-    integrator = Scipy(rhs=dummy_rhs, y0=(0.0, 0.0))
-    integrator._var_names = ["shared", "result"]
-    integrator._get_dependent = get_dependent
-    integrator._events = events
-
-    class _FakeRes:
-        def __init__(self) -> None:
-            # "second" (index 1) is reported as the winning root; "first"
-            # (index 0) has no root of its own - it is only found via the
-            # tie-detection scan against the winning event's state.
-            self.t_events = [np.array([]), np.array([5.0])]
-            self.y_events = [np.array([]), [np.array([0.0, 0.0])]]
-
-    fired = integrator._apply_tied_events(
-        active=events,
-        res=_FakeRes(),
-        fired_names=set(),
-        suppressed_once=set(),
-        t_seg_start=0.0,
-        y_seg_start=np.array([0.0, 0.0]),
+        )
     )
-
-    assert fired is not None
-    _, y_post, _ = fired
-    result_idx = integrator._var_names.index("result")
-    assert float(y_post[result_idx]) == pytest.approx(10.0)
+    x = (
+        Simulator(model, integrator=INTEGRATOR)
+        .simulate(10)
+        .get_result()
+        .unwrap_or_err()
+    )
+    assert float(x.get_variables()["result"].iloc[-1]) == 10.0
 
 
 def test_get_raw_events() -> None:
@@ -745,7 +746,7 @@ def test_event_assignment_can_reference_derived_parameter() -> None:
             assignments={"x": Derived(fn=echo_k2, args=["k2"])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     x = result.get_variables()["x"]
@@ -781,7 +782,7 @@ def test_event_trigger_can_reference_dynamic_derived_variable() -> None:
             once=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     x = result.get_variables()["x"]
@@ -826,7 +827,7 @@ def test_repeating_event_refires_as_sole_active_event() -> None:
             direction="rising",
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=10).get_result().unwrap_or_err()
 
     fire_count = result.get_variables()["fire_count"]
@@ -860,11 +861,11 @@ def test_once_stays_fired_across_simulate_calls() -> None:
             )
         )
 
-    single_call = Simulator(make_model(), integrator=Scipy)
+    single_call = Simulator(make_model(), integrator=INTEGRATOR)
     single_result = single_call.simulate(t_end=10).get_result().unwrap_or_err()
     x_single = float(single_result.get_variables()["x"].iloc[-1])
 
-    split_calls = Simulator(make_model(), integrator=Scipy)
+    split_calls = Simulator(make_model(), integrator=INTEGRATOR)
     split_calls.simulate(t_end=2).simulate(t_end=10)
     split_result = split_calls.get_result().unwrap_or_err()
     x_split = float(split_result.get_variables()["x"].iloc[-1])
@@ -905,17 +906,17 @@ def test_once_stays_fired_into_steady_state_call() -> None:
             once=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.simulate(t_end=2)
 
-    assert "once" in sim.integrator._fired_names  # type: ignore[attr-defined]
+    assert "once" in sim.integrator.event_state.fired  # type: ignore[attr-defined]
 
     sim.simulate_to_steady_state(tolerance=1e-3)
 
     # The event must still be fired after the steady-state call - it must
     # not have been silently re-armed by integrate_to_steady_state()'s
     # internal reset().
-    assert "once" in sim.integrator._fired_names  # type: ignore[attr-defined]
+    assert "once" in sim.integrator.event_state.fired  # type: ignore[attr-defined]
 
 
 def test_requested_point_inside_post_event_buffer_window_is_kept() -> None:
@@ -941,7 +942,7 @@ def test_requested_point_inside_post_event_buffer_window_is_kept() -> None:
             assignments={"x": Derived(fn=set_two, args=[])},
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     inside_buffer_window = 5.000001
     result = (
         sim.simulate_time_course([1.0, 3.0, inside_buffer_window, 7.0, 10.0])
@@ -983,7 +984,7 @@ def test_update_variable_preserves_fired_names_across_calls() -> None:
             once=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.simulate(t_end=2)
     # Unrelated mid-simulation state tweak - must not resurrect the event.
     sim.update_variable("y", 5.0)
@@ -1042,7 +1043,7 @@ def test_rename_referenced_name_updates_event_args() -> None:
     assert set(event.assignments) == {"conc"}
 
     # Must actually be simulatable afterwards, not just internally consistent.
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     result = sim.simulate(t_end=1).get_result().unwrap_or_err()
     assert "conc" in result.get_variables().columns
 
@@ -1082,7 +1083,7 @@ def test_add_event_trigger_arity_mismatch_raises() -> None:
         )
     )
     with pytest.raises(ArityMismatchError):
-        Simulator(model, integrator=Scipy)
+        Simulator(model, integrator=INTEGRATOR)
 
 
 def test_add_event_assignment_arity_mismatch_raises() -> None:
@@ -1100,7 +1101,7 @@ def test_add_event_assignment_arity_mismatch_raises() -> None:
         )
     )
     with pytest.raises(ArityMismatchError):
-        Simulator(model, integrator=Scipy)
+        Simulator(model, integrator=INTEGRATOR)
 
 
 # ---------------------------------------------------------------------------
@@ -1157,7 +1158,7 @@ def _rows_near(series: Any, t: float, atol: float = 1e-8) -> np.ndarray:
 
 
 def _sim_x(model: Model, **kwargs: Any) -> Any:
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     if "time_points" in kwargs:
         sim.simulate_time_course(kwargs["time_points"])
     else:
@@ -1229,25 +1230,23 @@ def test_fire_once_delayed_event_is_consumed_at_trigger_time() -> None:
         delay=3.0,
         once=True,
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.simulate(t_end=3)
     integrator = sim.integrator
-    assert isinstance(integrator, Scipy)
-    assert "mark" in integrator._fired_names
-    assert len(integrator._pending) == 1
+    assert "mark" in integrator.event_state.fired
+    assert len(integrator.event_state.pending) == 1
     sim.simulate(t_end=8)
-    assert integrator._pending == []
+    assert integrator.event_state.pending == []
     c = sim.get_result().unwrap_or_err().get_variables()["c"]
     # Only the t=2 trigger executes (at t=5); the crossing at t=4 queues nothing.
     assert float(c.iloc[-1]) == pytest.approx(2.0, rel=1e-6)
 
 
 def test_pending_execution_carries_across_simulate_calls() -> None:
-    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=INTEGRATOR)
     sim.simulate(t_end=6)
     integrator = sim.integrator
-    assert isinstance(integrator, Scipy)
-    assert [p.fire_time for p in integrator._pending] == [pytest.approx(7.0)]
+    assert [p.fire for p in integrator.event_state.pending] == [pytest.approx(7.0)]
     sim.simulate(t_end=10)
     x = sim.get_result().unwrap_or_err().get_variables()["x"]
     rows = _rows_near(x, 7.0)
@@ -1256,22 +1255,20 @@ def test_pending_execution_carries_across_simulate_calls() -> None:
 
 
 def test_reset_clears_pending_executions() -> None:
-    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=INTEGRATOR)
     sim.simulate(t_end=6)
     integrator = sim.integrator
-    assert isinstance(integrator, Scipy)
-    assert len(integrator._pending) == 1
+    assert len(integrator.event_state.pending) == 1
     integrator.reset()
-    assert integrator._pending == []
+    assert integrator.event_state.pending == []
 
 
 def test_update_variable_keeps_pending_executions() -> None:
-    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=INTEGRATOR)
     sim.simulate(t_end=6)
     sim.update_variable("y", 1.0)
     integrator = sim.integrator
-    assert isinstance(integrator, Scipy)
-    assert len(integrator._pending) == 1
+    assert len(integrator.event_state.pending) == 1
     sim.simulate(t_end=10)
     x = sim.get_result().unwrap_or_err().get_variables()["x"]
     assert float(x.iloc[-1]) == pytest.approx(3.0, rel=1e-6)
@@ -1293,13 +1290,13 @@ def test_delayed_fire_at_requested_output_point() -> None:
 
 @pytest.mark.parametrize("delay", [5.0, 5.0 - 5e-13])
 def test_delayed_fire_at_t_end(delay: float) -> None:
-    sim = Simulator(_ramp_with_delayed_reset(delay), integrator=Scipy)
+    sim = Simulator(_ramp_with_delayed_reset(delay), integrator=INTEGRATOR)
     sim.simulate(t_end=10)
     x = sim.get_result().unwrap_or_err().get_variables()["x"]
     integrator = sim.integrator
-    assert isinstance(integrator, Scipy)
-    assert integrator._pending == []
-    assert float(x.iloc[-1]) == 0.0
+    assert integrator.event_state.pending == []
+    # the ramp (slope 1) goes on for the 5e-13 after the reset
+    assert float(x.iloc[-1]) == pytest.approx(0.0, abs=1e-12)
 
 
 def test_pending_times_closer_than_eps_both_fire_in_order() -> None:
@@ -1415,7 +1412,7 @@ def test_add_events_passes_delay() -> None:
 
 
 def test_steady_state_with_delayed_event_raises() -> None:
-    sim = Simulator(_ramp_with_delayed_reset(), integrator=Scipy)
+    sim = Simulator(_ramp_with_delayed_reset(), integrator=INTEGRATOR)
     with pytest.raises(NotImplementedError, match="delayed"):
         sim.simulate_to_steady_state()
 
@@ -1518,26 +1515,44 @@ def test_equal_priority_runs_in_declaration_order() -> None:
     assert _c_at(model, 6.0) == 2.0
 
 
-def test_simultaneity_follows_tie_tolerance() -> None:
-    """Events count as simultaneous when their triggers tie within atol * 100."""
+def five_and(t: float, offset: float) -> float:
+    return t - 5.0 - offset
+
+
+def test_simultaneity_follows_the_time_window() -> None:
+    """Events are simultaneous if they cross within rtol * (|t| + h) after the first."""
 
     def build(offset: float) -> Model:
-        def late(t: float) -> float:
-            return t - 5.0 - offset
-
-        return _at_t5(_ramp_model(), "b", set_two_c).add_event(
+        model = _ramp_model().add_parameter("offset", offset)
+        return _at_t5(model, "b", set_two_c).add_event(
             "a",
-            late,
-            trigger_args=["time"],
+            five_and,
+            trigger_args=["time", "offset"],
             assignments={"c": Derived(fn=set_one, args=[])},
             direction="rising",
             priority=2.0,
         )
 
-    # Within the tie tolerance (1e-6 at atol=1e-8): one instant, a first.
+    # Within the window (at least 5e-8 at t=5, rtol=1e-8): one instant, a first.
     assert _c_at(build(1e-9), 6.0) == 2.0
     # Beyond it: b at t=5, a at t=5.001.
     assert _c_at(build(1e-3), 6.0) == 1.0
+
+
+def test_near_zero_trigger_that_never_crosses_does_not_tie() -> None:
+    """A trigger that comes close to zero at another event's instant doesn't fire."""
+
+    def almost(t: float) -> float:
+        return -1e-9 - (t - 5.0) ** 2
+
+    model = _at_t5(_ramp_model(), "b", set_two_c).add_event(
+        "a",
+        almost,
+        trigger_args=["time"],
+        assignments={"y": Derived(fn=set_one, args=[])},
+        direction="rising",
+    )
+    assert float(_sim_x(model, t_end=6)["y"].iloc[-1]) == 0.0
 
 
 def _initial_event(condition: Any, **kwargs: Any) -> Model:
@@ -1578,7 +1593,7 @@ def test_initial_value_true_does_not_fire_at_t0() -> None:
 
 
 def test_fire_at_initial_time_not_on_continuation() -> None:
-    sim = Simulator(_initial_event(time_ge_zero), integrator=Scipy)
+    sim = Simulator(_initial_event(time_ge_zero), integrator=INTEGRATOR)
     sim.simulate(t_end=5)
     sim.update_variable("y", 3.0)  # integrator rebuild is not a reset
     sim.simulate(t_end=10)
@@ -1604,12 +1619,12 @@ def test_fire_at_initial_time_in_steady_state() -> None:
             fire_at_initial_time=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.simulate(t_end=5)
     sim.simulate_to_steady_state()
     c = sim.get_result().unwrap_or_err().get_variables()["c"]
     assert float(c.iloc[-1]) == 1.0
-    sim2 = Simulator(model, integrator=Scipy).simulate_to_steady_state()
+    sim2 = Simulator(model, integrator=INTEGRATOR).simulate_to_steady_state()
     c2 = sim2.get_result().unwrap_or_err().get_variables()["c"]
     assert float(c2.iloc[-1]) == 1.0
 
@@ -1636,7 +1651,7 @@ def test_fire_at_initial_time_steady_state_follows_post_jump_trajectory() -> Non
             fire_at_initial_time=True,
         )
     )
-    sim = Simulator(model, integrator=Scipy)
+    sim = Simulator(model, integrator=INTEGRATOR)
     sim.simulate(t_end=5)
     sim.simulate_to_steady_state(tolerance=1e-8)
     final = sim.get_result().unwrap_or_err().get_variables().iloc[-1]
@@ -1723,7 +1738,7 @@ def test_negative_derived_delay_raises_at_trigger_time() -> None:
         )
     )
     with pytest.raises(ValueError, match="finite and non-negative"):
-        Simulator(model, integrator=Scipy).simulate(t_end=10)
+        Simulator(model, integrator=INTEGRATOR).simulate(t_end=10)
 
 
 def test_derived_delay_blocks_steady_state() -> None:
@@ -1735,27 +1750,27 @@ def test_derived_delay_blocks_steady_state() -> None:
         delay=Derived(fn=set_zero, args=[]),
     )
     with pytest.raises(NotImplementedError, match="delayed"):
-        Simulator(model, integrator=Scipy).simulate_to_steady_state()
+        Simulator(model, integrator=INTEGRATOR).simulate_to_steady_state()
 
 
-def _flip_k(value: float) -> Any:
-    def fn() -> float:
-        return value
+def set_minus_one() -> float:
+    return -1.0
 
-    return fn
+
+def x_minus_5(x: float) -> float:
+    return x - 5.0
+
+
+def trigger_at_t6(t: float) -> float:
+    return t - 6.0
+
+
+def trigger_at_t7_5(t: float) -> float:
+    return t - 7.5
 
 
 def _x_dip_model(*, persistent_trigger: bool) -> Model:
     """x crosses 5 at t=5, dips below 5 on t in (7, 8), crosses again at t=8."""
-
-    def x_minus_5(x: float) -> float:
-        return x - 5.0
-
-    def at(t0: float) -> Any:
-        def fn(t: float) -> float:
-            return t - t0
-
-        return fn
 
     return (
         _ramp_model()
@@ -1770,16 +1785,16 @@ def _x_dip_model(*, persistent_trigger: bool) -> Model:
         )
         .add_event(
             "down",
-            at(6.0),
+            trigger_at_t6,
             trigger_args=["time"],
-            assignments={"k": Derived(fn=_flip_k(-1.0), args=[])},
+            assignments={"k": Derived(fn=set_minus_one, args=[])},
             direction="rising",
         )
         .add_event(
             "up",
-            at(7.5),
+            trigger_at_t7_5,
             trigger_args=["time"],
-            assignments={"k": Derived(fn=_flip_k(1.0), args=[])},
+            assignments={"k": Derived(fn=set_one, args=[])},
             direction="rising",
         )
     )
@@ -1871,3 +1886,448 @@ def test_delayed_execution_triggers_chained_event() -> None:
     assert float(c[c.index < 7 - 1e-6].iloc[-1]) == 0.0
     assert _rows_near(c, 7.0)[-1] == 1.0
     assert float(c.iloc[-1]) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Tests: rules of integrators/_events.py
+# ---------------------------------------------------------------------------
+
+
+def rise(k: float) -> float:
+    return k
+
+
+def x_minus_threshold(x: float, th: float) -> float:
+    return x - th
+
+
+def _threshold_model(**kwargs: Any) -> Model:
+    """x' = k; c counts how often x rises through th."""
+    return (
+        Model()
+        .add_variables({"x": 0.0, "c": 0.0})
+        .add_parameters({"k": 1.0, "th": 5.0})
+        .add_reaction("v", rise, args=["k"], stoichiometry={"x": 1})
+        .add_event(
+            "count",
+            x_minus_threshold,
+            trigger_args=["x", "th"],
+            assignments={"c": Derived(fn=plus_one, args=["c"])},
+            direction="rising",
+            **kwargs,
+        )
+    )
+
+
+def _last(sim: Simulator, name: str) -> float:
+    return float(sim.get_result().unwrap_or_err().get_variables()[name].iloc[-1])
+
+
+def test_simulation_leaves_the_models_parameters_alone() -> None:
+    """Values events assign to parameters live in the simulation, not in the model."""
+    model = _threshold_model().add_event(
+        "stop",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"k": Derived(fn=set_zero, args=[])},
+    )
+    sim = Simulator(model, integrator=INTEGRATOR).simulate(8)
+    assert model.get_parameter_values()["k"] == 1.0
+    assert _last(sim, "x") == pytest.approx(5.0, rel=1e-6)
+    # they carry on in the next call
+    sim.simulate(10)
+    assert _last(sim, "x") == pytest.approx(5.0, rel=1e-6)
+    # until the user sets the parameter, even to the model's own value
+    sim.update_parameter("k", 1.0).simulate(12)
+    assert _last(sim, "x") == pytest.approx(7.0, rel=1e-6)
+
+
+def test_fluxes_use_the_parameters_in_force() -> None:
+    """Rates before a parameter's event use its old value."""
+    model = _threshold_model().add_event(
+        "stop",
+        trigger_at_t5,
+        trigger_args=["time"],
+        assignments={"k": Derived(fn=set_zero, args=[])},
+    )
+    res = Simulator(model, integrator=INTEGRATOR).simulate(10).get_result()
+    v = res.unwrap_or_err().get_fluxes()["v"]
+    assert (v[v.index < 5] == 1.0).all()
+    assert (v[v.index > 5] == 0.0).all()
+
+
+def test_initial_assignments_keep_the_start_values() -> None:
+    """An event changes the parameter it names, not what was initialised from it."""
+    model = (
+        Model()
+        .add_variable("x", 0.0)
+        .add_parameters({"a": 1.0, "k": InitialAssignment(fn=rise, args=["a"])})
+        .add_reaction("v", rise, args=["k"], stoichiometry={"x": 1})
+        .add_event(
+            "set_a",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"a": Derived(fn=set_zero, args=[])},
+        )
+    )
+    sim = Simulator(model, integrator=INTEGRATOR).simulate(10)
+    assert _last(sim, "x") == pytest.approx(10.0, rel=1e-6)
+    assert model.get_parameter_values()["a"] == 1.0
+
+
+@pytest.mark.parametrize("change", ["parameter", "variable"])
+def test_a_change_between_calls_fires(change: str) -> None:
+    """A condition the user turns true fires at the start of the next call."""
+    sim = Simulator(_threshold_model(), integrator=INTEGRATOR).simulate(2)
+    assert _last(sim, "c") == 0.0
+    if change == "parameter":
+        sim.update_parameter("th", 1.0)
+    else:
+        sim.update_variable("x", 9.0)
+    sim.simulate(4)
+    assert _last(sim, "c") == 1.0
+
+
+def test_a_true_condition_at_the_start_does_not_fire() -> None:
+    model = _threshold_model().update_parameter("th", -1.0)
+    assert _last(Simulator(model, integrator=INTEGRATOR).simulate(4), "c") == 0.0
+
+
+def test_clear_results_starts_a_fresh_run() -> None:
+    sim = Simulator(_threshold_model(once=True), integrator=INTEGRATOR).simulate(8)
+    assert _last(sim, "c") == 1.0
+    sim.clear_results()
+    assert _last(sim.simulate(8), "c") == 1.0
+
+
+def test_an_event_at_the_end_of_a_call_fires_once() -> None:
+    model = _threshold_model()
+    sim = Simulator(model, integrator=INTEGRATOR).simulate(5).simulate(10)
+    assert _last(sim, "c") == 1.0
+
+
+def velocity(v: float) -> float:
+    return v
+
+
+def bounce_back(v: float) -> float:
+    return -v
+
+
+def test_bounce_with_both_directions() -> None:
+    """A bouncing ball keeps above the floor: a bounce isn't reported twice."""
+    model = (
+        Model()
+        .add_variables({"h": 1.0, "v": 0.0})
+        .add_parameter("g", -2.0)
+        .add_reaction("dh", velocity, args=["v"], stoichiometry={"h": 1})
+        .add_reaction("dv", velocity, args=["g"], stoichiometry={"v": 1})
+        .add_event(
+            "bounce",
+            velocity,
+            trigger_args=["h"],
+            assignments={"v": Derived(fn=bounce_back, args=["v"])},
+        )
+    )
+    res = Simulator(model, integrator=INTEGRATOR).simulate(10).get_result()
+    h = res.unwrap_or_err().get_variables()["h"]
+    t = h.index.to_numpy()
+    # falls for 1, then parabolas of length 2
+    phase = (t + 1) % 2 - 1
+    assert h.min() > -1e-6
+    np.testing.assert_allclose(h, 1 - phase**2, atol=1e-6)
+
+
+def on_from_t5(t: float) -> float:
+    return 1.0 if t >= 5.0 else 0.0
+
+
+def after_t5(t: float) -> bool:
+    return t > 5.0
+
+
+def late_or_high(t: float, x: float) -> bool:
+    return t > 7.0 or x > 5.0
+
+
+@pytest.mark.parametrize(
+    ("trigger", "args"),
+    [(on_from_t5, ["time"]), (after_t5, ["time"]), (late_or_high, ["time", "x"])],
+)
+def test_step_and_boolean_triggers(trigger: Any, args: list[str]) -> None:
+    """A step's 0 and a False are "not triggered": the event fires where they change."""
+    model = _ramp_model().add_event(
+        "count",
+        trigger,
+        trigger_args=args,
+        assignments={"y": Derived(fn=echo_x, args=["x"])},
+        direction="rising",
+    )
+    # x = t, so y is the time of the event
+    assert float(_sim_x(model, t_end=9)["y"].iloc[-1]) == pytest.approx(5.0, rel=1e-6)
+
+
+def test_periodic_events_are_not_a_steady_state() -> None:
+    model = _threshold_model()
+    model.remove_event("count")
+    model.add_event(
+        "reset",
+        x_minus_threshold,
+        trigger_args=["x", "th"],
+        assignments={"x": Derived(fn=set_zero, args=[])},
+        direction="rising",
+    )
+    # x is a saw tooth of period 5: the same after every 100 time units
+    sim = Simulator(model, integrator=partial(_few_windows, INTEGRATOR))
+    assert isinstance(sim.simulate_to_steady_state().get_result().value, NoSteadyState)
+
+
+def _few_windows(integrator: Any, *args: Any) -> Any:
+    """`integrator` giving up its steady-state search after 3 windows."""
+    out = integrator(*args)
+    out.integrate_to_steady_state = partial(out.integrate_to_steady_state, max_steps=3)
+    return out
+
+
+_few_windows.supports_events = True  # type: ignore[attr-defined]
+
+
+def test_fit_with_a_data_time_on_an_event() -> None:
+    """The state after the event counts, and each parameter candidate starts afresh."""
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_parameters({"k": 0.5, "dose": 2.0})
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1})
+        .add_event(
+            "dose_x",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={"x": Derived(fn=plus, args=["x", "dose"])},
+            once=True,
+        )
+    )
+    t = np.array([1.0, 3.0, 5.0, 6.0, 8.0])
+    x = np.where(t < 5, np.exp(-0.5 * t), np.exp(-0.5 * t) + 2 * np.exp(-0.5 * (t - 5)))
+    data = pd.DataFrame({"x": x}, index=t)
+    integrator = partial(INTEGRATOR, rtol=1e-9, atol=1e-10)
+    res = fit.time_course(
+        model,
+        p0={"k": 0.6, "dose": 1.5},
+        data=data,
+        minimizer=fit.LocalScipyMinimizer(),
+        runner=KineticRunner(integrator=integrator),
+    ).unwrap_or_err()
+    assert res.best_pars["k"] == pytest.approx(0.5, rel=1e-3)
+    assert res.best_pars["dose"] == pytest.approx(2.0, rel=1e-3)
+
+
+def plus(x: float, dose: float) -> float:
+    return x + dose
+
+
+def test_event_on_an_output_time_shares_it() -> None:
+    """The located time is off the output time by rounding: both rows have the output time."""
+    model = _threshold_model()  # x = t
+    for th in (0.3, 0.7, 1.1, 2.3):
+        model.update_parameter("th", th)
+        res = (
+            Simulator(model, integrator=INTEGRATOR)
+            .simulate_time_course([0.1, th, 3.0])
+            .get_result()
+            .unwrap_or_err()
+        )
+        assert list(res.get_variables().index) == [0.0, 0.1, th, th, 3.0]
+
+
+###############################################################################
+# Sampled results of analyses and fits
+###############################################################################
+
+
+def _moving_event_model() -> Model:
+    """x = k t; at x = th the rate's gain a goes from 1 to 3."""
+    return (
+        Model()
+        .add_variable("x", 0.0)
+        .add_parameters({"k": 1.0, "a": 1.0, "th": 2.0})
+        .add_reaction("v", decay, args=["k", "a"], stoichiometry={"x": 1})
+        .add_event(
+            "gain",
+            trigger_fn=above,
+            trigger_args=["x", "th"],
+            assignments={"a": Derived(fn=three, args=[])},
+        )
+    )
+
+
+def three() -> float:
+    return 3.0
+
+
+def above(x: float, th: float) -> float:
+    return x - th
+
+
+def test_finite_differences_with_an_event_on_an_output_time() -> None:
+    """The perturbed runs have the event elsewhere, and rates use its parameters."""
+    integrator = partial(INTEGRATOR, rtol=1e-10, atol=1e-10)
+    sens = forward_sensitivities.time_course(
+        _moving_event_model(),
+        [1.0, 2.0, 3.0],
+        ["k"],
+        integrator=integrator,
+        method="finite_difference",
+    ).unwrap_or_err()
+    assert list(sens.simulated.index) == [1.0, 2.0, 3.0]
+    assert sens.simulated["v"].to_list() == pytest.approx([1.0, 3.0, 3.0])
+    # x = 2 + 3 k (t - 2 / k) after the event
+    assert sens.derivatives["k"].loc[3.0, "x"] == pytest.approx(9.0, rel=1e-5)
+
+
+def test_steady_state_sensitivities_use_the_events_parameters() -> None:
+    """dx/dt = a - k x, and a goes from 1 to 3 at x = 0.5."""
+    model = (
+        Model()
+        .add_variable("x", 0.0)
+        .add_parameters({"a": 1.0, "k": 1.0, "th": 0.5})
+        .add_reaction("v", inflow_minus, args=["a", "k", "x"], stoichiometry={"x": 1})
+        .add_event(
+            "gain",
+            trigger_fn=above,
+            trigger_args=["x", "th"],
+            assignments={"a": Derived(fn=three, args=[])},
+        )
+    )
+    sens = forward_sensitivities.steady_state(
+        model, ["k"], integrator=INTEGRATOR, method="finite_difference"
+    ).unwrap_or_err()
+    assert sens.simulated["x"].iloc[0] == pytest.approx(3.0, rel=1e-6)
+    assert sens.simulated["v"].iloc[0] == pytest.approx(0.0, abs=1e-6)
+    assert sens.derivatives["k"]["x"].iloc[0] == pytest.approx(-3.0, rel=1e-4)
+
+
+def inflow_minus(a: float, k: float, x: float) -> float:
+    return a - k * x
+
+
+def test_an_assigned_initial_assignment_survives_the_results() -> None:
+    """Rates use the values of the run, and the model keeps its initial assignments."""
+    model = (
+        Model()
+        .add_variable("x", 0.0)
+        .add_parameters(
+            {
+                "k": 0.1,
+                "k2": InitialAssignment(fn=double, args=["k"]),
+                "k3": InitialAssignment(fn=double, args=["k"]),
+            }
+        )
+        .add_reaction("v", rise, args=["k2"], stoichiometry={"x": 1})
+        .add_reaction("w", rise, args=["k3"], stoichiometry={"x": 1})
+        .add_event(
+            "set_both",
+            trigger_at_t5,
+            trigger_args=["time"],
+            assignments={
+                "k2": Derived(fn=three, args=[]),
+                "k": Derived(fn=three, args=[]),
+            },
+        )
+    )
+    for _ in range(2):
+        res = Simulator(model, integrator=INTEGRATOR).simulate(10).get_result()
+        fluxes = res.unwrap_or_err().get_fluxes()
+        assert fluxes["v"].iloc[0] == pytest.approx(0.2)
+        assert fluxes["v"].iloc[-1] == pytest.approx(3.0)
+        assert fluxes["w"].to_numpy() == pytest.approx(0.2)
+        raw = model.get_raw_parameters()
+        assert isinstance(raw["k2"].value, InitialAssignment)
+        assert isinstance(raw["k3"].value, InitialAssignment)
+        assert raw["k"].value == 0.1
+
+
+def double(x: float) -> float:
+    return 2.0 * x
+
+
+def test_events_carry_on_after_a_steady_state() -> None:
+    """The next call starts where the search ended, with the events' state from there."""
+    model = (
+        Model()
+        .add_variables({"x": 2.0, "y": 0.0})
+        .add_parameters({"k": 1.0, "th": 0.5})
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1})
+        .add_event(
+            "low",
+            trigger_fn=above,
+            trigger_args=["x", "th"],
+            direction="falling",
+            assignments={"y": Derived(fn=three, args=[])},
+        )
+    )
+    sim = Simulator(model, integrator=INTEGRATOR).simulate_to_steady_state()
+    assert _last(sim, "y") == 3.0
+    sim.simulate(sim.variables[-1].index[-1] + 50.0)
+    y = pd.concat(sim.variables)["y"]
+    assert (y == 3.0).all()
+
+
+def test_an_updated_variable_keeps_the_clock() -> None:
+    """Triggers that read time see no jump, so the update fires nothing."""
+    model = _threshold_model().add_event(
+        "late",
+        trigger_at_t5,
+        trigger_args=["time"],
+        direction="falling",
+        assignments={"x": Derived(fn=three, args=[])},
+    )
+    sim = Simulator(model, integrator=INTEGRATOR).simulate(10).update_variable("x", 0.0)
+    sim.simulate(11)
+    assert _last(sim, "x") == pytest.approx(1.0, rel=1e-6)
+    assert pd.concat(sim.variables).index.is_monotonic_increasing
+
+
+def test_fit_rows_of_a_protocol_with_an_event() -> None:
+    """One row per data time, also for step ends that are off by rounding."""
+    protocol = make_protocol([(0.1, {"th": 0.2}), (0.2, {"th": 0.2})])
+    times = np.array([0.1, 0.2, 0.1 + 0.2])
+    res = (
+        KineticRunner(integrator=INTEGRATOR)
+        .protocol_time_course(_threshold_model(), protocol=protocol, time_points=times)
+        .unwrap_or_err()
+    )
+    assert len(_align_time(res.get_combined(), times)) == 3
+
+
+def test_an_output_time_a_hair_after_the_event_has_both_rows() -> None:
+    at = 0.4 - 0.1  # one ulp above 0.3
+    model = _threshold_model().update_parameter("th", 0.3)
+    res = Simulator(model, integrator=INTEGRATOR).simulate_time_course([0.1, at, 1.0])
+    c = pd.concat(res.variables)["c"]
+    assert list(c.index) == [0.0, 0.1, at, at, 1.0]
+    assert list(c) == [0.0, 0.0, 0.0, 1.0, 1.0]
+
+
+def test_an_initial_firing_does_not_use_up_the_next_crossing() -> None:
+    """The condition holds at the start on the other side of the trigger's direction."""
+    model = (
+        Model()
+        .add_variables({"x": 1.0, "c": 0.0})
+        .add_parameters({"k": 1.0, "th": 0.5})
+        .add_reaction("v", decay, args=["x", "k"], stoichiometry={"x": -1})
+        .add_event(
+            "leaves",
+            trigger_fn=above,
+            trigger_args=["x", "th"],
+            assignments={"c": Derived(fn=plus_one, args=["c"])},
+            direction="falling",
+            condition=Derived(fn=is_above, args=["x", "th"]),
+            fire_at_initial_time=True,
+        )
+    )
+    assert _last(Simulator(model, integrator=INTEGRATOR).simulate(3), "c") == 2.0
+
+
+def is_above(x: float, th: float) -> bool:
+    return x > th

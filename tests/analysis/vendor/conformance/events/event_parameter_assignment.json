@@ -1,0 +1,164 @@
+{
+ "name": "event_parameter_assignment",
+ "description": "An event sets a rate constant: rows before it have the old value, the next step keeps the new one until a SET of the parameter wins. After the run the parameter is what the SETs gave it.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "k",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "k": 1.0
+  },
+  "events": [
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "k": "k + 2"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": true,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "op": "integrate",
+     "t_end": 3.0,
+     "grid": [
+      3.0
+     ]
+    },
+    {
+     "op": "set",
+     "params": {
+      "k": 10.0
+     },
+     "variables": {}
+    },
+    {
+     "op": "integrate",
+     "t_end": 4.0,
+     "grid": [
+      4.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 0.5
+    },
+    "p": {
+     "k": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.0
+    },
+    "p": {
+     "k": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 4.0
+    },
+    "p": {
+     "k": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 3.0,
+    "x": {
+     "x": 7.0
+    },
+    "p": {
+     "k": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 4.0,
+    "x": {
+     "x": 17.0
+    },
+    "p": {
+     "k": 10.0
+    }
+   }
+  ],
+  "checkpoints": [
+   {
+    "node": 0,
+    "x": {
+     "x": 17.0
+    },
+    "p": {
+     "k": 10.0
+    }
+   }
+  ]
+ }
+}

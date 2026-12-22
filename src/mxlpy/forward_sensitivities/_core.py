@@ -22,6 +22,7 @@ from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy.integrators import DefaultIntegrator
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.parallel import parallelise
+from mxlpy.simulation import _own_parameters
 from mxlpy.simulator import Simulator
 from mxlpy.symbolic.jacobian import (
     CompiledDerivatives,
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from mxlpy.integrators import IntegratorType
+    from mxlpy.simulation import OdeSimulation, Simulation
     from mxlpy.types import Array, ArrayLike, DynamicModel, Rhs
 
 __all__ = ["ForwardMethod", "ForwardSensitivities", "steady_state", "time_course"]
@@ -825,12 +827,24 @@ def _fd(
     )
 
 
-def _raw_variables(model: DynamicModel, sim: object) -> pd.DataFrame:
-    return sim.get_variables(  # type: ignore[attr-defined]
-        include_derived_variables=False,
-        include_surrogate_variables=False,
-        include_readouts=False,
-    ).loc[:, model.get_variable_names()]
+def _simulated_values(
+    model: DynamicModel, sim: Simulation | OdeSimulation
+) -> pd.DataFrame:
+    """`_values` of a simulation, each part with its parameters.
+
+    Protocol steps and events change them.
+    """
+    names = model.get_variable_names()
+    with _own_parameters(model):
+        return pd.concat(
+            [
+                _values(model.update_addressable(p), variables.loc[:, names])
+                for variables, p in zip(
+                    sim.raw_variables, sim.raw_parameters, strict=True
+                )
+                if len(variables) > 0
+            ]
+        )
 
 
 ###############################################################################
@@ -1076,15 +1090,16 @@ def time_course(
 
     def simulate(start: dict[str, float]) -> Result[pd.DataFrame]:
         res = (
-            Simulator(model, y0=start, integrator=integrator)
+            Simulator(model, y0=start, integrator=integrator)  # noqa: SLF001
+            ._one_row_per_time()
             .simulate_time_course(time_points)
             .get_result()
         )
         if isinstance(sim := res.value, Exception):
             return Result(sim)
-        variables = _raw_variables(model, sim)
-        mask = _select_times(variables.index.to_numpy(dtype=float), time_points)
-        return Result(_values(model, variables.loc[mask]).loc[:, columns])
+        values = _simulated_values(model, sim)
+        mask = _select_times(values.index.to_numpy(dtype=float), time_points)
+        return Result(values.loc[mask, columns])
 
     return _fd(
         model,
@@ -1201,8 +1216,7 @@ def steady_state(
         )
         if isinstance(sim := res.value, Exception):
             return Result(sim)
-        variables = _raw_variables(model, sim).iloc[[-1]]
-        return Result(_values(model, variables).loc[:, columns])
+        return Result(_simulated_values(model, sim).iloc[[-1]].loc[:, columns])
 
     return _fd(
         model,

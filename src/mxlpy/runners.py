@@ -223,7 +223,8 @@ class _IntegratingRunner[
         self, model: Mi, simulate: Callable[[Simulator[Mi]], Simulator[Mi]]
     ) -> Result[Si]:
         try:
-            res = simulate(Simulator(model, integrator=self.integrator)).get_result()
+            sim = Simulator(model, integrator=self.integrator)
+            res = simulate(sim._one_row_per_time()).get_result()  # noqa: SLF001
         except ZeroDivisionError as e:
             return Result(e)
         return cast(Result[Si], res)

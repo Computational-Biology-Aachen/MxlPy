@@ -1,0 +1,138 @@
+{
+ "name": "event_periodic_dose",
+ "description": "A dose that sets its own next time: the root affine in time is solved again after every execution.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "-k * x",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "k": 1.0,
+   "dose": 1.0,
+   "next": 1.0
+  },
+  "events": [
+   {
+    "trigger": "time - next",
+    "roots": [
+     {
+      "expr": "time - next",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - next) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "x + dose",
+     "next": "next + 2"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 6.9,
+     "grid": [
+      0.5,
+      1.0,
+      2.5,
+      3.0,
+      6.9
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 0
+    },
+    "p": {
+     "next": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.0
+    },
+    "p": {
+     "next": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.5,
+    "x": {
+     "x": 0.22313016014842982
+    },
+    "p": {
+     "next": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 3.0,
+    "x": {
+     "x": 1.1353352832366128
+    },
+    "p": {
+     "next": 5.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 6.9,
+    "x": {
+     "x": 0.17254997548720777
+    },
+    "p": {
+     "next": 7.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

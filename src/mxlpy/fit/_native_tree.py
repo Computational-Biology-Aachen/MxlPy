@@ -43,7 +43,7 @@ at the start, the fit fails naming the condition). It takes initial
 assignments, fitted initial values and a `postprocess_fn` too (the function
 alone is differenced, along the exact sensitivities of what it takes). A
 node of it that `run_forward` refuses runs on the Python carrier, with a
-warning. Models with events (Native can't run them) and conditions without
+warning. Models with events (no sensitivities yet) and conditions without
 exact sensitivities (`_inexact`) stay Python hosts.
 """
 

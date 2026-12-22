@@ -626,7 +626,7 @@ def simulate_conditions(
             )
         )
         integrator = getattr(current.runner, "integrator", None)
-        sim = Simulator(model, integrator=integrator)
+        sim = Simulator(model, integrator=integrator)._one_row_per_time()  # noqa: SLF001
         if cond.protocol is not None:
             sim.simulate_protocol_time_course(cond.protocol, at)
         else:

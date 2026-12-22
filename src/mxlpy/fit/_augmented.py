@@ -143,7 +143,7 @@ def _simulate(
 ) -> Any:
     """Simulation at the (sorted unique) data time points."""
     unique = _simulation_times(times)
-    sim = Simulator(model, integrator=integrator)
+    sim = Simulator(model, integrator=integrator)._one_row_per_time()  # noqa: SLF001
     if protocol is None:
         sim.simulate_time_course(unique)
     else:

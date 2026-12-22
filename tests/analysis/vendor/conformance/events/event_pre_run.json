@@ -1,0 +1,126 @@
+{
+ "name": "event_pre_run",
+ "description": "A `pre` run in which the event changes k; the run after it has the k from before.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "k",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "k": 1.0
+  },
+  "events": [
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "k": "3 * k"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "push"
+    },
+    {
+     "op": "set",
+     "params": {
+      "k": 2.0
+     },
+     "variables": {}
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": []
+    },
+    {
+     "op": "discard"
+    },
+    {
+     "op": "pop"
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 8.5
+    },
+    "p": {
+     "k": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 12.0
+    },
+    "p": {
+     "k": 3.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

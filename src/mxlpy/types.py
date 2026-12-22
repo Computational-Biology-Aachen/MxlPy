@@ -734,6 +734,26 @@ def _check_delay(delay: float) -> float:
 class Event:
     """Zero-crossing trigger with state/parameter assignments.
 
+    Runs with the `Scipy` and the `Native` integrator, by the same rules:
+
+    - An event fires when its trigger crosses zero in its direction, and when a
+      change from outside (a protocol step, an update of a parameter or
+      variable) or another event turns its *condition* true. It doesn't fire
+      because a run starts with a true condition (see *fire_at_initial_time*).
+    - Events that cross within a short time window after the first one are
+      simultaneous: ``max(100 eps, min(rtol, 1e-6)) * (|t| + step)``. An event
+      that just fired ignores crossings within it, so a bounce whose period
+      shrinks below the window is lost.
+    - Two crossings within one step of the solver are missed.
+    - Parameters that events assign change for the rest of the simulation
+      (until ``reset()`` / ``clear_results()``), not in the model. Setting one
+      with ``update_parameter`` wins over the event. In analyses every run
+      (stage, ``pre``, ``from``) starts with the model's own values.
+    - ``Simulator`` returns a time point on an event twice, with the state
+      before and after it. Analyses and fits use the one after it, except
+      where a protocol step's values fire the event: the step's start still
+      belongs to the step before.
+
     Parameters
     ----------
     trigger_fn
@@ -760,11 +780,10 @@ class Event:
         is consumed when it triggers, so it cannot queue a second execution.
         Pending executions survive repeated ``Simulator.simulate()`` calls
         (fire times are absolute model times) and are dropped by the
-        integrator's ``reset()``. A delay shorter than the integrator's
-        restart step (``~1e-10`` relative) executes at the restart time.
-        Supported by the Scipy integrator only, and not in
-        ``simulate_to_steady_state`` (a :class:`Derived` delay counts as
-        delayed there even if it evaluates to 0).
+        integrator's ``reset()``. A delay shorter than the window above
+        executes right away. Not supported in ``simulate_to_steady_state`` (a
+        :class:`Derived` delay counts as delayed there even if it evaluates to
+        0).
     condition
         Exact boolean form of the trigger (a :class:`Derived` returning a
         bool), used for state checks only: firing at the initial time,
@@ -779,8 +798,7 @@ class Event:
         first. A :class:`Derived` is re-evaluated after every execution at
         that instant. Events without a priority run after all prioritised
         ones; equal priorities run in declaration order (deterministic, unlike
-        SBML's random order). Which events count as "the same instant" is
-        decided by the tie tolerance ``atol * 100`` on their trigger values.
+        SBML's random order).
     fire_at_initial_time
         If ``True`` the event fires at the initial time when its *condition*
         holds there (SBML ``initialValue=false``). Only on the first
@@ -799,7 +817,9 @@ class Event:
         If ``False``, an execution that is pending (delayed, or queued behind
         higher-priority events at the same instant) is cancelled when the
         *condition* becomes false before it executes (SBML
-        ``persistent=false``). Default ``True``: it executes regardless.
+        ``persistent=false``). A condition that is still false when the event
+        fires, and one window later, only cancels it once an assignment moves
+        the trigger back. Default ``True``: it executes regardless.
 
     Examples
     --------

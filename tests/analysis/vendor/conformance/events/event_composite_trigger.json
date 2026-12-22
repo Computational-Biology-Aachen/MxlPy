@@ -1,0 +1,193 @@
+{
+ "name": "event_composite_trigger",
+ "description": "min / max of relations: every relation has a root, the whole trigger decides. A trigger that is a step function is bisected.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "1",
+    "initial": 0.0
+   },
+   "a": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "o": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "s": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {},
+  "events": [
+   {
+    "trigger": "min(time - 1, x - 1.5)",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     },
+     {
+      "expr": "x - 1.5",
+      "kind": "state"
+     }
+    ],
+    "condition": "(min(time - 1, x - 1.5)) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "a": "a + x"
+    }
+   },
+   {
+    "trigger": "max(time - 1, x - 1.5)",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     },
+     {
+      "expr": "x - 1.5",
+      "kind": "state"
+     }
+    ],
+    "condition": "(max(time - 1, x - 1.5)) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "o": "o + x"
+    }
+   },
+   {
+    "trigger": "2 * (x * x >= 1.44) - 1",
+    "roots": [
+     {
+      "expr": "2 * (x * x >= 1.44) - 1",
+      "kind": "step"
+     }
+    ],
+    "condition": "(2 * (x * x >= 1.44) - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "s": "s + x"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.9,
+      1.1,
+      1.3,
+      1.6,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.9,
+    "x": {
+     "x": 0.9,
+     "a": 0.0,
+     "o": 0.0,
+     "s": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.1,
+    "x": {
+     "x": 1.1,
+     "a": 0.0,
+     "o": 1.0,
+     "s": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.3,
+    "x": {
+     "x": 1.3,
+     "a": 0.0,
+     "o": 1.0,
+     "s": 1.2
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.6,
+    "x": {
+     "x": 1.6,
+     "a": 1.5,
+     "o": 1.0,
+     "s": 1.2
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 2.0,
+     "a": 1.5,
+     "o": 1.0,
+     "s": 1.2
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

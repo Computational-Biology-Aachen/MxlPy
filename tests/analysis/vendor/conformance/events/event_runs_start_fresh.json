@@ -1,0 +1,195 @@
+{
+ "name": "event_runs_start_fresh",
+ "description": "Two stages and a `from` child: each run fires its `once` event again and starts with the parameter value the events changed set back. Variables carry on.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "1",
+    "initial": 0.0
+   },
+   "n": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "m": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "k": 1.0
+  },
+  "events": [
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "0",
+     "n": "n + 1"
+    }
+   },
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": true,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "m": "m + 1",
+     "k": "k + 1"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.5,
+     "grid": [
+      2.5
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    },
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.5,
+     "grid": [
+      2.5
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  },
+  {
+   "parent": 0,
+   "record": true,
+   "checkpoint": true,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.5,
+     "grid": [
+      2.5
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok",
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 2.5,
+    "x": {
+     "x": 0.5,
+     "n": 2.0,
+     "m": 1.0
+    },
+    "p": {
+     "k": 2.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 5.0,
+    "x": {
+     "x": 0.0,
+     "n": 5.0,
+     "m": 2.0
+    },
+    "p": {
+     "k": 2.0
+    }
+   },
+   {
+    "node": 1,
+    "t": 7.5,
+    "x": {
+     "x": 0.5,
+     "n": 7.0,
+     "m": 3.0
+    },
+    "p": {
+     "k": 2.0
+    }
+   }
+  ],
+  "checkpoints": [
+   {
+    "node": 1,
+    "x": {
+     "x": 0.5,
+     "n": 7.0,
+     "m": 3.0
+    },
+    "p": {
+     "k": 1.0
+    }
+   }
+  ]
+ }
+}

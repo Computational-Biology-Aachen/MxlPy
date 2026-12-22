@@ -1,0 +1,125 @@
+{
+ "name": "event_fast_transient",
+ "description": "After a jump y relaxes at rate 1e6 towards x, never below it: the trigger y < -1 mustn't fire from the slope at the restart.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "0",
+    "initial": 1.0
+   },
+   "y": {
+    "rhs": "-r * (y - x)",
+    "initial": 1.0
+   },
+   "n": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "r": 1000000.0
+  },
+  "events": [
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "y": "100"
+    }
+   },
+   {
+    "trigger": "y + 1",
+    "roots": [
+     {
+      "expr": "y + 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(y + 1) < 0",
+    "direction": "falling",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "n": "n + 1"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  3,
+  4
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      1.0,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.0,
+     "y": 100.0,
+     "n": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 1.0,
+     "y": 1.0,
+     "n": 0.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

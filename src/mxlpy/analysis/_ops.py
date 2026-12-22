@@ -587,9 +587,16 @@ class NoDerivatives:
     _simulator: Simulator[Any] | None = field(default=None, repr=False)
 
     def set_values(
-        self, model: DynamicModel, before: Checkpoint, after: Checkpoint, op: SetValues
+        self,
+        model: DynamicModel,
+        before: Checkpoint,  # noqa: ARG002
+        after: Checkpoint,  # noqa: ARG002
+        op: SetValues,
     ) -> None:
-        """Nothing to carry (the run's simulator reads the synced model)."""
+        """The run's simulator reads the synced model; a value set wins over an event's."""
+        if self._simulator is not None:
+            ids = Ids.of(model)
+            self._simulator._release(ids.name(k) for k in op.parameters)  # noqa: SLF001
 
     def integrate(
         self,
@@ -600,9 +607,9 @@ class NoDerivatives:
     ) -> tuple[Checkpoint, pd.DataFrame]:
         """`Simulator.simulate(_time_course / _to_steady_state)`, continuing the run's."""
         if self._simulator is None:
-            self._simulator = Simulator(
+            self._simulator = Simulator(  # noqa: SLF001
                 model, y0=dict(cp.variables), integrator=integrator
-            )
+            )._one_row_per_time()
         sim = self._simulator
         try:
             _simulate(sim, op, self.tolerance, rel_norm=self.rel_norm)

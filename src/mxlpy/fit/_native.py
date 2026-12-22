@@ -1094,7 +1094,7 @@ def _on_native(
     Host experiments then integrate (and differentiate) with the same C
     solver and tolerances as the tree's nodes, whatever the runner's own
     integrator. A runner without an integrator stays as it is, and so does
-    one of a model with events, which Native can't run.
+    one of a model with events, which have no sensitivities yet.
     """
     from mxlpy.integrators.int_native import Native  # noqa: PLC0415
 

@@ -15,6 +15,7 @@ Imports no backend at module level, so the checks work without one.
 
 from __future__ import annotations
 
+import ctypes as ct
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +40,7 @@ __all__ = [
     "cached",
     "check_tangents",
     "initial_values",
+    "library",
     "lower_checked",
     "native_options",
     "parameters",
@@ -136,6 +138,21 @@ def backend_module(name: str) -> Any:
     from mxlpy.integrators._native import llvm_backend  # noqa: PLC0415
 
     return llvm_backend
+
+
+def library(backend: str) -> Callable[[str, list[Any]], Any]:
+    """A caller of the solver library's exports: name, then (kind, value) arguments."""
+    from mxlpy.integrators._native.calls import call_llvm, call_wasm  # noqa: PLC0415
+
+    if backend == "wasm":
+        from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
+
+        return lambda name, args: call_wasm(_runtime(), name, args)
+    import mxlpy_native  # noqa: PLC0415
+
+    lib = mxlpy_native.load()
+    lib.mxn_event_state_new.restype = ct.c_ssize_t
+    return lambda name, args: call_llvm(getattr(lib, name), args)
 
 
 def lower_checked(

@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-from mxlpy import Model, analysis
+from mxlpy import Derived, Model, analysis
 from mxlpy.analysis import _conditions, _native_tree, _ops
 from mxlpy.analysis._ops import (
     Edit,
@@ -330,9 +330,18 @@ def test_eligible_reasons() -> None:
     parent.children.append(TreeNode(Scenario(name="b"), list(RUN)))
     assert "different integrators" in str(_native_tree.eligible(ex, parent))
     ex = _executor()
-    # the executor's working copy
-    ex.model_for(())._events = {"e": object()}  # type: ignore[attr-defined]
-    assert "events" in str(_native_tree.eligible(ex, node))
+    # events run in C, but no steady state with delayed ones
+    # (the executor's working copy)
+    ex.model_for(()).add_event(
+        "e",
+        _identity,
+        trigger_args=["x"],
+        assignments={"x": Derived(fn=_identity, args=["x"])},
+        delay=1.0,
+    )
+    assert _native_tree.eligible(ex, node) is None
+    steady = TreeNode(node.scenario, [*node.ops, _ops.ToSteadyState()])
+    assert "delayed events" in str(_native_tree.eligible(ex, steady))
     from mxlpy.forward_sensitivities._core import _setup  # noqa: PLC0415
 
     setup = _setup(_decay(), ["k"], [], y0_from_model=True, displacement=1e-3)
@@ -733,3 +742,7 @@ def test_c_forward_carries_s_across_a_switch(monkeypatch: pytest.MonkeyPatch) ->
             assert _rel(rec.derivatives[name].loc[:, cols], fd) <= 1e-6, (name, i)
     # the re-added y starts from its fitted default: a unit row
     assert carrier.recorded[2].derivatives["y"]["y"].iloc[0] == 1.0
+
+
+def _identity(x: float) -> float:
+    return x

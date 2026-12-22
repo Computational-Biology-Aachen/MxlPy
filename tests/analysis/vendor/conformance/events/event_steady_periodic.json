@@ -1,0 +1,77 @@
+{
+ "name": "event_steady_periodic",
+ "description": "An event that keeps resetting x: no steady state.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "2 - x",
+    "initial": 0.0
+   }
+  },
+  "parameters": {},
+  "events": [
+   {
+    "trigger": "x - 1.75",
+    "roots": [
+     {
+      "expr": "x - 1.75",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1.75) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "x": "0"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  2
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "windows",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-08,
+     "t_max": 10.0
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "failed"
+  ],
+  "codes": {
+   "0": "not_converged"
+  },
+  "rows": [],
+  "checkpoints": []
+ }
+}

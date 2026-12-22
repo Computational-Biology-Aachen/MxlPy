@@ -721,6 +721,10 @@ def _handle_expr(node: ast.expr, ctx: Context) -> sympy.Expr | None:
             result = sympy.And(result, comp)
         return cast(sympy.Expr, result)
 
+    if isinstance(node, ast.BoolOp):
+        op = sympy.And if isinstance(node.op, ast.And) else sympy.Or
+        return cast(sympy.Expr, op(*(_handle_condition(v, ctx) for v in node.values)))
+
     # Handle conditional expressions (ternary operators)
     if isinstance(node, ast.IfExp):
         condition = _handle_expr(node.test, ctx)
@@ -735,6 +739,15 @@ def _handle_expr(node: ast.expr, ctx: Context) -> sympy.Expr | None:
     raise NotImplementedError(msg)
 
 
+def _handle_condition(node: ast.expr, ctx: Context) -> Any:
+    """An operand of `and`, `or` or `not`: a comparison, not a number (Python returns those)."""
+    value = _handle_expr(node, ctx)
+    if isinstance(value, sympy.logic.boolalg.Boolean) and not value.is_Symbol:
+        return value
+    msg = "`and`, `or` and `not` are only supported between comparisons"
+    raise NotImplementedError(msg)
+
+
 def _handle_name(node: ast.Name, ctx: Context) -> sympy.Symbol | sympy.Expr:
     value = ctx.symbols.get(node.id)
     if value is None:
@@ -746,6 +759,8 @@ def _handle_name(node: ast.Name, ctx: Context) -> sympy.Symbol | sympy.Expr:
 
 
 def _handle_unaryop(node: ast.UnaryOp, ctx: Context) -> sympy.Expr:
+    if isinstance(node.op, ast.Not):
+        return cast(sympy.Expr, sympy.Not(_handle_condition(node.operand, ctx)))
     left = _handle_expr(node.operand, ctx)
     left = cast(Any, left)  # stupid sympy types don't allow ops on symbols
 
@@ -757,7 +772,7 @@ def _handle_unaryop(node: ast.UnaryOp, ctx: Context) -> sympy.Expr:
         case _:
             msg = (
                 f"Unary operator {type(node.op).__name__!r} is not supported"
-                " - only +x and -x are allowed in rate functions"
+                " - only +x, -x and `not` are allowed in rate functions"
             )
             raise NotImplementedError(msg)
 

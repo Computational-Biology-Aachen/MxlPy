@@ -38,13 +38,15 @@ tests/analysis/test_op_tree_forward.py:
 | both               | not a `Native` integrator (or `NativeOrScipy`), a method     |
 |                    | other than Radau / LSODA / CVODE BDF / Adams, no backend     |
 | both               | analytic or reused Jacobians (C differences every step)      |
-| both               | the model has events (in any structure); Native can't lower  |
-|                    | the model (arrays, data) or a scenario value                 |
+| both               | Native can't lower the model (arrays, data), its events or a |
+|                    | scenario value                                               |
+| `run_forward`      | the model has events (in any structure)                      |
 | both               | `NativeOrScipy` and a node failed (Scipy repeats it)         |
 | both               | C refuses the tree (OT_BAD_TREE): a SWITCH with rows pending |
 |                    | (a run continuing across an `Edit`) or a `Push` open across  |
 |                    | it; an added name without a default                          |
 | `eligible`         | the scenario returns its right-hand side                     |
+| `eligible`         | a steady state with delayed events (Python raises)           |
 | `eligible`         | scenarios of one tree with different integrators             |
 | `run`              | a zero-length `IntegrateTo` (`Simulator` refuses it);        |
 |                    | `initialise` below a root; checkpoint names the compiled     |
@@ -99,10 +101,12 @@ from mxlpy.analysis._ops import (
     TreeNode,
     _plus,
 )
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.compiled import (
     NativeUnsupported,
     backend_module,
     cached,
+    library,
     lower_checked,
 )
 from mxlpy.simulation import Simulation
@@ -112,6 +116,7 @@ if TYPE_CHECKING:
 
     from mxlpy.analysis._ops import Executor
     from mxlpy.analysis._spec import Value
+    from mxlpy.integrators._native.events import CompiledEvents
     from mxlpy.integrators._native.lower import Lowered
     from mxlpy.integrators.abstract import IntegratorType
 
@@ -135,6 +140,9 @@ _STATUS = {
     -106: "non-finite values",
     -107: "Pop without Push",
     -108: "the tape exceeds max_tape_bytes",
+    -110: "the events trigger each other without end",
+    -111: "too many events",
+    -112: "an event with an invalid delay or value",
 }
 # Native's methods as mxl-solvers' solver ids (also the compiled fit's)
 SOLVERS = {"Radau": 0, "LSODA": 3, "CVODE_BDF": 4, "CVODE_Adams": 5}
@@ -379,6 +387,7 @@ class _Model:
     `parameters`: the names a checkpoint of the structure carries (a SET
     may set them, a SWITCH keeps them); `defaults_x` / `defaults_p`: the
     values of the names a SWITCH to it adds (`Executor._edit`'s defaults).
+    `events`: its compiled events (values only).
     """
 
     m: Any
@@ -392,6 +401,7 @@ class _Model:
     defaults_x: dict[str, float] = field(default_factory=dict)
     defaults_p: dict[str, float] = field(default_factory=dict)
     entry: Any = None
+    events: CompiledEvents | None = None
 
 
 type Mode = Literal["values", "forward", "fit", "adjoint"]
@@ -887,16 +897,18 @@ def eligible(executor: Executor, root: TreeNode) -> str | None:
     """Why `root`'s tree can't run in the C executor, None if it can.
 
     Values only (`NoDerivatives`), one `Native` integrator (Radau, LSODA,
-    CVODE BDF / Adams) for every scenario, no events, and models Native can
-    compile without arrays or data, in every structure of the tree (an
-    `Edit` below the root is a SWITCH between them).
+    CVODE BDF / Adams) for every scenario, and models Native can compile
+    without arrays or data, in every structure of the tree (an `Edit` below
+    the root is a SWITCH between them).
     """
     if not isinstance(executor.carrier, NoDerivatives):
         return "the C executor carries values only here"
     settings = set()
+    steady = False
     stack = [root]
     while stack:
         n = stack.pop()
+        steady |= any(isinstance(op, ToSteadyState) for op in n.ops)
         try:
             settings.add(solver_settings(executor.integrator(n.scenario)))
         except NativeUnsupported as e:
@@ -911,8 +923,8 @@ def eligible(executor: Executor, root: TreeNode) -> str | None:
         return "the C executor runs finite-difference Jacobians, evaluated every step"
     for structure in sorted(_tree_structures(root)):
         m = executor.model_for(structure)
-        if getattr(m, "_events", None):
-            return "the model has events"
+        if steady and any(ev.is_delayed for ev in model_events(m).values()):
+            return "a steady state with delayed events"
         try:
             lowered(m)
         except NativeUnsupported as e:
@@ -923,20 +935,6 @@ def eligible(executor: Executor, root: TreeNode) -> str | None:
 ###############################################################################
 # Calls
 ###############################################################################
-
-
-def _library(backend: str) -> Callable[[str, list[Any]], Any]:
-    """A caller of the solver library's exports: name, then (kind, value) arguments."""
-    from mxlpy.integrators._native.calls import call_llvm, call_wasm  # noqa: PLC0415
-
-    if backend == "wasm":
-        from mxlpy.integrators._native.wasm_backend import _runtime  # noqa: PLC0415
-
-        return lambda name, args: call_wasm(_runtime(), name, args)
-    import mxlpy_native  # noqa: PLC0415
-
-    lib = mxlpy_native.load()
-    return lambda name, args: call_llvm(getattr(lib, name), args)
 
 
 def _tree_args(wire: Wire, handles: list[int]) -> list[Any]:
@@ -1082,6 +1080,14 @@ def _register(
     if handle < 0:
         msg = f"the C executor couldn't register the model (code {handle})"
         raise NativeUnsupported(msg)
+    if model.events is not None:
+        from mxlpy.integrators._native import events  # noqa: PLC0415
+
+        try:
+            events.register(call, handle, model.events)
+        except RuntimeError as e:
+            call("mxn_model_remove", [("i", handle)])
+            raise NativeUnsupported(str(e)) from e
     if taped is not None:
         rc = int(
             call(
@@ -1125,7 +1131,7 @@ def call_tree(
     from mxlpy.integrators._native.interrupt import interruptible  # noqa: PLC0415
     from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
 
-    call = _library(backend)
+    call = library(backend)
     starts = [
         models[m] for m, p in zip(wire.node_model, wire.parent, strict=True) if p < 0
     ]
@@ -1281,13 +1287,21 @@ def read_rows(
 
 
 def _compiled_model(
-    executor: Executor, structure: tuple[str, ...], backend: str
+    executor: Executor,
+    structure: tuple[str, ...],
+    backend: str,
+    *,
+    with_events: bool = False,
 ) -> _Model:
-    """`structure`'s model compiled by Native, with the executor's defaults."""
+    """`structure`'s model compiled by Native, with the executor's defaults.
+
+    A model with events raises `NativeUnsupported` unless `with_events` (runs
+    of values only).
+    """
     from mxlpy.integrators._native.compiled import shared_plain  # noqa: PLC0415
 
     m = executor.model_for(structure)
-    if getattr(m, "_events", None):
+    if model_events(m) and not with_events:
         msg = "the model has events"
         raise NativeUnsupported(msg)
     low = lowered(m)
@@ -1304,15 +1318,32 @@ def _compiled_model(
         defaults_x={k: float(v) for k, v in start.variables.items()},
         defaults_p={k: float(v) for k, v in start.parameters.items()},
         entry=entry,
+        events=_compiled_events(m, backend, start) if model_events(m) else None,
     )
+
+
+def _compiled_events(m: Any, backend: str, start: Checkpoint) -> CompiledEvents:
+    from mxlpy.integrators._native.events import compile_events  # noqa: PLC0415
+    from mxlpy.integrators._native.lower import NativeLoweringError  # noqa: PLC0415
+    from mxlpy.integrators.int_native import _LOCK  # noqa: PLC0415
+
+    y0 = np.array([start.variables[k] for k in m.get_variable_names()], dtype=float)
+    try:
+        with _LOCK:
+            return compile_events(m, backend, 0.0, y0)
+    except NativeLoweringError as e:
+        raise NativeUnsupported(str(e)) from e
 
 
 class _Table:
     """A call's models, one per structure, in the order they are reached."""
 
-    def __init__(self, executor: Executor, backend: str) -> None:
+    def __init__(
+        self, executor: Executor, backend: str, *, with_events: bool = False
+    ) -> None:
         self.executor = executor
         self.backend = backend
+        self.with_events = with_events
         self.models: list[_Model] = []
         self.index: dict[tuple[str, ...], int] = {}
 
@@ -1324,7 +1355,14 @@ class _Table:
     def get(self, structure: tuple[str, ...]) -> int:
         """The index of `structure`'s model, compiled on first use."""
         if (i := self.index.get(structure)) is None:
-            self.models.append(_compiled_model(self.executor, structure, self.backend))
+            self.models.append(
+                _compiled_model(
+                    self.executor,
+                    structure,
+                    self.backend,
+                    with_events=self.with_events,
+                )
+            )
             i = self.index[structure] = len(self.models) - 1
         return i
 
@@ -1422,7 +1460,7 @@ def _run_group(
 
     carrier = executor.carrier
     assert isinstance(carrier, NoDerivatives)  # noqa: S101
-    table = _Table(executor, settings.backend)
+    table = _Table(executor, settings.backend, with_events=True)
     lowering = Lowering(
         table.models,
         settings.backend,
@@ -1552,12 +1590,17 @@ def _collect(
                     _state_frame(mo.m, cp)
                 )
                 continue
-            # one segment per integrating op, as `Simulator` keeps them; a run's
-            # rows share one model (a SWITCH needs none pending)
+            # one segment per integrating op and values of the parameters (events
+            # assign them), as `Simulator` keeps them; a run's rows share one
+            # model (a SWITCH needs none pending)
             runs: list[list[int]] = []
             while at < len(node_rows) and int(rows.op[node_rows[at]]) < e:
                 r = node_rows[at]
-                if not runs or int(rows.op[runs[-1][-1]]) != int(rows.op[r]):
+                if (
+                    not runs
+                    or int(rows.op[runs[-1][-1]]) != int(rows.op[r])
+                    or not np.array_equal(rows.p[runs[-1][-1]], rows.p[r])
+                ):
                     runs.append([])
                 runs[-1].append(r)
                 at += 1

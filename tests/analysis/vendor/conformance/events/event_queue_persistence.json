@@ -1,0 +1,146 @@
+{
+ "name": "event_queue_persistence",
+ "description": "At one instant the higher priority turns the conditions of two queued events false: only the persistent one still runs.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "1",
+    "initial": 0.0
+   },
+   "a": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "b": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {},
+  "events": [
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "a": "1"
+    }
+   },
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "b": "1"
+    }
+   },
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": "2",
+    "delay": null,
+    "assign": {
+     "x": "-5"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 0.5,
+     "a": 0.0,
+     "b": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": -4.0,
+     "a": 0.0,
+     "b": 1.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

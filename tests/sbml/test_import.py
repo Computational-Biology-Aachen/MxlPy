@@ -11,6 +11,9 @@ import pandas as pd
 import pytest
 
 from mxlpy import Simulator
+from mxlpy.integrators._native.backends import problem
+from mxlpy.integrators._native.lower import NativeLoweringError
+from mxlpy.integrators.int_native import Native
 from mxlpy.integrators.int_scipy import Scipy
 from mxlpy.sbml import read
 
@@ -79,21 +82,26 @@ def add_constant_species_to_results(
     return result
 
 
-def get_files(test: int) -> tuple[KineticModelBuilder, dict, pd.DataFrame]:
+def get_files(
+    test: int, *, via_temp_file: bool = False
+) -> tuple[KineticModelBuilder, dict, pd.DataFrame]:
     prefix = f"{test:05d}"
     path = ASSET_PATH / prefix
     sim_settings = get_simulation_settings(path=path, prefix=prefix)
     expected = pd.read_csv(path / f"{prefix}-results.csv", index_col=0).astype(float)
     expected.columns = [i.strip() for i in expected.columns]
     return (
-        read(file=path / f"{prefix}-sbml-l3v2.xml", via_temp_file=False),
+        read(file=path / f"{prefix}-sbml-l3v2.xml", via_temp_file=via_temp_file),
         sim_settings,
         expected,
     )
 
 
-def routine(test: int) -> bool:
-    m, sim_settings, expected = get_files(test=test)
+def routine(test: int, integrator: type = Scipy) -> None:
+    # Native reads the functions' source, so it needs them in a file
+    m, sim_settings, expected = get_files(
+        test=test, via_temp_file=integrator is not Scipy
+    )
 
     # Make them a bit harder, such that we guarantee we are getting the required ones
     result = (
@@ -101,7 +109,7 @@ def routine(test: int) -> bool:
             Simulator(
                 m,
                 integrator=partial(
-                    Scipy,
+                    integrator,
                     atol=sim_settings["atol"] / 100,
                     rtol=sim_settings["rtol"] / 100,
                 ),  # type: ignore
@@ -148,12 +156,12 @@ def routine(test: int) -> bool:
             result[k] = args[k_amount]
 
     common = list(expected.columns.intersection(result.columns))
-    return np.testing.assert_allclose(
+    np.testing.assert_allclose(
         result.loc[:, common],
         expected.loc[:, common],
         rtol=max(sim_settings["rtol"], 1e-2),
         atol=max(sim_settings["atol"], 1e-4),
-    )  # type: ignore
+    )
 
 
 # Tests excluded from the parametrized suite with reasons.
@@ -163,9 +171,6 @@ _SKIP: dict[int, str] = {
     # --- Stiff ODE / solver timeout ---
     # The model itself transforms correctly; the issue is scipy's RK45 stiffness.
     # Fix: switch to LSODA or set a stiffer solver before removing from this list.
-    372: "stiff ODE timeout",
-    385: "stiff ODE timeout",
-    744: "stiff ODE timeout",
     885: "stiff ODE timeout",
     966: "stiff ODE timeout",
     # --- Complex multi-compartment models with unsupported patterns ---
@@ -178,11 +183,6 @@ _SKIP: dict[int, str] = {
     # misses the zero-crossing.
     1511: "narrow-range AND trigger missed by scipy adaptive step",
     # --- Events: simulation slower than 90 s ---
-    354: "event simulation timeout",
-    754: "event simulation timeout",
-    755: "event simulation timeout",
-    756: "event simulation timeout",
-    962: "event simulation timeout",
     1588: "event simulation timeout",
     1590: "event simulation timeout",
     1591: "event simulation timeout",
@@ -213,11 +213,8 @@ _SKIP: dict[int, str] = {
     929: "event results differ from reference",
     936: "event results differ from reference",
     952: "event results differ from reference",
-    953: "event results differ from reference",
-    963: "event results differ from reference",
     964: "event results differ from reference",
     965: "event results differ from reference",
-    967: "event results differ from reference",
     978: "event results differ from reference",
     979: "event results differ from reference",
     980: "event results differ from reference",
@@ -560,3 +557,31 @@ TEST_IDS = sorted(
 @pytest.mark.parametrize("test", TEST_IDS)
 def test_import_case(test: int) -> None:
     routine(test=test)
+
+
+# Event models ################################################################
+
+# Fail with Scipy only: it follows a trigger as a whole and misses two crossings
+# within a step, Native has a root for every relation in it
+_NATIVE_PASSES = {
+    929, 1511, 1525, 1575, 1580, 1594, 1660, 1675, 1676, 1677, 1703, 1710, 1717
+}  # fmt: skip
+# Conditions, values, priorities or delays Native can't parse
+_NATIVE_CANT_LOWER = {1211, 1284, 1285, 1286, 1287, 1527, 1663}
+
+
+def _has_events(test: int) -> bool:
+    prefix = f"{test:05d}"
+    return "<event " in (ASSET_PATH / prefix / f"{prefix}-sbml-l3v2.xml").read_text()
+
+
+@pytest.mark.skipif(problem("llvm") is not None, reason="needs mxlpy-native")
+@pytest.mark.parametrize(
+    "test", [i for i in sorted({*TEST_IDS, *_NATIVE_PASSES}) if _has_events(i)]
+)
+def test_events_native(test: int) -> None:
+    if test in _NATIVE_CANT_LOWER:
+        with pytest.raises(NativeLoweringError, match="event"):
+            routine(test, Native)
+        return
+    routine(test, Native)

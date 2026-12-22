@@ -440,6 +440,30 @@ def _queue_persistence_time() -> dict[str, Any]:
     )
 
 
+def _queue_guard() -> dict[str, Any]:
+    return _vector(
+        "event_queue_guard",
+        "The condition has a guard its trigger doesn't have: an execution at the same exact"
+        " time stop that turns the guard false drops the queued event.",
+        {"x": ("0", 4.5), "a": ("0", 0.0), "b": ("0", 0.0)},
+        {},
+        [
+            _event(
+                "time - 1",
+                {"a": "1"},
+                kind="time",
+                condition="time >= 1 and x > 4",
+                persistent=False,
+                priority="1",
+            ),
+            _event("time - 1", {"b": "1"}, kind="time", persistent=False, priority="1"),
+            _event("time - 1", {"x": "0"}, kind="time", priority="2"),
+        ],
+        [RESTART, _run(2.0, [2.0]), EMIT],
+        [(2.0, {"x": 0.0, "a": 0.0, "b": 1.0})],
+    )
+
+
 def _early(at: str) -> dict[str, Any]:
     # x = t up to 1, then 1e-3 (t - 1) slower; B's threshold is 2e-11 above A's
     if at == "tie":
@@ -806,6 +830,7 @@ def event_vectors() -> list[dict[str, Any]]:
         _delay_persistence(),
         _queue_persistence(),
         _queue_persistence_time(),
+        _queue_guard(),
         _early("tie"),
         _early("op_end"),
         _no_roots(),

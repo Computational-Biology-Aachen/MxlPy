@@ -51,8 +51,10 @@ __all__ = [
     "Lowered",
     "NativeLoweringError",
     "content_key",
+    "events_fingerprint",
     "fingerprint",
     "lower",
+    "lower_exprs",
     "lower_outputs",
 ]
 
@@ -309,6 +311,62 @@ def lower_outputs(model: Any, names: list[str]) -> Lowered:
     )
 
 
+def lower_exprs(model: Any, groups: list[list[Any]]) -> list[Lowered]:
+    """Lower expressions over the model's names (`time` included), one function per group.
+
+    Each function computes only the assignments its outputs need.
+    """
+    from mxlpy.meta._via_sym_repr import _normalized_symbolic_model  # noqa: PLC0415
+
+    _check_lowerable(model)
+    var_names = list(model.get_variable_names())
+    par_names = list(model.get_addressable_names())
+    try:
+        nsm = _normalized_symbolic_model(model, par_names, None, {})
+    except Exception as e:
+        msg = f"Native can't lower this model to symbolic form: {e!r}"
+        raise NativeLoweringError(msg) from e
+    known = {a for a, _ in nsm.extended} | set(var_names) | set(par_names) | {"time"}
+    known |= set(_data(model))
+    rename: dict[sympy.Symbol, sympy.Symbol] = {sympy.Symbol("time"): sympy.Symbol("t")}
+    rename |= {sympy.Symbol(v): sympy.Symbol(f"y{i}") for i, v in enumerate(var_names)}
+    rename |= {sympy.Symbol(p): sympy.Symbol(f"p{i}") for i, p in enumerate(par_names)}
+    out = []
+    for exprs in groups:
+        if missing := sorted({str(s) for e in exprs for s in e.free_symbols} - known):
+            msg = f"Native has no symbolic form for: {missing}"
+            raise NativeLoweringError(msg)
+        named = [(f"_out{i}", e) for i, e in enumerate(exprs)]
+        folded = _fold(model, _needed(nsm.extended, exprs) + named)
+        body, outputs = folded[: -len(named)], folded[-len(named) :]
+        arrays: dict[str, int] = {}
+        data: dict[str, np.ndarray] = {}
+        values = [e for _, e in outputs]
+        if model_data := _data(model):
+            body, values, arrays, data = _lower_arrays(
+                model_data, body, outputs, _rates(model)
+            )
+        names = rename | {
+            sympy.Symbol(a): sympy.Symbol(f"a{i}") for i, (a, _) in enumerate(body)
+        }
+        data_rename, data = _renamed_data(data)
+        names |= data_rename
+        out.append(
+            Lowered(
+                n=len(var_names),
+                par_names=par_names,
+                assignments=[
+                    (names[sympy.Symbol(a)].name, replace_symbols(e, names))
+                    for a, e in body
+                ],
+                dydt=[replace_symbols(e, names) for e in values],
+                arrays={names[sympy.Symbol(k)].name: n for k, n in arrays.items()},
+                data=data,
+            )
+        )
+    return out
+
+
 class _Identity:
     """Compares by identity, and keeps its object alive so the id stays unique."""
 
@@ -378,6 +436,36 @@ def _structure(
         # Data is folded into the compiled code as constants
         tuple((k, _digest(v)) for k, v in getattr(model, "_data", {}).items()),
     )
+
+
+def _events_structure(model: Any, fn_key: Callable[[Any], Hashable]) -> Hashable:
+    """What the compiled event functions depend on besides `_structure`."""
+
+    def part(value: Any) -> Hashable:
+        return _component(value, fn_key) if hasattr(value, "fn") else value
+
+    return tuple(
+        (
+            name,
+            fn_key(ev.trigger_fn),
+            tuple(ev.trigger_args),
+            tuple((k, part(v)) for k, v in ev.assignments.items()),
+            part(ev.delay),
+            part(ev.condition),
+            part(ev.priority),
+            ev.direction,
+            ev.once,
+            ev.fire_at_initial_time,
+            ev.values_at,
+            ev.persistent_trigger,
+        )
+        for name, ev in (getattr(model, "_events", None) or {}).items()
+    )
+
+
+def events_fingerprint(model: Any) -> Hashable:
+    """`fingerprint`, also of the model's events."""
+    return (fingerprint(model), _events_structure(model, _Identity))
 
 
 def fingerprint(model: Any) -> Hashable:
@@ -484,7 +572,7 @@ def _canon(obj: Any, seen: set[int]) -> Hashable:
     return (*_ref(type(obj)), hashlib.sha256(pickle.dumps(obj)).hexdigest())
 
 
-def content_key(model: Any) -> str | None:
+def content_key(model: Any, *, events: bool = False) -> str | None:
     """A key for what the compiled code depends on, which survives pickling.
 
     Unlike `fingerprint`, which compares rate functions by identity, this hashes
@@ -492,13 +580,17 @@ def content_key(model: Any) -> str | None:
     keeps its key. Equal keys make equal code very likely but don't guarantee it
     (e.g. a function calling a global function by an attribute), so callers have to
     check the compiled code. None if some part of the model can't be keyed.
+    `events`: include the model's events, which the right-hand side doesn't read.
     """
     try:
-        structure = _structure(
+        structure: Hashable = _structure(
             model,
             lambda fn: _canon(fn, set()),
             lambda surrogate: _canon(surrogate, set()),
         )
+        if events:
+            own = _events_structure(model, lambda fn: _canon(fn, set()))
+            structure = (structure, own)
     except Exception:  # noqa: BLE001  anything unkeyable just isn't shared
         return None
     return hashlib.sha256(repr(structure).encode()).hexdigest()

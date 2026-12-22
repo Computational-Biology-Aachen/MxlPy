@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Self, cast, overload
 
@@ -20,7 +21,31 @@ if TYPE_CHECKING:
     from mxlpy._ode_builder import OdeModelBuilder
     from mxlpy._steady_state_builder import SteadyStateModelBuilder
 from mxlpy._terms import corrected_fluxes
-from mxlpy.types import Array, ArrayLike
+from mxlpy.types import Array, ArrayLike, InitialAssignment
+
+
+@contextmanager
+def _own_parameters(
+    model: KineticModelBuilder | OdeModelBuilder,
+) -> Iterator[None]:
+    """`model` gets its parameter values back after its results' were set."""
+    own = model.get_addressable_values()
+    computed = {
+        k: p.value
+        for k, p in model.get_raw_parameters(as_copy=False).items()
+        if isinstance(p.value, InitialAssignment)
+    }
+    # An event's value replacing an initial assignment is a change of structure
+    structure = model._structure  # noqa: SLF001
+    try:
+        yield
+    finally:
+        model.update_addressable(own)
+        raw = model.get_raw_parameters(as_copy=False)
+        if replaced := {k: v for k, v in computed.items() if raw[k].value is not v}:
+            for k, v in replaced.items():
+                model.update_parameter(k, v)
+            model._structure = structure  # noqa: SLF001
 
 
 def _normalise_split_results(
@@ -251,9 +276,10 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
             return self.raw_args
 
         # Compute new otherwise
-        for res, p in zip(self.raw_variables, self.raw_parameters, strict=True):
-            self.model.update_addressable(p)
-            self.raw_args.append(self._args_for(res, self._python_args))
+        with _own_parameters(self.model):
+            for res, p in zip(self.raw_variables, self.raw_parameters, strict=True):
+                self.model.update_addressable(p)
+                self.raw_args.append(self._args_for(res, self._python_args))
         return self.raw_args
 
     def _select_data(
@@ -640,16 +666,19 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
 
         """
         args_by_simulation = self._compute_args()
-        return self._adjust_data(
-            [
-                self.model.update_addressable(p).get_right_hand_side_time_course(
-                    args=args
-                )
-                for args, p in zip(args_by_simulation, self.raw_parameters, strict=True)
-            ],
-            normalise=normalise,
-            concatenated=concatenated,
-        )
+        with _own_parameters(self.model):
+            return self._adjust_data(
+                [
+                    self.model.update_addressable(p).get_right_hand_side_time_course(
+                        args=args
+                    )
+                    for args, p in zip(
+                        args_by_simulation, self.raw_parameters, strict=True
+                    )
+                ],
+                normalise=normalise,
+                concatenated=concatenated,
+            )
 
     @overload
     def get_flux_contributions(  # type: ignore
@@ -717,12 +746,13 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
 
         """
         args_by_simulation = self._compute_args()
-        contributions = [
-            self.model.update_addressable(p).get_flux_contributions_time_course(
-                variable, args
-            )
-            for args, p in zip(args_by_simulation, self.raw_parameters, strict=True)
-        ]
+        with _own_parameters(self.model):
+            contributions = [
+                self.model.update_addressable(p).get_flux_contributions_time_course(
+                    variable, args
+                )
+                for args, p in zip(args_by_simulation, self.raw_parameters, strict=True)
+            ]
         return self._adjust_data(
             contributions, normalise=normalise, concatenated=concatenated
         )
@@ -780,12 +810,13 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
             Whether to concatenate results into a single DataFrame.
 
         """
-        self.model.update_addressable(self.raw_parameters[0])
-        names = [
-            k
-            for k, v in self.model.get_stoichiometries_of_variable(variable).items()
-            if v > 0
-        ]
+        with _own_parameters(self.model):
+            self.model.update_addressable(self.raw_parameters[0])
+            names = [
+                k
+                for k, v in self.model.get_stoichiometries_of_variable(variable).items()
+                if v > 0
+            ]
 
         if scaled:
             fluxes = [
@@ -800,7 +831,6 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
                 for i in self.get_fluxes(normalise=normalise, concatenated=False)
             ]
 
-        self.model.update_addressable(self.raw_parameters[-1])
         if concatenated:
             return pd.concat(fluxes, axis=0)
         return fluxes
@@ -858,12 +888,13 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
             Whether to concatenate results into a single DataFrame.
 
         """
-        self.model.update_addressable(self.raw_parameters[0])
-        names = [
-            k
-            for k, v in self.model.get_stoichiometries_of_variable(variable).items()
-            if v < 0
-        ]
+        with _own_parameters(self.model):
+            self.model.update_addressable(self.raw_parameters[0])
+            names = [
+                k
+                for k, v in self.model.get_stoichiometries_of_variable(variable).items()
+                if v < 0
+            ]
 
         if scaled:
             fluxes = [
@@ -878,7 +909,6 @@ class Simulation(_BaseSimulation["KineticModelBuilder"]):
                 for i in self.get_fluxes(normalise=normalise, concatenated=False)
             ]
 
-        self.model.update_addressable(self.raw_parameters[-1])
         if concatenated:
             return pd.concat(fluxes, axis=0)
         return fluxes
@@ -929,9 +959,10 @@ class OdeSimulation(_BaseSimulation["OdeModelBuilder"]):
         # The builder's args hold dx/dt under each variable's name, so we
         # exclude them and use the integrated concentrations instead.
         # Variables are dropped explicitly in case the builder ever returns them.
-        for res, p in zip(self.raw_variables, self.raw_parameters, strict=True):
-            self.model.update_addressable(p)
-            self.raw_args.append(self._args_for(res, self._python_args))
+        with _own_parameters(self.model):
+            for res, p in zip(self.raw_variables, self.raw_parameters, strict=True):
+                self.model.update_addressable(p)
+                self.raw_args.append(self._args_for(res, self._python_args))
         return self.raw_args
 
     def _select_data(
@@ -1192,23 +1223,26 @@ class OdeSimulation(_BaseSimulation["OdeModelBuilder"]):
             Whether to concatenate results into a single DataFrame.
 
         """
-        return self._adjust_data(
-            [
-                self.model.update_addressable(p).get_args_time_course(
-                    variables=res,
-                    include_parameters=False,
-                    include_derived_parameters=False,
-                    include_derived_variables=False,
-                    include_diff_eqs=True,
-                    include_surrogate_variables=False,
-                    include_surrogate_targets=False,
-                    include_readouts=False,
-                )
-                for res, p in zip(self.raw_variables, self.raw_parameters, strict=True)
-            ],
-            normalise=normalise,
-            concatenated=concatenated,
-        )
+        with _own_parameters(self.model):
+            return self._adjust_data(
+                [
+                    self.model.update_addressable(p).get_args_time_course(
+                        variables=res,
+                        include_parameters=False,
+                        include_derived_parameters=False,
+                        include_derived_variables=False,
+                        include_diff_eqs=True,
+                        include_surrogate_variables=False,
+                        include_surrogate_targets=False,
+                        include_readouts=False,
+                    )
+                    for res, p in zip(
+                        self.raw_variables, self.raw_parameters, strict=True
+                    )
+                ],
+                normalise=normalise,
+                concatenated=concatenated,
+            )
 
 
 @dataclass(kw_only=True, slots=True)

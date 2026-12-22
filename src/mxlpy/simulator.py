@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Generic, Self, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, Self, cast, overload
 
 import numpy as np
 import pandas as pd
@@ -25,21 +25,28 @@ from wadler_lindig import pformat
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
-from mxlpy.integrators import DefaultIntegrator, Scipy
+from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators._events import model_events
 from mxlpy.integrators.abstract import TimeCourse
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
 from mxlpy.simulation import OdeSimulation, Simulation
 from mxlpy.symbolic import jacobian_fn
+from mxlpy.symbolic.jacobian import all_parameter_values
 from mxlpy.types import IntegrationFailure, OscillationDetected, Result
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from mxlpy.integrators import IntegratorProtocol, IntegratorType
-    from mxlpy.integrators.int_scipy import _PendingExecution
+    from mxlpy.integrators._events import EventState
     from mxlpy.types import ArrayLike
 
 _LOGGER = logging.getLogger(__name__)
+
+_EVENTS_UNSUPPORTED = (
+    "Events require the Scipy or Native integrator; "
+    "switch with integrator=Scipy or integrator=Native"
+)
 
 # Defaults to the KineticModelBuilder, so a bare `Simulator` keeps its meaning
 M = TypeVar(
@@ -160,19 +167,23 @@ class Simulator(Generic[M]):
         self._initialise_integrator()
 
     def _check_events_supported(self) -> None:
-        """Raise if the model has events but the active integrator isn't Scipy.
+        """Raise if the model has events but the active integrator can't run them.
 
         Events can be added to ``self.model`` after this ``Simulator`` was
         constructed (the model is a live, shared reference), so this must be
         re-checked at every simulation entry point, not just at construction
         time in ``_initialise_integrator``.
         """
-        if self.model._events and not isinstance(self.integrator, Scipy):  # noqa: SLF001
-            msg = "Events require the Scipy integrator; switch with integrator=Scipy"
-            raise NotImplementedError(msg)
+        if model_events(self.model) and not getattr(
+            self.integrator, "supports_events", False
+        ):
+            raise NotImplementedError(_EVENTS_UNSUPPORTED)
 
-    def _initialise_integrator(self) -> None:
-        events = self.model._events  # noqa: SLF001
+    @property
+    def _event_state(self) -> EventState | None:
+        return getattr(self.integrator, "event_state", None)
+
+    def _initialise_integrator(self, *, keep_events: bool = False) -> None:
         integrator_type = self._integrator_type
         # Unwrap partial(Scipy, atol=..., ...) to the class it configures
         base_type = (
@@ -180,39 +191,19 @@ class Simulator(Generic[M]):
             if isinstance(integrator_type, partial)
             else integrator_type
         )
-        supports_events = isinstance(base_type, type) and issubclass(base_type, Scipy)
-        if events and not supports_events:
-            msg = "Events require the Scipy integrator; switch with integrator=Scipy"
-            raise NotImplementedError(msg)
+        if model_events(self.model) and not getattr(
+            base_type, "supports_events", False
+        ):
+            raise NotImplementedError(_EVENTS_UNSUPPORTED)
 
         jac_fn = None
         model = self.model
         if self.use_jacobian:
             jac_fn = self._get_jacobian(model)
 
-        # update_variable(s)/clear_results() rebuild the integrator (new y0)
-        # without being a "reset" - fired_names, the pending delayed
-        # executions and the initial-time-events flag must survive them, since they're only meant to be
-        # cleared by an explicit integrator.reset().
-        previous_fired_names: set[str] = set()
-        previous_pending: list[_PendingExecution] = []
-        previous_t0_done = False
-        if (
-            old_integrator := getattr(self, "integrator", None)
-        ) is not None and isinstance(old_integrator, Scipy):
-            previous_fired_names = old_integrator._fired_names  # noqa: SLF001
-            previous_t0_done = old_integrator._t0_done  # noqa: SLF001
-            # The rebuilt integrator's clock restarts at 0 (the elapsed time
-            # moves into _time_shift), so pending fire times are shifted
-            # into the new clock: each keeps its remaining time to fire.
-            shift = float(old_integrator.t0)
-            previous_pending = [
-                p._replace(
-                    fire_time=p.fire_time - shift,
-                    trigger_time=p.trigger_time - shift,
-                )
-                for p in old_integrator._pending  # noqa: SLF001
-            ]
+        # update_variable(s) rebuilds the integrator (new y0) within a run: the
+        # events carry on, on the same clock (their triggers can read time)
+        old = cast(Any, self.integrator) if keep_events else None
 
         y0 = self.y0
         self.integrator = self._integrator_type(
@@ -221,22 +212,8 @@ class Simulator(Generic[M]):
             jac_fn,
         )
 
-        if (
-            events
-            and isinstance(self.integrator, Scipy)
-            and isinstance(model, KineticModelBuilder)
-        ):
-
-            def _update_param(name: str, value: float) -> None:
-                model.update_parameter(name, value)
-
-            self.integrator._events = events  # noqa: SLF001
-            self.integrator._var_names = self.model.get_variable_names()  # noqa: SLF001
-            self.integrator._get_dependent = model.get_dependent  # noqa: SLF001
-            self.integrator._param_update_callback = _update_param  # noqa: SLF001
-            self.integrator._fired_names = previous_fired_names  # noqa: SLF001
-            self.integrator._pending = previous_pending  # noqa: SLF001
-            self.integrator._t0_done = previous_t0_done  # noqa: SLF001
+        if old is not None and model_events(self.model):
+            cast(Any, self.integrator).continue_from(old.t0, old.event_state)
 
     def _get_jacobian(
         self, model: KineticModelBuilder | OdeModelBuilder
@@ -256,8 +233,23 @@ class Simulator(Generic[M]):
         self._jacobian = (structure, jac_fn)
         return jac_fn
 
+    def _one_row_per_time(self) -> Self:
+        """An output time on an event only has the state after it (analyses and fits).
+
+        One at the start of a call (e.g. fired by a protocol step's values)
+        comes after that time's row, which belongs to the previous call.
+        """
+        if (state := self._event_state) is not None:
+            state.both_rows = False
+        return self
+
+    def _release(self, parameters: Iterable[str]) -> None:
+        """The user set these parameters: their values win over the events'."""
+        if (state := self._event_state) is not None:
+            state.release(parameters)
+
     def clear_results(self) -> None:
-        """Clear simulation results."""
+        """Clear simulation results, and what events carry over (e.g. `once` ones that fired)."""
         self.variables = None
         self.dependent = None
         self.simulation_parameters = None
@@ -280,8 +272,7 @@ class Simulator(Generic[M]):
             The new value to set for the parameter.
 
         """
-        self.model.update_addressable({parameter: value})
-        return self
+        return self.update_parameters({parameter: value})
 
     def update_parameters(self, parameters: dict[str, float]) -> Self:
         """Updates the model parameters with the provided dictionary of parameters.
@@ -298,6 +289,7 @@ class Simulator(Generic[M]):
 
         """
         self.model.update_addressable(parameters)
+        self._release(parameters)
         return self
 
     def scale_parameter(self, parameter: str, factor: float) -> Self:
@@ -315,8 +307,7 @@ class Simulator(Generic[M]):
             The factor by which to scale the parameter.
 
         """
-        self.model.scale_parameter(parameter, factor)
-        return self
+        return self.scale_parameters({parameter: factor})
 
     def scale_parameters(self, parameters: dict[str, float]) -> Self:
         """Scales the values of specified parameters in the model.
@@ -332,6 +323,12 @@ class Simulator(Generic[M]):
             and the values are the scaling factors.
 
         """
+        # A parameter an event changed is scaled from the event's value
+        state = self._event_state
+        if state is not None and (
+            now := {k: v for k, v in state.overrides.items() if k in parameters}
+        ):
+            self.update_parameters(now)
         self.model.scale_parameters(parameters)
         return self
 
@@ -370,12 +367,14 @@ class Simulator(Generic[M]):
         # In case someone calls this before the first simulation
         if sim_variables is None:
             self.y0 = self.y0 | variables
-            self._initialise_integrator()
+            self._initialise_integrator(keep_events=True)
             return self
 
         self.y0 = cast(dict, sim_variables[-1].iloc[-1, :].to_dict()) | variables
-        self._time_shift = float(sim_variables[-1].index[-1])
-        self._initialise_integrator()
+        if not model_events(self.model):
+            # The integrator's clock restarts at 0
+            self._time_shift = float(sim_variables[-1].index[-1])
+        self._initialise_integrator(keep_events=True)
         return self
 
     ###############################################################################
@@ -399,7 +398,7 @@ class Simulator(Generic[M]):
 
         """
         match result.value:
-            case TimeCourse(time=time, values=results):
+            case TimeCourse(time=time, values=results, parameters=changes):
                 if self._time_shift is not None:
                     time += self._time_shift
 
@@ -411,17 +410,31 @@ class Simulator(Generic[M]):
                     index=time,
                     columns=self.model.get_variable_names(),
                 )
+                first = int(skipfirst and self.variables is not None)
+                self.variables = self.variables or []
+                self.simulation_parameters = self.simulation_parameters or []
 
-                if self.variables is None:
-                    self.variables = [results_df]
-                elif skipfirst:
-                    self.variables.append(results_df.iloc[1:, :])
-                else:
-                    self.variables.append(results_df)
-
-                if self.simulation_parameters is None:
-                    self.simulation_parameters = []
-                self.simulation_parameters.append(self.model.get_addressable_values())
+                # Results have one set of parameters each, so events that assign
+                # parameters split them
+                own = self.model.get_addressable_values()
+                if changes:
+                    # What was initialised from a parameter an event changes keeps
+                    # its value, so it can't be computed from the event's again
+                    own = {
+                        k: float(v)
+                        for k, v in all_parameter_values(self.model).items()
+                        if k in self.model.get_raw_parameters(as_copy=False)
+                    } | own
+                changes = changes or [(0, {})]
+                ends = [start for start, _ in changes[1:]] + [len(results_df)]
+                kept = [
+                    (max(start, first), end, changed)
+                    for (start, changed), end in zip(changes, ends, strict=True)
+                    if end > first
+                ] or [(first, first, changes[-1][1])]
+                for start, end, changed in kept:
+                    self.variables.append(results_df.iloc[start:end, :])
+                    self.simulation_parameters.append(own | changed)
             case _ as e:
                 self._errors.append(e)
 
@@ -568,7 +581,7 @@ class Simulator(Generic[M]):
 
         for t_end, pars in protocol.iterrows():
             t_end = cast(pd.Timedelta, t_end)
-            self.model.update_addressable(cast(dict, pars.to_dict()))
+            self.update_parameters(cast(dict, pars.to_dict()))
             self.simulate(t_start + t_end.total_seconds(), steps=time_points_per_step)
             if self.variables is None:
                 break

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, Protocol
 
 import numpy as np
@@ -30,6 +30,8 @@ class TimeCourse:
 
     time: Array
     values: ArrayLike
+    # The parameters the model's events assigned: from which row on which hold
+    parameters: list[tuple[int, dict[str, float]]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -46,6 +48,10 @@ class AbstractIntegrator(ABC):
     # Whether the integrator compiles the model's rhs itself, so it can't
     # integrate other callables, e.g. the augmented forward-sensitivity system
     compiles_model: ClassVar[bool] = False
+    # Whether the integrator runs the events of a model given as its rhs. It then
+    # keeps what they carry over between integrations in `event_state`, and
+    # `continue_from(t0, state)` starts it with those of another integrator
+    supports_events: ClassVar[bool] = False
 
     @abstractmethod
     def __init__(

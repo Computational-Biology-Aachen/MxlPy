@@ -23,8 +23,8 @@ from mxlpy.forward_sensitivities._core import (
     _fd,
     _left_null_space,
     _output_names,
-    _raw_variables,
     _select_times,
+    _simulated_values,
     _unwrap,
     _values,
     _warn_once,
@@ -1482,12 +1482,12 @@ def _protocol_finite_difference(
     displacement: float,
 ) -> Result[forward_sensitivities.ForwardSensitivities]:
     restore = {k: model.get_addressable_values()[k] for k in protocol.columns}
-    steps = _segments(model, protocol, float(times[-1]), [], [])
 
     def simulate(start: dict[str, float]) -> Result[pd.DataFrame]:
         try:
             res = (
-                Simulator(model, y0=start, integrator=integrator)
+                Simulator(model, y0=start, integrator=integrator)  # noqa: SLF001
+                ._one_row_per_time()
                 .simulate_protocol_time_course(protocol, times)
                 .get_result()
             )
@@ -1496,21 +1496,9 @@ def _protocol_finite_difference(
             model.update_addressable(restore)
         if isinstance(sim := res.value, Exception):
             return Result(sim)
-        variables = _raw_variables(model, sim)
-        variables = variables.loc[
-            _select_times(variables.index.to_numpy(dtype=float), times)
-        ]
-        # Outputs with each step's parameters, as in the simulation
-        t = variables.index.to_numpy(dtype=float)
-        blocks = []
-        for segment in steps:
-            mask = (t > segment.start) & (t <= segment.end)
-            if segment.start == 0:
-                mask |= t == 0
-            if mask.any():
-                with _overridden(model, segment.overrides):
-                    blocks.append(_values(model, variables.loc[mask]))
-        return Result(pd.concat(blocks).loc[:, columns])
+        values = _simulated_values(model, sim)
+        mask = _select_times(values.index.to_numpy(dtype=float), times)
+        return Result(values.loc[mask, columns])
 
     return _fd(model, wrt, y0, simulate, displacement)
 

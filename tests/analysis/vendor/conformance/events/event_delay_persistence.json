@@ -1,0 +1,172 @@
+{
+ "name": "event_delay_persistence",
+ "description": "A pending execution of a non-persistent event is cancelled when its trigger falls again (a located root); a shorter delay and a persistent event aren't.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "v",
+    "initial": 0.0
+   },
+   "v": {
+    "rhs": "-x",
+    "initial": 1.0
+   },
+   "a": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "b": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "c": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "th": 0.5
+  },
+  "events": [
+   {
+    "trigger": "x - th",
+    "roots": [
+     {
+      "expr": "x - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - th) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": "1",
+    "assign": {
+     "a": "1"
+    }
+   },
+   {
+    "trigger": "x - th",
+    "roots": [
+     {
+      "expr": "x - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - th) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": "3",
+    "assign": {
+     "b": "1"
+    }
+   },
+   {
+    "trigger": "x - th",
+    "roots": [
+     {
+      "expr": "x - th",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - th) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": "3",
+    "assign": {
+     "c": "1"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 4.0,
+     "grid": [
+      1.0,
+      2.0,
+      4.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 0.8414709848078965,
+     "v": 0.5403023058681398,
+     "a": 0.0,
+     "b": 0.0,
+     "c": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.9092974268256817,
+     "v": -0.4161468365471424,
+     "a": 1.0,
+     "b": 0.0,
+     "c": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 4.0,
+    "x": {
+     "x": -0.7568024953079282,
+     "v": -0.6536436208636119,
+     "a": 1.0,
+     "b": 0.0,
+     "c": 1.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, get_args
 import numpy as np
 import pandas as pd
 
+from mxlpy.integrators._events import EventRows, EventState, model_events
 from mxlpy.integrators._native.backends import installed, problem
 from mxlpy.integrators._native.interrupt import interruptible
 from mxlpy.integrators._native.lower import (
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
     from numpy.typing import NDArray
 
+    from mxlpy.integrators._native.events import CompiledEvents
     from mxlpy.types import Array, Rhs
 
 __all__ = ["Native", "NativeLoweringError", "args_time_course"]
@@ -662,10 +664,15 @@ class Native(AbstractIntegrator):
         tree tapes of the solver library together: a new tape gets what the
         live ones leave, and beyond that checkpoints and recomputes (slower,
         the same gradient).
+    event_state
+        What the model's events carry over between integrations, cleared by `reset`.
+        Events run in the solver library too, with Scipy's rules. An event
+        function that can't be compiled raises `NativeLoweringError` naming it.
 
     """
 
     compiles_model: ClassVar[bool] = True
+    supports_events: ClassVar[bool] = True
 
     rhs: Rhs
     y0: tuple[float, ...]
@@ -679,7 +686,9 @@ class Native(AbstractIntegrator):
     reuse_jacobian: bool = False
     nmax: int = 2_000_000
     max_tape_bytes: float = 2**30
+    event_state: EventState = field(default_factory=EventState)
     _y0_orig: tuple[float, ...] = field(default_factory=tuple)
+    _t0_orig: float = 0.0
 
     def __post_init__(self) -> None:
         """Pick a backend and compile, so an unsupported model fails right away."""
@@ -706,7 +715,16 @@ class Native(AbstractIntegrator):
         elif (reason := problem(self.backend)) is not None:
             msg = f"Native's {self.backend} backend can't be used: {reason}"
             raise ImportError(msg)
-        _compile(self.rhs, self.backend, self.t0, np.asarray(self.y0, dtype=float))
+        y0 = np.asarray(self.y0, dtype=float)
+        _compile(self.rhs, self.backend, self.t0, y0)
+        if model_events(self.rhs):
+            self._compile_events(y0)
+
+    def _compile_events(self, y0: Array) -> CompiledEvents:
+        from mxlpy.integrators._native.events import compile_events  # noqa: PLC0415
+
+        with _LOCK:
+            return compile_events(self.rhs, self.backend, self.t0, y0)
 
     @property
     def args_fn(self) -> Callable:
@@ -715,10 +733,66 @@ class Native(AbstractIntegrator):
 
     def reset(self) -> None:
         """Reset the integrator."""
-        self.t0 = 0.0
+        self.t0 = self._t0_orig
         self.y0 = self._y0_orig
+        self.event_state = EventState()
 
-    def _solve(self, t_out: Array) -> tuple[Array, Array] | None:
+    def continue_from(self, t0: float, state: EventState) -> None:
+        """Start at `t0` instead of 0, with what the events carried over."""
+        self.t0 = self._t0_orig = float(t0)
+        self.event_state = state
+
+    def _solve(
+        self, t_out: Array, *, both_rows: bool | None = None
+    ) -> tuple[Array, EventRows] | None:
+        """The state at the end and the rows; None if the solver failed.
+
+        `both_rows`: in place of the event state's.
+        """
+        if model_events(self.rhs):
+            if both_rows is None:
+                both_rows = self.event_state.both_rows
+            return self._solve_events(t_out, both_rows=both_rows)
+        if (res := self._solve_plain(t_out)) is None:
+            return None
+        t, y = res
+        return y[-1], EventRows(t, y, [])
+
+    def _solve_events(
+        self, t_out: Array, *, both_rows: bool
+    ) -> tuple[Array, EventRows] | None:
+        """`_solve` of a model with events, continuing from `event_state`."""
+        from mxlpy.integrators._native import events  # noqa: PLC0415
+
+        y0 = np.asarray(self.y0, dtype=float)
+        with _LOCK:
+            entry = _compile(self.rhs, self.backend, self.t0, y0)
+            compiled = self._compile_events(y0)
+            jac = (
+                _compile_jacobian(self.rhs, self.backend, self.t0, y0, entry)
+                if self.jacobian_method == "analytic"
+                else None
+            )
+            code, y, rows = events.integrate(
+                self.rhs,
+                self.event_state,
+                compiled,
+                backend=self.backend,
+                rhs=entry.compiled,
+                jacobian=None if jac is None else jac.compiled,
+                method=self.method,
+                reuse_jacobian=self.reuse_jacobian,
+                rtol=self.rtol,
+                atol=self.atol,
+                nmax=self.nmax,
+                y0=y0,
+                pars=_parameters(self.rhs, entry.par_names),
+                t_out=t_out,
+                both_rows=both_rows,
+            )
+        return None if code < 0 else (y, rows)
+
+    def _solve_plain(self, t_out: Array) -> tuple[Array, Array] | None:
         y0 = np.asarray(self.y0, dtype=float)
         if t_out[-1] == t_out[0]:
             return t_out, np.tile(y0, (len(t_out), 1))
@@ -798,10 +872,12 @@ class Native(AbstractIntegrator):
             raise ValueError(msg)
         if (res := self._solve(t_out)) is None:
             return Result(IntegrationFailure())
-        t, y = res
-        self.t0 = float(t[-1])
-        self.y0 = tuple(y[-1])
-        return Result(TimeCourse(time=t, values=y))
+        y, rows = res
+        self.t0 = float(t_out[-1])
+        self.y0 = tuple(y)
+        return Result(
+            TimeCourse(time=rows.time, values=rows.values, parameters=rows.parameters)
+        )
 
     def integrate_to_steady_state(
         self,
@@ -838,21 +914,36 @@ class Native(AbstractIntegrator):
             Integration result containing the steady-state time and values.
 
         """
+        state = self.event_state.search()
+        if self.event_state.pending or any(
+            ev.is_delayed for ev in model_events(self.rhs).values()
+        ):
+            # A re-firing delayed event would never drain the queue.
+            msg = "simulate_to_steady_state does not support delayed events"
+            raise NotImplementedError(msg)
         self.reset()
+        # As Scipy: a fresh run, but `once` events that fired stay fired
+        self.event_state = state
         y1 = np.asarray(self.y0, dtype=float)
         for _ in range(max_steps):
             t_start = self.t0
             t_end = t_start + step_size
-            if (res := self._solve(np.linspace(t_start, t_end, n_time_points))) is None:
+            grid = np.linspace(t_start, t_end, n_time_points)
+            if (res := self._solve(grid, both_rows=True)) is None:
                 return Result(IntegrationFailure())
-            t, y = res
-            y2 = y[-1]
+            y2, (t, y, _) = res
+            # An event that executed added a row: not steady, however small the change
+            executed = len(t) > n_time_points
             diff = (y2 - y1) / y1 if rel_norm else y2 - y1
-            if np.linalg.norm(diff, ord=2) < tolerance:
+            if not executed and np.linalg.norm(diff, ord=2) < tolerance:
+                if model_events(self.rhs):  # they carry on from here
+                    self.t0, self.y0 = t_end, tuple(y2)
+                overrides = self.event_state.overrides
                 return Result(
                     TimeCourse(
                         time=np.array([t_end], dtype=float),
                         values=np.array([y2], dtype=float),
+                        parameters=[(0, dict(overrides))] if overrides else [],
                     )
                 )
             if oscillation_detector is not None:

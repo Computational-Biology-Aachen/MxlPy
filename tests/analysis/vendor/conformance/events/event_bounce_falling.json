@@ -1,0 +1,150 @@
+{
+ "name": "event_bounce_falling",
+ "description": "A bouncing ball. The state after an impact sits on the root: it mustn't fire again there, whatever the direction.",
+ "definition": {
+  "variables": {
+   "h": {
+    "rhs": "v",
+    "initial": 5.0
+   },
+   "v": {
+    "rhs": "-g",
+    "initial": 0.0
+   },
+   "n": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "g": 10.0,
+   "e": 0.5
+  },
+  "events": [
+   {
+    "trigger": "h",
+    "roots": [
+     {
+      "expr": "h",
+      "kind": "state"
+     }
+    ],
+    "condition": "(h) < 0",
+    "direction": "falling",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "v": "-e * v",
+     "n": "n + 1"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-06,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.6,
+     "grid": [
+      0.0,
+      0.5,
+      1.0,
+      1.5,
+      2.25,
+      2.6
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "h": 5.0,
+     "v": -0.0,
+     "n": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "h": 3.75,
+     "v": -5.0,
+     "n": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "h": 0.0,
+     "v": 5.0,
+     "n": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "h": 1.25,
+     "v": 0.0,
+     "n": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.25,
+    "x": {
+     "h": 0.3125,
+     "v": 0.0,
+     "n": 2.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.6,
+    "x": {
+     "h": 0.07500000000000002,
+     "v": 0.2499999999999991,
+     "n": 3.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

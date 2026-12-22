@@ -1,0 +1,129 @@
+{
+ "name": "event_near_tie_outside_state",
+ "description": "Two state events 1e-06 apart: further apart than the window, so in the order of time.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "0",
+    "initial": 1.0
+   },
+   "s": {
+    "rhs": "1",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "at": 1.0,
+   "gap": 1e-06
+  },
+  "events": [
+   {
+    "trigger": "s - at",
+    "roots": [
+     {
+      "expr": "s - at",
+      "kind": "state"
+     }
+    ],
+    "condition": "(s - at) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "execution",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "x": "2 * x"
+    }
+   },
+   {
+    "trigger": "s - (at + gap)",
+    "roots": [
+     {
+      "expr": "s - (at + gap)",
+      "kind": "state"
+     }
+    ],
+    "condition": "(s - (at + gap)) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "execution",
+    "priority": "2",
+    "delay": null,
+    "assign": {
+     "x": "x + 1"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      0.5,
+      1.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.5,
+    "x": {
+     "x": 1.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 3.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 3.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

@@ -1,0 +1,136 @@
+{
+ "name": "event_queue_guard",
+ "description": "The condition has a guard its trigger doesn't have: an execution at the same exact time stop that turns the guard false drops the queued event.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "0",
+    "initial": 4.5
+   },
+   "a": {
+    "rhs": "0",
+    "initial": 0.0
+   },
+   "b": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {},
+  "events": [
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "time >= 1 and x > 4",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "a": "1"
+    }
+   },
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": false,
+    "values_at": "trigger",
+    "priority": "1",
+    "delay": null,
+    "assign": {
+     "b": "1"
+    }
+   },
+   {
+    "trigger": "time - 1",
+    "roots": [
+     {
+      "expr": "time - 1",
+      "kind": "time"
+     }
+    ],
+    "condition": "(time - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": "2",
+    "delay": null,
+    "assign": {
+     "x": "0"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 0.0,
+     "a": 0.0,
+     "b": 1.0
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}

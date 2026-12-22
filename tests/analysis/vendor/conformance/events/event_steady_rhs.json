@@ -1,0 +1,121 @@
+{
+ "name": "event_steady_rhs",
+ "description": "An event on the way to the steady state changes a parameter; the time course after it, on the unmoved clock, keeps it.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "a - k * x",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "a": 2.0,
+   "k": 1.0
+  },
+  "events": [
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": true,
+    "initial": false,
+    "persistent": true,
+    "values_at": "trigger",
+    "priority": null,
+    "delay": null,
+    "assign": {
+     "a": "6"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": true,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "steady",
+     "criterion": "rhs",
+     "rel_norm": false,
+     "sens": "ift",
+     "rows": 1,
+     "tol": 1e-08,
+     "t_max": 100.0
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.0,
+     "grid": [
+      1.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 0.0,
+    "x": {
+     "x": 6.0
+    },
+    "p": {
+     "a": 6.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 6.0
+    },
+    "p": {
+     "a": 6.0
+    }
+   }
+  ],
+  "checkpoints": [
+   {
+    "node": 0,
+    "x": {
+     "x": 6.0
+    },
+    "p": {
+     "a": 2.0
+    }
+   }
+  ]
+ }
+}

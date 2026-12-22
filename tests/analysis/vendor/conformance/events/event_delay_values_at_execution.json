@@ -1,0 +1,135 @@
+{
+ "name": "event_delay_values_at_execution",
+ "description": "A delayed execution whose value is the state at the trigger / at the execution; it stays pending over the end of the step it was triggered in.",
+ "definition": {
+  "variables": {
+   "x": {
+    "rhs": "1",
+    "initial": 0.0
+   },
+   "y": {
+    "rhs": "0",
+    "initial": 0.0
+   }
+  },
+  "parameters": {
+   "d": 0.5
+  },
+  "events": [
+   {
+    "trigger": "x - 1",
+    "roots": [
+     {
+      "expr": "x - 1",
+      "kind": "state"
+     }
+    ],
+    "condition": "(x - 1) > 0",
+    "direction": "rising",
+    "once": false,
+    "initial": false,
+    "persistent": true,
+    "values_at": "execution",
+    "priority": null,
+    "delay": "d * x",
+    "assign": {
+     "y": "x"
+    }
+   }
+  ]
+ },
+ "solvers": [
+  0,
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "solver_rtol": 1e-10,
+ "solver_atol": 1e-12,
+ "rtol": 1e-06,
+ "atol": 1e-08,
+ "nodes": [
+  {
+   "parent": -1,
+   "record": true,
+   "checkpoint": false,
+   "ops": [
+    {
+     "op": "restart"
+    },
+    {
+     "op": "integrate",
+     "t_end": 1.2,
+     "grid": [
+      1.0,
+      1.2
+     ]
+    },
+    {
+     "op": "integrate",
+     "t_end": 2.0,
+     "grid": [
+      1.4,
+      1.5,
+      2.0
+     ]
+    },
+    {
+     "op": "emit",
+     "shift": null
+    }
+   ]
+  }
+ ],
+ "expected": {
+  "status": [
+   "ok"
+  ],
+  "codes": {},
+  "rows": [
+   {
+    "node": 0,
+    "t": 1.0,
+    "x": {
+     "x": 1.0,
+     "y": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.2,
+    "x": {
+     "x": 1.2,
+     "y": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.4,
+    "x": {
+     "x": 1.4,
+     "y": 0.0
+    }
+   },
+   {
+    "node": 0,
+    "t": 1.5,
+    "x": {
+     "x": 1.5,
+     "y": 1.5
+    }
+   },
+   {
+    "node": 0,
+    "t": 2.0,
+    "x": {
+     "x": 2.0,
+     "y": 1.5
+    }
+   }
+  ],
+  "checkpoints": []
+ }
+}
