@@ -26,6 +26,8 @@ import sys
 from pathlib import Path
 from typing import Any, Self
 
+from op_tree_event_vectors import event_vectors
+
 ALL_SOLVERS = [
     0,
     1,
@@ -3278,9 +3280,15 @@ def main() -> None:
         (out / "scenario_lowering" / f"{v['name']}.json").write_text(
             json.dumps(v, indent=1) + "\n"
         )
+    (out / "events").mkdir(exist_ok=True)
+    events = event_vectors()
+    for v in events:
+        (out / "events" / f"{v['name']}.json").write_text(
+            json.dumps(v, indent=1) + "\n"
+        )
     print(  # noqa: T201
         f"wrote {len(VECTORS)} + {len(LOWERING)} + {len(ADJOINTS)} + {len(FITS)}"
-        f" + {len(SCENARIO_LOWERING)} vectors to {out}"
+        f" + {len(SCENARIO_LOWERING)} + {len(events)} vectors to {out}"
     )
 
 
