@@ -42,6 +42,11 @@ class Candidate(Setting):
         Maximum replicates per sample
     min_spacing
         Minimum distance between selected sampling times
+    min_samples
+        Minimum number of distinct samples (time, observable) per run that
+        sample selection (`select_samples=True`) keeps; replicates don't
+        count. Each run of a repeated experiment keeps at least this many.
+        Must be reachable with `min_spacing`
     y0, protocol, parameters, local, noise, scenario
         As in `fit.Condition`. Values of `y0` / `parameters` and protocol
         cells may be a scalar `design.Free` (`design.optimise`)
@@ -68,6 +73,7 @@ class Candidate(Setting):
     sample_cost: float = 0.0
     replicates: int = 1
     min_spacing: float | None = None
+    min_samples: int = 1
     # Free times: the template's start times, keying the common random numbers
     # of the stochastic criteria by time index (set by `design._continuous`)
     _crn_times: tuple[float, ...] | None = field(default=None, repr=False)
@@ -142,6 +148,7 @@ class Candidate(Setting):
         ):
             msg = f"min_spacing of candidate {self.name!r} must be finite and non-negative"
             raise ValueError(msg)
+        self._check_min_samples(times, n_times)
         # Free times: the time checks of the scenario run on the fixed candidate
         if self.scenario is not None and times is not None:
             _check_scenario(
@@ -152,6 +159,32 @@ class Candidate(Setting):
                 times=times,
                 owner="candidate",
             )
+
+    def _check_min_samples(self, times: Array | None, n_times: int) -> None:
+        """Raise unless `min_samples` is an integer that the samples can reach."""
+        if (
+            isinstance(self.min_samples, bool)
+            or int(self.min_samples) != self.min_samples
+        ):
+            msg = f"min_samples of candidate {self.name!r} must be an integer"
+            raise TypeError(msg)
+        if self.min_samples < 1:
+            msg = f"min_samples of candidate {self.name!r} must be at least 1"
+            raise ValueError(msg)
+        # Fixed times: most times pairwise >= min_spacing apart (greedy from
+        # the first time is optimal on a line); Free times keep their size
+        if times is not None and len(times) and self.min_spacing:
+            n_times, last = 1, times[0]
+            for t in times[1:]:
+                if t - last >= self.min_spacing:
+                    n_times, last = n_times + 1, t
+        n_max = max(n_times, 1) * len(self.observables)
+        if self.min_samples > n_max:
+            msg = (
+                f"min_samples {self.min_samples} of candidate {self.name!r} exceeds "
+                f"its {n_max} samples (times at least min_spacing apart x observables)"
+            )
+            raise ValueError(msg)
 
     def to_condition(self, data: pd.Series | pd.DataFrame) -> Condition:
         """The measured candidate as a `fit.Condition` (update step of the loop).

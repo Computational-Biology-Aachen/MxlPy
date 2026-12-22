@@ -183,7 +183,8 @@ def batch(
     select_samples
         Choose the time points / observables within a candidate: from every
         sample once, drop samples while that raises gain per cost (or the
-        candidate exceeds the budget), keeping `min_spacing`, then add
+        candidate exceeds the budget), keeping `min_spacing` and at least
+        `Candidate.min_samples` distinct samples per run, then add
         replicates while that raises gain per cost. False measures every
         sample of a candidate once
     exchange
@@ -696,7 +697,9 @@ def _select_samples(
     while that raises gain per cost (`ratio=False`: never, unless over the
     budget) or the run exceeds the remaining budget; then add replicates (up
     to `replicates` per sample) while that raises gain per cost (gain) and the
-    budget allows. None if no sample fits into the budget. `current` holds
+    budget allows. Never drops below `min_samples` distinct samples (or all
+    that `min_spacing` leaves, with a warning). None if no sample fits into
+    the budget. `current` holds
     the scheduled experiments (zero cost) and the runs chosen so far.
     """
     remaining = math.inf if budget is None else budget - current.cost
@@ -732,14 +735,23 @@ def _select_samples(
             _, drop = max(options, key=lambda o: (_nan_low(o[0]), -o[1]))
             w[drop] = 0.0
 
+    floor = candidate.min_samples
+    if (left := int(np.count_nonzero(w))) < floor:
+        warnings.warn(
+            f"min_spacing leaves {left} samples of candidate {candidate.name!r}, "
+            f"fewer than its min_samples {floor}: keeping all {left}",
+            stacklevel=2,
+        )
     a, _, key = evaluate(w)
     while True:
         over = not _fits(a.cost, remaining)
         best: tuple[_Key, Allocation, np.ndarray] | None = None
+        at_floor = np.count_nonzero(w) <= floor
         for r, c in zip(*np.nonzero(w), strict=True):
             trial = w.copy()
             trial[r, c] -= 1.0
-            if not trial.any():
+            # Never below min_samples distinct samples (nor none at all)
+            if at_floor and trial[r, c] == 0:
                 continue
             ta, _, tk = evaluate(trial)
             if best is None or tk > best[0]:

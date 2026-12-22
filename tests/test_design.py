@@ -113,6 +113,24 @@ def test_candidate_validation() -> None:
         design.Candidate(name="a", observables=["x"], replicates=0)
     with pytest.raises(ValueError, match="setup_cost"):
         design.Candidate(name="a", observables=["x"], setup_cost=-1.0)
+    with pytest.raises(ValueError, match="at least 1"):
+        design.Candidate(name="a", observables=["x"], min_samples=0)
+    with pytest.raises(TypeError, match="min_samples"):
+        design.Candidate(name="a", observables=["x"], min_samples=True)
+    with pytest.raises(TypeError, match="min_samples"):
+        design.Candidate(name="a", observables=["x"], min_samples=1.5)
+    with pytest.raises(ValueError, match="exceeds its 2 samples"):
+        design.Candidate(name="a", observables=["x", "y"], min_samples=3)
+    # Three times, but only two at least min_spacing apart
+    with pytest.raises(ValueError, match="exceeds its 2 samples"):
+        design.Candidate(
+            name="a",
+            observables=["x"],
+            times=[0.0, 0.5, 1.0],
+            min_spacing=0.6,
+            min_samples=3,
+        )
+    design.Candidate(name="a", observables=["x"], times=[0.0, 0.5, 1.0], min_samples=3)
     with pytest.raises(ValueError, match="needs times"):
         design.Candidate(
             name="a", observables=["x"], protocol=pd.DataFrame({"k": [1.0]})
@@ -537,6 +555,60 @@ def test_sample_selection_spacing_replicates_and_free_samples() -> None:
     assert picked.to_numpy().sum() == 1
     t_best = float(picked.index.to_numpy()[picked["x"].to_numpy() > 0][0])
     assert t_best == pytest.approx(T[np.argmin(np.abs(T - 1 / K))])
+
+
+def test_min_samples_stops_trimming() -> None:
+    # One parameter and costly samples: trimming alone keeps one sample
+    c = design.Candidate(
+        name="b",
+        observables=["x"],
+        times=T,
+        sample_cost=1.0,
+        setup_cost=0.1,
+        replicates=3,
+        min_samples=4,
+    )
+    d = design.next_experiment(
+        _decay(), {"k": K}, [c], criterion=design.DOptimal(), noise=SIGMA
+    )
+    picked = d.allocation.samples["b"].to_numpy()
+    assert np.count_nonzero(picked) == 4
+    # Over the budget at the floor: the candidate doesn't fit
+    with pytest.raises(ValueError, match="fits into the budget"):
+        _quiet(
+            design.next_experiment,
+            _decay(),
+            {"k": K},
+            [c],
+            criterion=design.DOptimal(),
+            noise=SIGMA,
+            budget=3.5,
+        )
+
+
+def test_min_samples_short_after_spacing_warns() -> None:
+    # Reachable at construction (0, 1, 2), but the information-greedy spacing
+    # pass keeps fewer times: then every remaining sample is kept
+    c = design.Candidate(
+        name="a",
+        observables=["x"],
+        times=[0.0, 0.6, 1.0, 1.6, 2.0],
+        sample_cost=1.0,
+        setup_cost=0.1,
+        min_spacing=1.0,
+        min_samples=3,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        d = design.next_experiment(
+            _decay(), {"k": K}, [c], criterion=design.DOptimal(), noise=SIGMA
+        )
+    picked = d.allocation.samples["a"]
+    chosen = picked.index.to_numpy()[picked["x"].to_numpy() > 0]
+    assert (np.diff(chosen) >= 1.0 - 1e-12).all()
+    # Closest pairs drop 0.6, then 2.0, then 1.0 (t = 0 carries no information)
+    np.testing.assert_allclose(chosen, [0.0, 1.6])
+    assert any("min_samples" in str(w.message) for w in caught)
 
 
 def test_non_monotone_criterion_still_picks_one() -> None:

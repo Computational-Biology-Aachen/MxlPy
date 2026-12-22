@@ -27,8 +27,11 @@ review.
 - **Samples within a candidate (`select_samples=True`): backward elimination, then replicates.** Start from every
   (time, observable) sample once. Resolve `min_spacing` first: while two selected times are closer than it, drop the
   less informative time of the closest pair (all its observables). Then drop single samples while that raises gain
-  per cost, or while the candidate exceeds the remaining budget. Then add replicates (up to `replicates` per sample)
-  while that raises gain per cost and the budget allows. `sample_cost` is per (time, observable) sample, as the
+  per cost, or while the candidate exceeds the remaining budget, never below `Candidate.min_samples` distinct samples
+  (default 1; replicates don't count; per run, so a repeated experiment keeps it in each run; over the budget at that
+  floor the candidate doesn't fit; `__post_init__` raises if `min_spacing` makes it unreachable, and if the
+  information-greedy spacing pass still leaves fewer, a warning keeps all that remain). Then add replicates (up to
+  `replicates` per sample) while that raises gain per cost and the budget allows. `sample_cost` is per (time, observable) sample, as the
   `Candidate` docstring says. Replaces the spec's relaxed weights + rounding, which need criterion gradients that the
   general `DesignCriterion` protocol doesn't have.
 - **Ranking key: gain per cost.** Gain = score(current + added) − score(current). A zero-cost option with positive

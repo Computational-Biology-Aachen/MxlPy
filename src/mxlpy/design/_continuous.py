@@ -493,7 +493,14 @@ def _time_gradient(
         shifts["++"] = times + 2 * h
     try:
         shifted = {
-            k: replace(candidate, name=f"{cname}\0{k}", times=t, _crn_times=None)
+            # Shifted copies only differentiate: no floor of the selection
+            k: replace(
+                candidate,
+                name=f"{cname}\0{k}",
+                times=t,
+                min_samples=1,
+                _crn_times=None,
+            )
             for k, t in shifts.items()
         }
     except ValueError:
