@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from mxlpy.design._candidate import Candidate
     from mxlpy.design._criteria import DesignCriterion
     from mxlpy.design._discrimination import DiscriminationCriterion
+    from mxlpy.design._misspecification import CorrectionDetection
     from mxlpy.distributions import Prior
     from mxlpy.fit._gradient import Transform
     from mxlpy.fit.losses import NoiseLike
@@ -239,16 +240,9 @@ def batch(
     unfiltered = pool
     used_ridge = ridge
     # Rival models have different parameters: no shared ridge for them
-    if (
-        "jacobian" in requires
-        and ridge == 0
-        and len(info.models) == 1
-        and (
-            _needs_ridge(criterion)
-            or (prefilter is not None and _needs_ridge(prefilter[0]))
-        )
-    ):
-        used_ridge = _vague_ridge(info, base, pool)
+    if "jacobian" in requires and ridge == 0 and len(info.models) == 1:
+        criteria = [criterion] if prefilter is None else [criterion, prefilter[0]]
+        used_ridge = _automatic_ridge(info, base, pool, criteria)
     if prefilter is not None:
         # Same information, prior and scheduled experiments as the main pass
         pool = _apply_prefilter(info, pool, prefilter, base=base)
@@ -493,12 +487,81 @@ def _needs_ridge(criterion: DesignCriterion) -> bool:
     """Whether a criterion needs non-singular prior (+ scheduled) information.
 
     `CorrectionDetection` doesn't: detect profiles flat nuisance names,
-    learn adds its weight prior (a vague ridge would change both).
+    learn adds its weight prior (a vague ridge would change both);
+    learn_output needs it for its nuisance names only (`_nuisance_ridge`).
     """
     from mxlpy.design._misspecification import CorrectionDetection  # noqa: PLC0415
 
     inner = criterion.criterion if isinstance(criterion, Expected) else criterion
     return not isinstance(inner, CorrectionDetection)
+
+
+def _automatic_ridge(
+    info: CandidateInformation,
+    base: Allocation,
+    pool: Sequence[Candidate],
+    criteria: Sequence[DesignCriterion],
+) -> float:
+    """Add the vague ridges the criteria need to the prior information, return τ (0: none)."""
+    from mxlpy.design._misspecification import CorrectionDetection  # noqa: PLC0415
+
+    used = 0.0
+    if any(_needs_ridge(c) for c in criteria):
+        used = _vague_ridge(info, base, pool)
+    for c in criteria:
+        inner = c.criterion if isinstance(c, Expected) else c
+        if isinstance(inner, CorrectionDetection) and inner.mode == "learn_output":
+            used = max(used, _nuisance_ridge(info, base, pool, inner))
+    return used
+
+
+def _nuisance_ridge(
+    info: CandidateInformation,
+    base: Allocation,
+    pool: Sequence[Candidate],
+    criterion: CorrectionDetection,
+) -> float:
+    """Vague ridge on the nuisance names of a `learn_output` criterion, return τ (0: none).
+
+    Needed if the prior information with the criterion's weight prior doesn't
+    bound them (without the scheduled experiments: the criterion reports the
+    gain over the prior). The weights have their own prior and get none.
+    """
+    if criterion._bounded(info):  # noqa: SLF001
+        return 0.0
+    nuisance = [k for k in info.wrt if k not in set(criterion.weights)]
+    rows = [info.wrt.index(k) for k in nuisance]
+    model = info.models[0]
+    weights = info.sample_weights[model].to_numpy(dtype=float)
+    samples = [int(i) for i in np.flatnonzero(weights > 0)]
+    total = base.add(Allocation.whole(pool))
+    prior = 0.0 if info.prior is None else info.prior.to_numpy()
+    largest = np.array(
+        [
+            np.linalg.eigvalsh(
+                (info._fisher(total, i, model) + prior)[np.ix_(rows, rows)]  # noqa: SLF001
+            )[-1]
+            for i in samples
+        ]
+    )
+    typical = _weighted_median(largest, weights[samples])
+    if not typical > 0:
+        msg = f"No candidate carries information about {nuisance}; pass ridge="
+        raise ValueError(msg)
+    tau = _VAGUE * typical
+    ridge = pd.DataFrame(
+        np.diag([tau if k in nuisance else 0.0 for k in info.wrt]),
+        index=info.wrt,
+        columns=info.wrt,
+    )
+    info.prior = ridge if info.prior is None else info.prior + ridge
+    warnings.warn(
+        f"The prior information doesn't bound {nuisance}: added a vague ridge "
+        f"{tau:.3g} on them so the output of the correction has a finite prior "
+        "variance; pass prior_information= or ridge= to set it",
+        skip_file_prefixes=(_PACKAGE,),
+    )
+    return tau
 
 
 def _discrimination() -> type[DiscriminationCriterion]:

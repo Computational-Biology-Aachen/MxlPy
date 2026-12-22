@@ -319,6 +319,353 @@ def test_learn_without_nuisance_is_bayesian_d() -> None:
 
 
 ###############################################################################
+# learn_output
+###############################################################################
+
+
+def _network(**kwargs: Any) -> KineticModelBuilder:
+    """A correction of dx/dt by a network whose weights are all non-zero."""
+    values = {
+        "aug_b0_0": 0.3,
+        "aug_w0_0_0": -0.8,
+        "aug_b0_1": -0.6,
+        "aug_w0_1_0": 1.1,
+        "aug_b1_0": -0.05,
+        "aug_w1_0_0": 0.1,
+        "aug_w1_0_1": -0.08,
+    }
+    return _with_block(_decay(), values, **kwargs)
+
+
+def _region(x0: float = 1.5, **kwargs: Any) -> design.Candidate:
+    return design.Candidate(
+        name="region", observables=["x"], times=T[::3], y0={"x": x0}, **kwargs
+    )
+
+
+def _output(model: KineticModelBuilder, x0: float) -> np.ndarray:
+    res = (
+        Simulator(model)
+        .update_variables({"x": x0})
+        .simulate_time_course(T[::3])
+        .get_result()
+        .unwrap_or_err()
+    )
+    return res.get_args(include_terms=True)["aug_x"].loc[T[::3]].to_numpy()
+
+
+def _with_nuisance_prior(
+    model: KineticModelBuilder, tau: float = 4.0
+) -> design.CandidateInformation:
+    info = _info(model, ["k", *_weights(model)])
+    p = np.zeros((len(info.wrt), len(info.wrt)))
+    p[0, 0] = tau
+    info.prior = pd.DataFrame(p, info.wrt, info.wrt)
+    return info
+
+
+@pytest.mark.parametrize("mechanism", ["additive", "relative"])
+def test_learn_output_is_the_output_variance_ratio(
+    mechanism: Literal["additive", "relative"],
+) -> None:
+    model = _network(mechanism=mechanism)
+    weights = _weights(model)
+    info = _with_nuisance_prior(model)
+    region = _region()
+    scale = 0.5
+    # Central differences of the term, k in log10 units
+    pars = model.get_addressable_values()
+    columns = []
+    for name in info.wrt:
+        h = 1e-3
+        sides = []
+        for sign in (1, -1):
+            moved = pars[name] * 10 ** (sign * h) if name == "k" else None
+            value = pars[name] + sign * h if moved is None else moved
+            changed = _network(mechanism=mechanism).update_addressable({name: value})
+            sides.append(_output(changed, 1.5))
+        columns.append((sides[0] - sides[1]) / (2 * h))
+    c = np.stack(columns, axis=1)
+    p = cast(pd.DataFrame, info.prior).to_numpy() + np.diag(
+        [0.0] + [1 / scale**2] * len(weights)
+    )
+    whole = Allocation.whole(info.candidates)
+    f = info.fisher(whole).to_numpy()
+
+    def variance(m: np.ndarray) -> float:
+        return float(np.mean(np.diag(c @ np.linalg.inv(m) @ c.T)))
+
+    value = design.CorrectionDetection(
+        weights=weights, mode="learn_output", region=[region], weight_prior_scale=scale
+    ).score(info, whole)
+    assert value > 0
+    assert value == pytest.approx(
+        0.5 * math.log(variance(p) / variance(p + f)), rel=1e-3
+    )
+
+
+def test_learn_output_agrees_with_v_optimality_of_the_term() -> None:
+    model = _network()
+    info = _with_nuisance_prior(model)
+    whole = Allocation.whole(info.candidates)
+    # Two region experiments are pooled; their min_samples doesn't matter
+    criterion = design.CorrectionDetection(
+        weights=_weights(model),
+        mode="learn_output",
+        region=[_region(min_samples=4), _region(0.6)],
+    )
+    value = criterion.score(info, whole)
+    prior = cast(pd.DataFrame, info.prior).copy()
+    for w in _weights(model):
+        prior.loc[w, w] += 1 / 0.1**2
+    info.prior = prior
+    a = design.AOptimal(
+        target=[
+            identify.Prediction("aug_x", float(t), y0={"x": x0})
+            for x0 in (1.5, 0.6)
+            for t in T[::3]
+        ]
+    )
+    nothing = Allocation(samples={}, cost=0.0)
+    direct = 0.5 * math.log(a.score(info, nothing) / a.score(info, whole))
+    assert value == pytest.approx(direct, rel=1e-5)
+
+
+def test_learn_output_grows_with_the_data() -> None:
+    model = _network()
+    info = _with_nuisance_prior(model)
+    whole = Allocation.whole(info.candidates)
+    criterion = design.CorrectionDetection(
+        weights=_weights(model), mode="learn_output", region=[_region()]
+    )
+    late = Allocation(samples={"late": whole.samples["late"]}, cost=0.0)
+    double = Allocation(samples={k: 2 * v for k, v in whole.samples.items()}, cost=0.0)
+    nothing = criterion.score(info, Allocation(samples={}, cost=0.0))
+    assert nothing == pytest.approx(0.0, abs=1e-12)
+    assert (
+        0
+        < criterion.score(info, late)
+        < criterion.score(info, whole)
+        < criterion.score(info, double)
+    )
+
+
+def test_learn_output_averages_the_targets() -> None:
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"k": K, "off": 0.0})
+        .add_variables({"x": 2.0, "y": 2.0})
+        .add_reaction(
+            "vx", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1}
+        )
+        .add_reaction(
+            "vy", fns.mass_action_1s, args=["y", "k"], stoichiometry={"y": -1}
+        )
+    )
+    # cz corrects y too, but is switched off: its output is known
+    for name, x, scale in (("cx", "x", None), ("cy", "y", None), ("cz", "y", "off")):
+        model = model.add_hidden_states(
+            name,
+            n_hidden=0,
+            targets=[x],
+            inputs=[x],
+            mechanism="additive",
+            layers=(2,),
+            scale=scale,
+            seed=2,
+        )
+    weights = model.get_weight_names()
+    pars = model.get_addressable_values()
+    candidates = [design.Candidate(name="x", observables=["x"], times=T)]
+    info = design.information(
+        model, {w: pars[w] for w in weights}, candidates, wrt=weights, noise=SIGMA
+    )
+    whole = Allocation.whole(candidates)
+
+    def score(*blocks: str) -> float:
+        chosen = [w for w in weights if w.split("_")[0] in blocks]
+        # The other weights are nuisance names: the same prior for all of them
+        info.prior = pd.DataFrame(
+            np.diag([0.0 if w in chosen else 100.0 for w in weights]), weights, weights
+        )
+        return design.CorrectionDetection(
+            weights=chosen, mode="learn_output", region=[_region()]
+        ).score(info, whole)
+
+    only_x = score("cx")
+    assert only_x > 0.1
+    # x carries no information about the correction of y
+    assert score("cy") == pytest.approx(0.0, abs=1e-6)
+    assert score("cx", "cy") == pytest.approx(only_x / 2, rel=1e-6)
+    assert score("cx", "cy", "cz") == pytest.approx(only_x / 3, rel=1e-6)
+    with pytest.raises(ValueError, match="nothing to learn"):
+        score("cz")
+
+
+def test_learn_output_ranks_by_the_region() -> None:
+    model = _network()
+    weights = _weights(model)
+    pars = model.get_addressable_values()
+    candidates = [
+        design.Candidate(name=f"x0={x0}", observables=["x"], times=T, y0={"x": x0})
+        for x0 in (0.3, 4.0)
+    ]
+    info = design.information(
+        model, {w: pars[w] for w in weights}, candidates, wrt=weights, noise=SIGMA
+    )
+
+    def best(x0: float) -> str:
+        criterion = design.CorrectionDetection(
+            weights=weights, mode="learn_output", region=[_region(x0)]
+        )
+        return max(
+            candidates, key=lambda c: criterion.score(info, Allocation.whole([c]))
+        ).name
+
+    assert best(0.3) == "x0=0.3"
+    assert best(4.0) == "x0=4.0"
+
+
+def test_optimise_simulates_the_region_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mxlpy.design import _misspecification  # noqa: PLC0415
+
+    calls = []
+    original = _misspecification._jacobian_rows  # pyright: ignore[reportPrivateImportUsage]
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(_misspecification, "_jacobian_rows", counted)
+    model = _network()
+    weights = _weights(model)
+    pars = model.get_addressable_values()
+    template = design.Candidate(
+        name="free", observables=["x"], times=T, y0={"x": design.Free(1.0, (0.3, 4.0))}
+    )
+    best = design.optimise(
+        model,
+        {w: pars[w] for w in weights},
+        template,
+        criterion=design.CorrectionDetection(
+            weights=weights, mode="learn_output", region=[_region(4.0)]
+        ),
+        wrt=weights,
+        noise=SIGMA,
+        n_starts=2,
+        n_steps=5,
+    )
+    assert len(calls) == 1
+    assert cast(Any, best.best.y0)["x"] > 1.0
+
+
+def test_learn_output_of_a_hidden_state_block() -> None:
+    model = _decay().add_hidden_states(
+        "aug", n_hidden=1, targets=["x"], mechanism="relative", layers=(2,), seed=3
+    )
+    model.update_addressable(dict.fromkeys(model.get_weight_names(), 0.4))
+    weights = _weights(model)
+    criterion = design.CorrectionDetection(
+        weights=weights, mode="learn_output", region=[_region()]
+    )
+    info = _with_nuisance_prior(model)
+    assert criterion.score(info, Allocation.whole(info.candidates)) > 0
+    # Over weight samples through Expected: the mean of the local scores
+    values = pd.Series(model.get_addressable_values())[["k", *weights]]
+    samples = pd.DataFrame([values, values * 1.1])
+    several = design.information(
+        model, samples, _candidates(), wrt=["k", *weights], noise=SIGMA
+    )
+    several.prior = info.prior
+    whole = Allocation.whole(several.candidates)
+    single = []
+    for _, row in samples.iterrows():
+        one = design.information(
+            model, row.to_dict(), _candidates(), wrt=["k", *weights], noise=SIGMA
+        )
+        one.prior = info.prior
+        single.append(criterion.score(one, whole))
+    assert single[0] != pytest.approx(single[1], rel=1e-3)
+    assert design.Expected(criterion=criterion).score(several, whole) == pytest.approx(
+        np.mean(single), rel=1e-6
+    )
+
+
+def _next(model: KineticModelBuilder, wrt: list[str], **kwargs: Any) -> design.Design:
+    pars = model.get_addressable_values()
+    return design.next_experiment(
+        model,
+        {k: pars[k] for k in wrt},
+        kwargs.pop("candidates", _candidates()),
+        criterion=design.CorrectionDetection(
+            weights=_weights(model), mode="learn_output", region=[_region()]
+        ),
+        wrt=wrt,
+        noise=SIGMA,
+        select_samples=False,
+        **kwargs,
+    )
+
+
+def test_learn_output_ridge_bounds_only_the_nuisance() -> None:
+    model = _network()
+    weights = _weights(model)
+    wrt = ["k", *weights]
+    with pytest.warns(UserWarning, match=r"doesn't bound \['k'\]"):
+        ridged = _next(model, wrt)
+    assert ridged.ridge > 0
+    scores = cast(pd.Series, ridged.table["score"]).to_numpy(dtype=float)
+    assert np.isfinite(scores).all()
+    assert (scores > 0).all()
+    # Scheduled data that identify k don't replace its prior
+    early, late = _candidates()
+    with pytest.warns(UserWarning, match=r"doesn't bound \['k'\]"):
+        _next(model, wrt, candidates=[late], scheduled=[early])
+    with warnings.catch_warnings():
+        # The weight prior is enough for the weights, prior information for k
+        warnings.simplefilter("error", UserWarning)
+        assert _next(model, weights).ridge == 0
+        known = pd.DataFrame([[4.0]], ["k"], ["k"])
+        given = _next(model, wrt, prior_information=known)
+    assert given.ridge == 0
+
+
+def test_learn_output_validation() -> None:
+    model = _network()
+    weights = _weights(model)
+    region = [_region()]
+
+    def criterion(region: Any, mode: Any = "learn_output") -> Any:
+        return design.CorrectionDetection(weights=weights, mode=mode, region=region)
+
+    for missing in (None, []):
+        with pytest.raises(ValueError, match="needs region="):
+            criterion(missing)
+    with pytest.raises(TypeError, match="not one candidate"):
+        criterion(region[0])
+    with pytest.raises(ValueError, match="only used by mode='learn_output'"):
+        criterion(region, "learn")
+    free = design.Candidate(
+        name="free", observables=["x"], times=T, y0={"x": design.Free(1.0, (1.0, 2.0))}
+    )
+    with pytest.raises(ValueError, match="Free design variables"):
+        criterion([free])
+    # A flat nuisance name gives the output no finite prior variance
+    info = _info(model, ["k", *weights])
+    whole = Allocation.whole(info.candidates)
+    with pytest.raises(ValueError, match="no finite prior variance"):
+        criterion(region).score(info, whole)
+    with pytest.raises(ValueError, match="region experiment 'region' can't be"):
+        criterion([_region(math.nan)]).score(_with_nuisance_prior(model), whole)
+    # scale = 0 switches the correction off: nothing to learn
+    off = _with_block(_decay().add_parameters({"s": 0.0}), {"aug_b1_0": 0.1}, scale="s")
+    with pytest.raises(ValueError, match="nothing to learn"):
+        design.CorrectionDetection(
+            weights=_weights(off), mode="learn_output", region=region
+        ).score(_info(off, _weights(off)), whole)
+
+
+###############################################################################
 # Units and validation
 ###############################################################################
 

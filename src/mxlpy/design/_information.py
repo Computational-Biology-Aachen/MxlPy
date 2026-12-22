@@ -249,6 +249,9 @@ class CandidateInformation:
     _references: dict[tuple[str, int, str, tuple[str, ...]], pd.DataFrame] = field(
         default_factory=dict, repr=False
     )
+    # Outputs of corrections in the region experiments of `CorrectionDetection`
+    # (`_misspecification._output_jacobians`), keyed by model, sample row, ...
+    _outputs: dict[Any, Any] = field(default_factory=dict, repr=False)
     _targets: dict[
         tuple[str, int, tuple[int, ...]], tuple[list[Prediction], pd.DataFrame]
     ] = field(default_factory=dict, repr=False)
@@ -404,6 +407,7 @@ class CandidateInformation:
             _jacobians=kept(self._jacobians),
             _raw=kept(self._raw),
             _references={k: v for k, v in self._references.items() if k[0] in keep},
+            _outputs={k: v for k, v in self._outputs.items() if k[0] in keep},
             _targets={},
             _cache={},
             _sample_rows={

@@ -1,7 +1,7 @@
 # Designs that detect or learn a correction (`design.CorrectionDetection`, #269)
 
 **Status:** Accepted (2026-12-07), MxlPy #269
-**Scope:** `design.CorrectionDetection` (`mode="detect"` / `"learn"`), `CandidateInformation._reference_predictions`,
+**Scope:** `design.CorrectionDetection` (`mode="detect"` / `"learn"` / `"learn_output"`), `CandidateInformation._reference_predictions`,
 linear units of network weights in `design.information`
 
 The API is the type-checked skeleton of the 2026-11-30 API grill. This records the behaviour, numerics and defaults
@@ -58,6 +58,36 @@ New field `weight_prior_scale = 0.1` (= `select._adequacy._WEIGHT_PRIOR_SCALE`).
 the data without the weight prior (added here once); the correction penalty's curvature is left out. Scheduled cells
 count once (in the allocation; `info.prior` excludes them).
 
+## learn_output: I-optimality of the correction's output (2026-12-22)
+
+D_s also rewards weight directions the data see but the output of interest hardly depends on, which matters for
+networks with many weights. (Exact gauge directions, e.g. permuted or rescaled units, are no such case: the data
+don't see them either, so the weight prior cancels in learn's difference.) `learn_output` scores the output:
+
+- **Output**: the block's terms `{block}_{target}` (contributions Δ to the targets) along the trajectories of the
+  `region` candidates at their times; the region's observables, noise and costs are ignored.
+- C_k = dΔ_k/d`wrt`: total derivatives (all of `wrt`, the design's units), V_k(F) = mean over the region's samples of
+  diag(C_k (F + P)⁻¹ C_kᵀ), P = `info.prior` + I / `weight_prior_scale`² on the weights.
+- score = mean over the targets of ½ log(V_k(0) / V_k(F)), nats: 0 without data, monotone in added cells, the
+  linear-Gaussian EIG about the output for one target and one region sample. The log ratio makes targets in different
+  units count equally; within a target, samples count by their variance (I-optimality), so the region's time grid
+  sets the weighting. `AOptimal(target=...)` with the weight prior in `prior_information` has the same V.
+- P must be positive definite, so the nuisance names need prior information or a ridge (else ValueError);
+  `batch` / `next_experiment` add a vague ridge on the nuisance names only, if the prior information (with the
+  weight prior, without the scheduled experiments) doesn't bound them; the weights have their own prior. `optimise`
+  does so only with `prior_information` given (its rule for every criterion). Solved by a Cholesky factor of the matrix scaled to
+  a unit diagonal.
+- The region's sensitivities are computed once per parameter sample (shared by all evaluations of `optimise`).
+- A target whose prior standard deviation in the region is below 1e-6 of its largest |Δ| gains 0 (it still counts in
+  the mean, so every sample of `Expected` averages the same targets); no other target → ValueError.
+- A region experiment that can't be simulated → ValueError naming it (not a property of the allocation).
+
+Rejected: weights-only variance C_w S_w⁻¹ C_wᵀ (needs no nuisance prior, but isn't the variance of Δ: with Δ = θ + w
+and data on Δ it never shrinks); a default region = the design's candidates (the score would depend on the pool, and
+move with `optimise`'s free variables); log det of the output covariance (singular for many samples); the network at
+fixed inputs (∂nn/∂w: hidden-state blocks have no static input → output map, and predictions need the coupled
+model). Limit of the last choice: at a steady state that pins the output, it is known although the network isn't.
+
 ## Units (BREAKING)
 
 Network weights, biases and readouts are never log-transformed in `design.information` nor in
@@ -67,7 +97,7 @@ transform mapping that sets one to `"log"` raises (`fit.abstract.check_linear_we
 through `without_weights`). Same convention as PEtab SciML / PEtab.jl's `PEtabMLParameter`. Changes existing designs
 and Fisher information matrices with weights in `wrt` / the parameters.
 
-**No vague ridge**: `batch` / `next_experiment` don't add their automatic ridge for `CorrectionDetection` (also inside
+**No vague ridge** for detect and learn: `batch` / `next_experiment` don't add their automatic ridge (also inside
 `Expected`): detect profiles flat nuisance names (a ridge would make λ non-linear in replicates) and learn adds its own
 weight prior. A prefilter criterion that needs the ridge still gets it (then it enters P_n as a weak prior).
 
@@ -85,7 +115,6 @@ Nothing new: `design.discriminate(proposals.rivals())` keeps the corrected rival
 
 ## Not done
 
-- I-optimal learn variant (covariance of the correction's output): weight-space D is gauge-dominated for ~50 weights.
 - `identify.prediction_band(method="integrated")` saturation bug: unrelated, later run.
 
 ## Devil's-advocate record

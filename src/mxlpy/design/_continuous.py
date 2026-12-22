@@ -342,9 +342,8 @@ def _with_prior(
     """
     from mxlpy.design._criteria import _prior_matrix  # noqa: PLC0415
     from mxlpy.design._select import (  # noqa: PLC0415
-        _needs_ridge,
+        _automatic_ridge,
         _nominal_values,
-        _vague_ridge,
     )
 
     starts = [_with_values(t, _start_values(t)) for t in templates]
@@ -361,13 +360,14 @@ def _with_prior(
         prior_information is not None
         and ridge == 0
         and "jacobian" in criterion.requires
-        and _needs_ridge(criterion)
     ):
         info.prefetch(frozenset({"jacobian"}))
         if not (pool := [c for c in starts if c.name not in info.failed]):
             msg = f"No start design could be evaluated: {info.failed}"
             raise ValueError(msg)
-        used = _vague_ridge(info, Allocation(samples={}, cost=0.0), pool)
+        used = _automatic_ridge(
+            info, Allocation(samples={}, cost=0.0), pool, [criterion]
+        )
     return replace(evaluation, prior=info.prior), used
 
 
@@ -808,6 +808,9 @@ class _Evaluation:
     # Prior information (+ ridge) of every evaluation: one object, so caches
     # keyed by its identity stay valid
     prior: pd.DataFrame | None = field(default=None, compare=False)
+    # Correction outputs in the region of `CorrectionDetection`: they don't
+    # depend on the free design variables, so all evaluations share them
+    outputs: dict[Any, Any] = field(default_factory=dict, compare=False, repr=False)
 
     def information(
         self,
@@ -825,6 +828,7 @@ class _Evaluation:
             transform=self.transform,
         )
         info.prior = self.prior
+        info._outputs = self.outputs  # noqa: SLF001
         return info
 
 
