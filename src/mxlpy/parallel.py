@@ -214,6 +214,7 @@ _ACTIVE_TOKEN: ContextVar[CancelToken | None] = ContextVar(
     "mxlpy_cancel_token", default=None
 )
 _ACTIVE_POOL: ContextVar[Pool | None] = ContextVar("mxlpy_pool", default=None)
+_SERIAL: ContextVar[bool] = ContextVar("mxlpy_serial", default=False)
 # Guards the tokens' `_flags`. Reentrant, as a signal handler may call `cancel`.
 _FLAG_LOCK = threading.RLock()
 
@@ -453,6 +454,19 @@ def _pool_scope(
     if not parallel:
         return contextlib.nullcontext()
     return _reusing(max_workers)
+
+
+@contextlib.contextmanager
+def _serially() -> Iterator[None]:
+    """Run every `parallelise` of the block in this process.
+
+    For callers with `parallel=False` of functions without that option.
+    """
+    token = _SERIAL.set(True)
+    try:
+        yield
+    finally:
+        _SERIAL.reset(token)
 
 
 @contextlib.contextmanager
@@ -802,7 +816,7 @@ def parallelise[K: Hashable, Tin, Tout](
 
     pool = _ACTIVE_POOL.get()
     results: list[tuple[K, Tout]]
-    if parallel:
+    if parallel and not _SERIAL.get():
         with tqdm(total=len(inputs), disable=disable_tqdm, desc=tqdm_desc) as pbar:
             results = _run_all(
                 lambda ex: [ex.submit(worker, inp) for inp in inputs],
@@ -868,7 +882,7 @@ def parallelise_keyless[Tin, Tout](
     """
     pool = _ACTIVE_POOL.get()
     results: list[Tout]
-    if parallel:
+    if parallel and not _SERIAL.get():
         with tqdm(total=len(inputs), disable=disable_tqdm, desc=tqdm_desc) as pbar:
             results = _run_all(
                 lambda ex: [ex.submit(fn, inp) for inp in inputs],

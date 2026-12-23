@@ -13,14 +13,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from mxlpy import KineticModelBuilder, Simulator, fit, fns, lab
+from mxlpy import KineticModelBuilder, Simulator, design, fit, fns, lab
 from mxlpy.fit import diagnostics
 from mxlpy.identify import ProfileLikelihood2D
 from mxlpy.lab import report as report_module
 from mxlpy.lab import views
 from mxlpy.lab._core import STEPS, StepResult, goodness_of_fit
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
-from mxlpy.lab.steps import identifiability
+from mxlpy.lab.steps import experiment, identifiability
 from mxlpy.lab.steps.uncertainty import _predictive
 from mxlpy.lab.store import RunLockedError, RunStore, to_json
 
@@ -817,6 +817,16 @@ def test_lab_with_scenario_conditions(tmp_path: Path) -> None:
     expected_x = expected.unwrap_or_err().get_variables().loc[grid, "x"].to_numpy()
     assert np.abs(band.value.to_numpy() - expected_x).max() / expected_x.max() < 1e-4
 
+    # the next experiment, also about the local name fixed in step 4; a
+    # scenario sets its times and start amounts, so it is only repeated
+    planned = run.step6_next_experiment()
+    assert set(planned.summary["intervals"]) == {"k1", "k2", "k1_mut"}
+    names = list(planned.summary["ranking"])
+    assert [k for k in names if k.startswith("bolus")] == ["bolus: repeat"]
+    after = planned.summary["after"]
+    assert after["bolus: repeat"]["k1_mut"]["narrower"] > 0.2
+    assert after["wt: repeat"]["k1_mut"]["narrower"] < 0.1
+
     resumed = lab.FittingLab.resume(tmp_path / "run")
     assert resumed.is_current("uncertainty")
     assert resumed.conditions["bolus"].scenario is not None
@@ -1177,3 +1187,281 @@ def test_profiles_2d_stopped_at_the_time_limit_retry_with_another() -> None:
     assert identifiability.pending(result, decision, config) == ["b vs c"]
     config.timeout = 60.0
     assert identifiability.pending(result, decision, config) == ["a vs b", "b vs c"]
+
+
+###############################################################################
+# Step 6: next experiment
+###############################################################################
+
+
+def _hidden_product() -> tuple[KineticModelBuilder, pd.DataFrame]:
+    """A model whose data (x) determine only k1 * k3; z would determine k3."""
+    model = (
+        KineticModelBuilder()
+        .add_parameters({"k1": 0.5, "k3": 2.0})
+        .add_variables({"x": 2.0, "z": 1.0})
+        .add_reaction(
+            "v", fns.mass_action_2s, args=["x", "k1", "k3"], stoichiometry={"x": -1}
+        )
+        .add_reaction(
+            "w", fns.mass_action_1s, args=["z", "k3"], stoichiometry={"z": -1}
+        )
+    )
+    res = Simulator(model).simulate_time_course(T).get_result().unwrap_or_err()
+    noise = np.random.default_rng(5).normal(0, SIGMA, (len(T), 1))
+    return model, res.variables.loc[T, ["x"]] + noise
+
+
+def test_next_experiment_of_variations(tmp_path: Path) -> None:
+    run = lab.FittingLab(_decay(), _data(_decay(), 1), tmp_path / "run", **FAST)
+    result = run.step6_next_experiment()
+    ranking = result.summary["ranking"]
+    assert set(ranking) == {
+        "data: repeat",
+        "data: twice as long",
+        "data: half as long",
+        "data: twice the x at the start",
+        "data: half the x at the start",
+    }
+    # twice the data: intervals narrower by 1 - 1/sqrt(2), for every parameter
+    assert ranking["data: repeat"]["narrower"] == pytest.approx(1 - 2**-0.5, rel=1e-3)
+    for ci in result.summary["after"]["data: repeat"].values():
+        assert ci["narrower"] == pytest.approx(1 - 2**-0.5, rel=1e-3)
+    assert all(r["cost"] == 2 for r in ranking.values())
+    # the first is proposed, the ranking is in order of the gain
+    best = next(iter(ranking))
+    assert result.proposal == {"experiments": [best], "simulate": []}
+    gains = [r["gain"] for r in ranking.values()]
+    assert gains == sorted(gains, reverse=True)
+    assert result.summary["undetermined"] == []
+    text = "\n".join(result.messages)
+    assert f"Do next: {best!r}" in text
+    assert "narrower on average" in text
+    assert run["step6_next_experiment"] is run["experiment"]
+    assert run[6] is run["experiment"]
+
+    view = views.step_view(run, "experiment")
+    json.dumps(view, allow_nan=False)
+    assert [c["id"] for c in view["charts"]] == [
+        "ranking",
+        f"intervals/{best}",
+        f"outcome/{best}",
+    ]
+    assert [t["id"] for t in view["tables"]] == ["ranking", f"intervals/{best}"]
+    # the decision picks what is shown, without running the step again
+    run.decide("experiment", experiments=["data: repeat", "data: twice as long"])
+    assert run.is_current("experiment")
+    view = views.step_view(run, "experiment")
+    assert len(view["charts"]) == 5
+    assert view["charts"][0]["series"][0]["x"] == [
+        k for k in ranking if k in ("data: repeat", "data: twice as long")
+    ]
+    assert lab.FittingLab.resume(tmp_path / "run").is_current("experiment")
+
+
+def test_next_experiment_counts_replicates(tmp_path: Path) -> None:
+    data = pd.concat([_data(_decay(), seed) for seed in (1, 2, 3)]).sort_index()
+    run = lab.FittingLab(_decay(), data, tmp_path / "run", **FAST)
+    ranking = run.step6_next_experiment().summary["ranking"]
+    assert ranking["data: repeat"]["narrower"] == pytest.approx(1 - 2**-0.5, rel=1e-3)
+
+
+def test_next_experiment_of_columns_in_separate_rows(tmp_path: Path) -> None:
+    # Two rows per time, but one measurement of each quantity
+    data = _data(_decay(), 1)
+    split = pd.concat([data[["x"]], data[["y"]]]).sort_index()
+    assert experiment._replicates(split) == {"x": 1, "y": 1}
+    run = lab.FittingLab(
+        _decay(), split, tmp_path / "run", noise={"data": 0.01}, **FAST
+    )
+    result = run.step6_next_experiment()
+    repeat = result.summary["ranking"]["data: repeat"]
+    assert repeat["narrower"] == pytest.approx(1 - 2**-0.5, rel=1e-3)
+    assert any("gaps" in m for m in result.messages)
+
+
+def test_halves_of_a_data_set_keep_their_noise() -> None:
+    data = pd.concat([_data(_decay(), seed) for seed in (1, 2)]).sort_index()
+    sigma = pd.DataFrame(
+        np.arange(1.0, data.size + 1).reshape(data.shape),
+        index=data.index,
+        columns=data.columns,
+    )
+    whole = fit.Condition(data, y0={"x": 2.0}, noise=fit.Noise(absolute=sigma))
+    halves = experiment._several({"a": whole})
+    assert len(halves) == 2
+    loss = 0.0
+    for c in halves.values():
+        loss += c.loss(None)(c.data * 1.01, c.data)
+    assert loss == pytest.approx(whole.loss(None)(data * 1.01, data))
+
+
+def test_next_experiment_determines_what_the_data_do_not(tmp_path: Path) -> None:
+    model, data = _hidden_product()
+    # in its setting: a single data set with settings can be simulated too
+    run = lab.FittingLab(
+        model,
+        fit.Condition(data, y0={"x": 2.0}),
+        tmp_path / "run",
+        experiment_draws=1,
+        **FAST,
+    )
+    run.step1_select_parameters()
+    run.decide("parameters", parameters=["k1", "k3"])
+    result = run.step6_next_experiment()
+    # step 4 fixed one of them, step 6 still asks how to determine it
+    assert len(run["identifiability"].proposal["fix"]) == 1
+    assert result.summary["undetermined"] == ["k1", "k3"]
+    assert result.proposal["experiments"] == ["data: also measure z"]
+    best = result.summary["ranking"]["data: also measure z"]
+    assert best["determines"] == ["k1", "k3"]
+    assert best["narrower"] is None
+    assert result.summary["ranking"]["data: repeat"]["determines"] == []
+    text = "\n".join(result.messages)
+    assert "Your data don't determine k1, k3 yet" in text
+    assert "as noisy" in text
+    view = views.step_view(run, "experiment")
+    # no interval to compare with
+    assert [c["id"] for c in view["charts"]] == ["outcome/data: also measure z"]
+    rows = view["tables"][1]["rows"]
+    assert [r[2] for r in rows] == ["not determined", "not determined"]
+
+    halves = experiment._several(run._state().current("identifiability").conditions)
+    assert len(halves) == 2
+    assert sum(len(c.data) for c in halves.values()) == len(data)
+
+
+@pytest.mark.timeout(180)
+def test_simulated_experiments_on_request(tmp_path: Path) -> None:
+    run = lab.FittingLab(
+        _decay(),
+        _data(_decay(), 1),
+        tmp_path / "run",
+        timeout=0.0,
+        experiment_draws=2,
+        **FAST,
+    )
+    before = run.step6_next_experiment()
+    with pytest.raises(ValueError, match="not in"):
+        run.decide("experiment", simulate=["nope"])
+    run.decide("experiment", simulate=["data: repeat"])
+    stopped = run.step6_next_experiment()
+    assert stopped.input_hash == before.input_hash
+    assert stopped.summary["simulated"]["data: repeat"]["status"] == "stopped"
+    assert "time limit" in stopped.messages[-1]
+    # stopped ones are computed again only with another time limit
+    decision = run.decision("experiment")
+    assert decision is not None
+    assert not experiment.pending(stopped, decision, run.config)
+    run.config.timeout = None
+    done = run.step6_next_experiment()
+    entry = done.summary["simulated"]["data: repeat"]
+    assert entry["status"] == "done"
+    # a linear problem in good approximation: as the Fisher information says
+    local = done.summary["ranking"]["data: repeat"]["narrower"]
+    assert entry["narrower"] == pytest.approx(local, abs=0.05)
+    assert not experiment.pending(done, decision, run.config)
+    assert before.summary["simulated"] == {}
+    table = views.step_view(run, "experiment")["tables"][0]
+    assert table["columns"][-1] == "simulated / %"
+
+
+def test_next_experiment_of_given_candidates(tmp_path: Path) -> None:
+    data = _data(_decay(), 1)
+    early = design.Candidate(
+        name="early", observables=["y"], times=[0.1, 0.2, 0.4], setup_cost=1.0
+    )
+    dear = design.Candidate(
+        name="dear",
+        observables=["x", "y"],
+        times=T,
+        y0={"x": 20.0},
+        setup_cost=5000.0,
+    )
+    run_dir = tmp_path / "run"
+    run = lab.FittingLab(_decay(), data, run_dir, candidates=[early, dear], **FAST)
+    result = run.step6_next_experiment()
+    assert set(result.summary["ranking"]) == {"early", "dear"}
+    assert result.summary["ranking"]["dear"]["cost"] == 5000
+    assert "x = 20 at the start" in result.summary["ranking"]["dear"]["what"]
+    # the better per cost
+    assert result.proposal["experiments"] == ["early"]
+    assert lab.FittingLab.resume(run_dir).is_current("experiment")
+
+    # other candidates only outdate this step
+    other = lab.FittingLab(_decay(), data, run_dir, candidates=[dear], **FAST)
+    assert other.is_current("uncertainty")
+    assert not other.is_current("experiment")
+    # within a budget the ranking is by gain, as the choice
+    within = lab.FittingLab(
+        _decay(),
+        data,
+        run_dir,
+        candidates=[early, dear],
+        experiment_budget=6000,
+        **FAST,
+    )
+    assert list(within.step6_next_experiment().summary["ranking"]) == ["dear", "early"]
+    # a condition-specific name that isn't estimated costs only its candidate
+    mutant = design.Candidate(
+        name="mutant", observables=["x"], times=T, local={"k1": "k1_new"}
+    )
+    left = lab.FittingLab(_decay(), data, run_dir, candidates=[dear, mutant], **FAST)
+    result = left.step6_next_experiment()
+    assert list(result.summary["ranking"]) == ["dear"]
+    assert any("Left out" in m and "mutant" in m for m in result.messages)
+    # a budget nothing fits into is a finding, not an error
+    cheap = lab.FittingLab(
+        _decay(), data, run_dir, candidates=[dear], experiment_budget=10.0, **FAST
+    )
+    none = cheap.step6_next_experiment()
+    assert none.proposal == {}
+    assert "No experiment to propose" in none.messages[0]
+    assert views.step_view(cheap, "experiment")["charts"] == []
+
+
+def test_candidates_are_checked_at_the_start(tmp_path: Path) -> None:
+    data = _data(_decay(), 1)[["x"]]
+    y = design.Candidate(name="y", observables=["y"], times=T)
+    for bad, match in (
+        ([], "empty"),
+        ([design.Candidate(name="a", observables=["zz"], noise=1.0)], "zz"),
+        ([design.Candidate(name="a", observables=["x"], y0={"q": 1.0})], "'q'"),
+        ([design.Candidate(name="a", observables=["x"], parameters={"I": 1})], "'I'"),
+        ([y], "give it a noise"),
+        ([design.Candidate(name="x", observables=["x"], times=T)] * 2, "named"),
+        (
+            [
+                design.Candidate(
+                    name="x", observables=["x"], times=design.Free([1.0], (0, 8))
+                )
+            ],
+            "Free",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            lab.FittingLab(_decay(), data, tmp_path / "run", candidates=bad, **FAST)
+
+
+def test_corner_parameters_keep_the_next_experiment(tmp_path: Path) -> None:
+    run = lab.FittingLab(_decay(), _data(_decay(), 1), tmp_path / "run", **FAST)
+    run.step6_next_experiment()
+    # only drawn: no later step depends on it
+    run.store.write_decision(
+        "uncertainty", {"values": {"corner": ["k1"]}, "source": "user", "basis": None}
+    )
+    assert run.is_current("experiment")
+
+
+def test_noise_per_column_of_planned_experiments() -> None:
+    index = [0.0, 1.0]
+    noise = fit.Noise(
+        absolute=pd.DataFrame({"x": [3.0, 4.0], "y": [1.0, np.nan]}, index=index),
+        relative={"x": 0.1},
+        lower_limit={"y": 0.5},
+    )
+    out = experiment._per_column(noise, ["x", "y"])
+    assert out.absolute.to_dict() == pytest.approx({"x": 12.5**0.5, "y": 1.0})  # type: ignore[union-attr]
+    assert out.relative.to_dict() == {"x": 0.1, "y": 0.0}  # type: ignore[union-attr]
+    assert out.lower_limit.to_dict() == {"x": -math.inf, "y": 0.5}  # type: ignore[union-attr]
+    assert out.upper_limit is None

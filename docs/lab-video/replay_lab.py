@@ -30,6 +30,7 @@ DURATION = {
     "diagnose": 3.0,
     "identifiability": 3.0,
     "uncertainty": 3.0,
+    "experiment": 1.0,
 }
 TOKEN = "demo"  # noqa: S105
 

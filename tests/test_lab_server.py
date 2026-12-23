@@ -117,6 +117,7 @@ def test_step_views(finished: Path) -> None:
     assert any(i.startswith("correction/") for i in ids["diagnose"])
     assert ids["identifiability"] == ["profile/k1", "profile/k2"]
     assert len(ids["uncertainty"]) == 4
+    assert ids["experiment"][0] == "ranking"
     fit = views.step_view(run, "fit")
     # data as points, predictions as lines, colour per observable
     lines = fit["charts"][0]["series"]
@@ -142,6 +143,7 @@ def test_step_views(finished: Path) -> None:
         "failed",
         "failed",
         "passed",
+        "done",
         "done",
     ]
     assert all(s["gate"] == "auto" for s in overview["steps"])

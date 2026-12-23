@@ -5,12 +5,12 @@
 `FittingLab` takes one model and one or several time-course data sets
 through the recommended steps of fitting an ODE model: setup (observables,
 noise, integrator), parameter selection, multi-start fits with statistical
-checks, diagnosis of missing dynamics, identifiability and prediction
-uncertainty. Every step stops at a review gate with a proposal, which the
-next step accepts unless `decide` overrides it; `run(auto=True)` goes
-straight through. The run directory holds the configuration, decisions,
-step results and a progress stream (`events.jsonl`), so runs can be resumed
-and watched. Steps are addressed by key (`"fit"`), number (`2`) or method
+checks, diagnosis of missing dynamics, identifiability, prediction
+uncertainty and the most useful next experiment. Every step stops at a
+review gate with a proposal, which the next step accepts unless `decide`
+overrides it; `run(auto=True)` goes straight through. The run directory
+holds the configuration, decisions, step results and a progress stream
+(`events.jsonl`), so runs can be resumed and watched. Steps are addressed by key (`"fit"`), number (`2`) or method
 name (`"step2_fit"`). The statistics live in `mxlpy.fit.diagnostics`.
 
 Examples

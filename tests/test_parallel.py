@@ -1,11 +1,12 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+import os
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from mxlpy import KineticModelBuilder, fns
+from mxlpy import KineticModelBuilder, fns, parallel
 from mxlpy.parallel import Cache, content_hash, parallelise
 
 
@@ -88,3 +89,15 @@ def test_content_hash_of_object_columns_is_stable_across_processes() -> None:
     df = pd.DataFrame({"a": [1.0, 2.0], "b": [True, "x"]})
     assert content_hash(df) == hashes.pop()
     assert content_hash(df) != content_hash(df.astype({"a": "float32"}))
+
+
+def _pid(_: int) -> int:
+    return os.getpid()
+
+
+def test_serially_runs_in_this_process() -> None:
+    with parallel._serially():
+        pids = parallel.parallelise(_pid, [(0, 0), (1, 1)], disable_tqdm=True)
+        keyless = parallel.parallelise_keyless(_pid, [0, 1], disable_tqdm=True)
+    assert {p for _, p in pids} | set(keyless) == {os.getpid()}
+    assert not parallel._SERIAL.get()

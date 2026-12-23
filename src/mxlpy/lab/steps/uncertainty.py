@@ -26,7 +26,10 @@ if TYPE_CHECKING:
     from mxlpy.distributions import Prior
     from mxlpy.lab._core import LabConfig
 
-__all__ = ["apply", "run"]
+__all__ = ["ON_REQUEST", "apply", "run"]
+
+# Gate options that only change the charts: they change no later step
+ON_REQUEST = ("corner",)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -225,7 +228,7 @@ def apply(
     decision: dict[str, Any],
     state: LabState,
 ) -> Current:
-    """Nothing changes after the last step."""
+    """The step only reports: nothing changes."""
     del result, decision, state
     assert current is not None  # noqa: S101
     return current

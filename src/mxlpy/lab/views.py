@@ -70,6 +70,8 @@ _MAX_TRACE_DRAWS = 500
 _MAX_CORNER_DRAWS = 1000
 # Parameters of an MCMC corner plot unless chosen
 _CORNER_DEFAULT = 6
+# Experiments in the bar chart of step 6
+_MAX_EXPERIMENTS = 12
 # Bins of MCMC marginal histograms
 _BINS = 30
 
@@ -525,6 +527,149 @@ def _uncertainty(
     return charts, tables
 
 
+def _interval(ci: Mapping[str, Any]) -> str:
+    """An interval as text, as an undetermined one has no numbers."""
+    if ci.get("lower") is None or ci.get("upper") is None:
+        return "not determined"
+    return f"{ci['lower']:.3g} to {ci['upper']:.3g}"
+
+
+def _rounded_percent(value: float | None) -> float | None:
+    return None if value is None else round(100 * value, 1)
+
+
+def _experiment(result: StepResult, decision: Mapping[str, Any]) -> tuple[list, list]:
+    """Ranking of the experiments, and what the chosen ones would bring."""
+    s = result.summary
+    ranking = cast(dict[str, dict[str, Any]], s.get("ranking", {}))
+    if not ranking:
+        return [], []
+    chosen = [k for k in decision.get("experiments") or [] if k in ranking]
+    # The chosen ones and the best others, in the order of the ranking
+    others = [k for k in ranking if k not in chosen]
+    shown = {*chosen, *others[: max(_MAX_EXPERIMENTS - len(chosen), 0)]}
+    note = (
+        f"showing {len(shown)} of {len(ranking)} experiments, all are in the table"
+        if len(shown) < len(ranking)
+        else None
+    )
+    bars = [
+        series(
+            label,
+            names,
+            [_rounded_percent(ranking[k]["narrower"]) for k in names],
+            kind="bar",
+            color=color,
+        )
+        for label, color, names in (
+            ("chosen", 0, [k for k in ranking if k in chosen]),
+            ("other", 7, [k for k in ranking if k in shown and k not in chosen]),
+        )
+        if names
+    ]
+    charts = []
+    # No interval to compare with if the data determine no parameter yet
+    if any(r["narrower"] is not None for r in ranking.values()):
+        charts.append(
+            chart(
+                "ranking",
+                "How much narrower the confidence intervals get",
+                bars,
+                kind="category",
+                y="average narrowing / %",
+                note=note,
+            )
+        )
+    simulated = cast(dict[str, dict[str, Any]], s.get("simulated", {}))
+    rows = {}
+    for name, r in ranking.items():
+        row = {
+            "measure": r["measure"],
+            "cost": r["cost"],
+            "intervals narrower / %": _rounded_percent(r["narrower"]),
+        }
+        if s.get("undetermined"):
+            row["newly determines"] = ", ".join(r["determines"])
+        if simulated:
+            entry = simulated.get(name, {})
+            value, se = entry.get("narrower"), entry.get("std_error")
+            row["simulated / %"] = (
+                entry.get("status")
+                if value is None
+                else f"{100 * value:.0f}" + ("" if se is None else f" ± {100 * se:.0f}")
+            )
+        rows[name] = row
+    tables = [table("ranking", "Experiments, most useful first", rows)]
+    now = cast(dict[str, dict[str, Any]], s.get("intervals", {}))
+    level = f"{s.get('confidence', 0.95):.0%}"
+    outcomes = result.artifacts.get("outcomes", {})
+    for name in chosen:
+        after = s["after"][name]
+        width = {
+            k: _rounded_percent(1 - v["narrower"])
+            for k, v in after.items()
+            if v["narrower"] is not None
+        }
+        if width:
+            charts.append(
+                chart(
+                    f"intervals/{name}",
+                    f"Confidence intervals after {name}",
+                    [series("width left", list(width), width.values(), kind="bar")],
+                    kind="category",
+                    y="width / % of now",
+                    note=_without_width(after),
+                )
+            )
+        tables.append(
+            table(
+                f"intervals/{name}",
+                f"{level} confidence intervals after {name}",
+                {
+                    k: {
+                        "value": now[k]["value"],
+                        "now": _interval(now[k]),
+                        "expected": _interval(after[k]),
+                        "narrower / %": _rounded_percent(after[k]["narrower"]),
+                    }
+                    for k in after
+                },
+            )
+        )
+        outcome = cast("pd.DataFrame | None", outcomes.get(name))
+        if outcome is not None and np.isfinite(outcome.index.to_numpy(float)).all():
+            charts.append(
+                chart(
+                    f"outcome/{name}",
+                    f"What to measure: {name}",
+                    [
+                        line
+                        for i, col in enumerate(outcome.columns)
+                        if len(v := outcome[col].dropna())
+                        for line in (
+                            series(str(col), v.index, v, kind="points", color=i),
+                            series(str(col), v.index, v, color=i),
+                        )
+                    ],
+                    x="time",
+                    y="predicted value",
+                )
+            )
+    return charts, tables
+
+
+def _without_width(after: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """Why some parameters have no bar: they have no interval to compare with."""
+    new = [k for k, v in after.items() if v["new"]]
+    never = [k for k, v in after.items() if v["narrower"] is None and not v["new"]]
+    notes = []
+    if new:
+        notes.append(f"newly determined: {', '.join(new)}")
+    if never:
+        notes.append(f"still not determined: {', '.join(never)}")
+    return "; ".join(notes) or None
+
+
 ###############################################################################
 # MCMC
 ###############################################################################
@@ -888,8 +1033,10 @@ def step_view(lab: FittingLab, step: str) -> dict[str, Any]:
         charts, tables = _diagnose(result)
     elif step == "identifiability":
         charts, tables = _identifiability(result)
-    else:
+    elif step == "uncertainty":
         charts, tables = _uncertainty(lab, result, decision)
+    else:
+        charts, tables = _experiment(result, decision)
     out["charts"] = [c for c in charts if c is not None]
     out["tables"] = [t for t in tables if t is not None]
     return to_json(out)

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from mxlpy.analysis import Scenario
+    from mxlpy.design import Candidate
     from mxlpy.fit._gradient import Transform
     from mxlpy.lab.runtime import RuntimeModel
     from mxlpy.lab.store import RunStore
@@ -57,7 +58,13 @@ __all__ = [
 
 
 type StepName = Literal[
-    "setup", "parameters", "fit", "diagnose", "identifiability", "uncertainty"
+    "setup",
+    "parameters",
+    "fit",
+    "diagnose",
+    "identifiability",
+    "uncertainty",
+    "experiment",
 ]
 STEPS: tuple[StepName, ...] = (
     "setup",
@@ -66,6 +73,7 @@ STEPS: tuple[StepName, ...] = (
     "diagnose",
     "identifiability",
     "uncertainty",
+    "experiment",
 )
 TITLES: dict[str, str] = {
     "setup": "Setup",
@@ -74,6 +82,7 @@ TITLES: dict[str, str] = {
     "diagnose": "Missing dynamics",
     "identifiability": "Identifiability",
     "uncertainty": "Uncertainty",
+    "experiment": "Next experiment",
 }
 
 
@@ -161,6 +170,7 @@ _STEP_SETTINGS: dict[str, tuple[str, ...]] = {
         "timeout",
         "seed",
     ),
+    "experiment": ("bounds", "significance", "experiment_budget", "seed"),
 }
 
 
@@ -224,10 +234,16 @@ class LabConfig:
         Whether step 5 samples the posterior (all data sets)
     mcmc_samples
         Posterior samples per chain
+    experiment_budget
+        Highest cost (`design.Candidate.setup_cost` and `sample_cost`) of the
+        experiment proposed in step 6, None for no limit
+    experiment_draws
+        Simulated outcomes per parameter of the experiments checked on
+        request in step 6
     timeout
         Seconds the optional analyses of a step may take: the posterior
-        predictive simulations of step 5 and each requested 2D profile of
-        step 4; None for no limit. Also stops a simulation that is still
+        predictive simulations of step 5, each requested 2D profile of
+        step 4 and each requested check of step 6; None for no limit. Also stops a simulation that is still
         running then (except with `Diffrax`)
     seed
         Seed of all random numbers
@@ -261,6 +277,8 @@ class LabConfig:
     prediction_times: int = 20
     mcmc: bool = False
     mcmc_samples: int = 1000
+    experiment_budget: float | None = None
+    experiment_draws: int = 10
     timeout: float | None = 600.0
     seed: int = 0
     parallel: bool = True
@@ -558,6 +576,9 @@ class LabState:
         Results of the steps run so far
     decisions
         Accepted decisions of the steps run so far
+    candidates
+        The experiments step 6 chooses from, None for variations of the
+        data sets
 
     """
 
@@ -570,6 +591,7 @@ class LabState:
     runtime: RuntimeModel
     results: dict[str, StepResult]
     decisions: dict[str, dict[str, Any]]
+    candidates: list[Candidate] | None = None
 
     def callback(self, step: str) -> JsonlCallback:
         """Progress callback of a step, writing to `events.jsonl`."""

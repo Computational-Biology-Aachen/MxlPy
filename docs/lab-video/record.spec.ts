@@ -169,6 +169,17 @@ test("fitting lab demo", async ({ page }) => {
   await scrollBy(page, 500, 2800);
   await scrollBy(page, -500, 600);
   await click(page, gate.getByRole("button", { name: /Accept proposal|Continue/ }), 900);
+
+  // 9. Next experiment
+  await caption(page, "Step 6 · Next experiment: what to measure next, and why");
+  await expect(step(/Next experiment/)).toContainText(/waiting for you|done|passed/, { timeout: 20_000 });
+  await page.waitForTimeout(600);
+  await click(page, step(/Next experiment/), 0);
+  await expect(gate).toBeVisible();
+  await page.waitForTimeout(800);
+  await scrollBy(page, 700, 2800);
+  await scrollBy(page, -700, 600);
+  await click(page, gate.getByRole("button", { name: /Accept proposal|Continue/ }), 900);
   await caption(page, "The run is finished: everything lives in the run directory");
   await expect(page.getByRole("status")).toContainText("finished");
   await page.waitForTimeout(1500);

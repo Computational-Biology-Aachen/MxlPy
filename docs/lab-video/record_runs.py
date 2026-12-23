@@ -62,6 +62,9 @@ def main() -> None:
     run.run()
     snapshot("uncertainty")
     run.decide("uncertainty")
+    run.run()
+    snapshot("experiment")
+    run.decide("experiment")
 
 
 if __name__ == "__main__":

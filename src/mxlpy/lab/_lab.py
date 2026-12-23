@@ -27,15 +27,17 @@ from mxlpy.lab._core import (
 from mxlpy.lab.report import write_report
 from mxlpy.lab.runtime import Estimate, RuntimeModel, fit_evaluations
 from mxlpy.lab.steps import RUNNERS, extend, on_request, pending
+from mxlpy.lab.steps.experiment import check_candidates
 from mxlpy.lab.store import RunLockedError, RunStore
 from mxlpy.parallel import Cancelled, CancelToken, _n_workers, _reusing, content_hash
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
     from mxlpy import fit
+    from mxlpy.design import Candidate
     from mxlpy.lab.server import LabServer
     from mxlpy.types import DynamicModel
 
@@ -43,7 +45,7 @@ __all__ = ["FittingLab", "LabEvent"]
 
 
 def _key(step: StepName | int | str) -> StepName:
-    """Step key of a step name, number (0-5) or method name (e.g. `step2_fit`)."""
+    """Step key of a step name, number (0-6) or method name (e.g. `step2_fit`)."""
     if isinstance(step, int) and 0 <= step < len(STEPS):
         return STEPS[step]
     if isinstance(step, str):
@@ -56,10 +58,11 @@ def _key(step: StepName | int | str) -> StepName:
             "step3_diagnose": "diagnose",
             "step4_identifiability": "identifiability",
             "step5_uncertainty": "uncertainty",
+            "step6_next_experiment": "experiment",
         }
         if step in methods:
             return methods[step]  # type: ignore[return-value]
-    msg = f"Unknown step {step!r}, choose a number 0-5 or one of {STEPS}"
+    msg = f"Unknown step {step!r}, choose a number 0-6 or one of {STEPS}"
     raise ValueError(msg)
 
 
@@ -196,7 +199,7 @@ class _Monitor:
 class FittingLab:
     """Guided, checkpointed fitting of a model to one or several data sets.
 
-    Six steps, each ending at a review gate with a result and a proposal:
+    Seven steps, each ending at a review gate with a result and a proposal:
 
     0. `step0_setup`: map data columns to model outputs (`observables`),
        estimate the measurement noise, pick an integrator, time the model
@@ -212,6 +215,9 @@ class FittingLab:
        profile likelihoods; proposes parameters to fix
     5. `step5_uncertainty`: prediction bands of the observables, optional
        posterior sampling
+    6. `step6_next_experiment`: which measurement to do next, why, what it
+       costs and how much narrower it is expected to make the confidence
+       intervals
 
     Calling a step runs the steps before it as needed and accepts their
     proposals, unless `decide` recorded another decision. Results are
@@ -258,6 +264,14 @@ class FittingLab:
         Structural alternatives for step 3: `{name: fn(model) -> model}`
     runner
         How the model is simulated, chosen in step 0 by default
+    candidates
+        Experiments step 6 chooses from (`design.Candidate`, with their
+        costs), by default variations of the data sets: repeated, sampled
+        over half or twice the time, with other start amounts, or measuring
+        another variable. They only affect step 6, so a lab created again
+        in the same `run_dir` with other candidates keeps the results of the
+        steps before. Candidates measuring something no data set does need
+        a `noise`
     **settings
         Further `LabConfig` settings, e.g. `n_starts=20`, `mcmc=True`
 
@@ -277,9 +291,13 @@ class FittingLab:
         bounds: Mapping[str, tuple[float | None, float | None]] | None = None,
         variants: Mapping[str, Callable[[Any], Any]] | None = None,
         runner: Any | None = None,
+        candidates: Sequence[Candidate] | None = None,
         **settings: Any,
     ) -> None:
         conditions = as_conditions(data)
+        chosen = None if candidates is None else list(candidates)
+        if chosen is not None:
+            check_candidates(chosen, model, conditions)
         if noise and (unknown := sorted(set(noise) - set(conditions))):
             msg = f"noise of unknown data sets {unknown}"
             raise KeyError(msg)
@@ -305,6 +323,7 @@ class FittingLab:
                 "conditions": conditions,
                 "runner": runner,
                 "variants": dict(variants or {}),
+                "candidates": chosen,
             },
         )
         self._setup(
@@ -314,6 +333,7 @@ class FittingLab:
             config=config,
             runner=runner,
             variants=dict(variants or {}),
+            candidates=chosen,
         )
 
     @classmethod
@@ -333,6 +353,8 @@ class FittingLab:
             config=config,
             runner=inputs["runner"],
             variants=inputs["variants"],
+            # missing in run directories from before step 6
+            candidates=inputs.get("candidates"),
         )
         return lab
 
@@ -345,6 +367,7 @@ class FittingLab:
         config: LabConfig,
         runner: Any,
         variants: dict[str, Callable[[Any], Any]],
+        candidates: list[Candidate] | None,
     ) -> None:
         self.store = store
         self.model = model
@@ -352,6 +375,7 @@ class FittingLab:
         self.config = config
         self.runner = runner
         self.variants = variants
+        self.candidates = candidates
         self._listeners: list[Callable[[LabEvent], None]] = []
         self._driver = threading.RLock()
         self._driving_depth = 0
@@ -494,6 +518,7 @@ class FittingLab:
             runtime=self.runtime,
             results=dict(self.results),
             decisions=decisions,
+            candidates=self.candidates,
         )
 
     def _hash(self, step: StepName) -> str:
@@ -507,8 +532,10 @@ class FittingLab:
             upstream.append(
                 (s, self.results[s].input_hash if s in self.results else None, values)
             )
+        # Only step 6 depends on the candidate experiments
+        own = [self.candidates] if step == "experiment" else []
         return content_hash(
-            step, self._inputs_hash, self.config.settings_of(step), upstream
+            step, self._inputs_hash, self.config.settings_of(step), upstream, *own
         )
 
     def is_current(self, step: StepName | int | str) -> bool:
@@ -755,6 +782,16 @@ class FittingLab:
     def step5_uncertainty(self) -> StepResult:
         """Prediction bands and the optional posterior."""
         return self._step("uncertainty")
+
+    def step6_next_experiment(self) -> StepResult:
+        """Which measurement to do next, and how much it is expected to help.
+
+        Also computes the checks requested with
+        `decide("experiment", simulate=[...])`.
+        """
+        with self._driving():
+            result = self._step("experiment")
+            return self._extend("experiment") or result
 
     @property
     def paused(self) -> bool:
