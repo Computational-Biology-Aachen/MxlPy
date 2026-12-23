@@ -7,7 +7,7 @@ from __future__ import annotations
 import itertools as it
 import math
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import reduce
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -99,6 +99,12 @@ class Design:
     ridge
         Ridge τ added to the prior information (given or, for singular
         prior information, the automatic vague one)
+    allocations
+        The samples behind the rows of `table`: what each candidate would
+        measure if it were done on its own (empty for `optimise`)
+    information
+        The predictions and Jacobian rows the design was computed from
+        (None for `optimise`)
 
     """
 
@@ -109,6 +115,8 @@ class Design:
     table: pd.DataFrame
     history: pd.DataFrame | None = None
     ridge: float = 0.0
+    allocations: dict[str, Allocation] = field(default_factory=dict, repr=False)
+    information: CandidateInformation | None = field(default=None, repr=False)
 
 
 def batch(
@@ -1038,6 +1046,7 @@ def _design(
     saturated = getattr(criterion, "_saturated", None)
     terms: dict[str, Any] = {}
     rows: dict[str, dict[str, Any]] = {}
+    allocations: dict[str, Allocation] = {}
     for c in pool:
         a = _option(
             info, criterion, c, base, budget=budget, select_samples=select_samples
@@ -1054,6 +1063,7 @@ def _design(
             "prefiltered": False,
         }
         if a is not None:
+            allocations[c.name] = a
             if stochastic:
                 value, se = cast(Any, criterion).score_se(info, base.add(a))
                 row["se"] = se
@@ -1100,6 +1110,8 @@ def _design(
         allocation=_merged(Allocation(samples={}, cost=0.0), chosen),
         table=table,
         ridge=ridge,
+        allocations=allocations,
+        information=info,
     )
 
 

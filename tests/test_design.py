@@ -419,6 +419,13 @@ def test_next_experiment_ranks_and_adds_vague_ridge() -> None:
     gpc = d.table["gain_per_cost"].to_numpy()
     assert (np.diff(gpc[np.isfinite(gpc)]) <= 0).all()
     assert {"score", "gain", "cost", "samples", "scheduled", "failed"} <= set(d.table)
+    # The samples behind every row, and what they were computed from
+    for name, allocation in d.allocations.items():
+        assert allocation.cost == d.table["cost"].to_dict()[name]
+    assert set(d.allocations) == set(d.table.index)
+    assert d.information is not None
+    fim = d.information.fisher(d.allocations["y"])
+    assert fim.shape == (len(PARS), len(PARS))
 
 
 def test_explicit_prior_needs_no_ridge() -> None:
