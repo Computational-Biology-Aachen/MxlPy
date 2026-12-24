@@ -304,20 +304,25 @@ def check_tangents(
     for i, y in enumerate(check_states(np.asarray(y0, dtype=float), 2, seed=0)):
         s = rng.uniform(-1, 1, n * m)
         out = compiled.rhs(0.0, np.concatenate([y, s]), pars)
-        d = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
+
         # The states' rhs, then the j-th tangent J s_j + df/dp_k, parameter-major
         # like the outputs. The states matter for code shared by another
         # process, whose model only had the same content key.
-        expected = np.concatenate(
-            [
-                plain.rhs(0.0, y, pars),
-                *(
-                    d[:, :n] @ s[j * n : (j + 1) * n]
-                    + (d[:, n + j] if j < len(theta) else 0.0)
-                    for j in range(m)
-                ),
-            ]
-        )
+        def expected(scale: float, y: Array = y, s: Array = s) -> Array:
+            d = central_differences(
+                lambda x, p: plain.rhs(0.0, x, p), y, pars, columns, scale=scale
+            )
+            return np.concatenate(
+                [
+                    plain.rhs(0.0, y, pars),
+                    *(
+                        d[:, :n] @ s[j * n : (j + 1) * n]
+                        + (d[:, n + j] if j < len(theta) else 0.0)
+                        for j in range(m)
+                    ),
+                ]
+            )
+
         got = out[: n + n * m]
         agree = derivatives_agree(got, expected, strict=i == 0, rtol=CHECK_RTOL)
         if agree is None:
@@ -390,14 +395,16 @@ def _check_gradients(
         if i == 0 and not at_y0:
             continue
         grads = gradient_fn.eval_rows(t, y[None, :], pars, n_derived * (n + m))[0]
-        fd = central_differences(derived, y, pars, columns)
         for col in range(n + m):
             # Per derived target: its derivatives along all n + m directions
             got = grads[col :: n + m]
-            if (
-                derivatives_agree(got, fd[:, col], strict=i == 0, rtol=CHECK_RTOL)
-                is False
-            ):
+
+            def fd(scale: float, y: Array = y, col: int = col) -> Array:
+                return central_differences(derived, y, pars, columns, scale=scale)[
+                    :, col
+                ]
+
+            if derivatives_agree(got, fd, strict=i == 0, rtol=CHECK_RTOL) is False:
                 msg = "compiled derived-target gradients disagree with the model"
                 raise CheckFailed(msg)
 

@@ -9,7 +9,7 @@ import struct
 import sys
 from ctypes.util import find_library
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import llvmlite.binding as llvm
 import mxlpy_native
@@ -256,6 +256,14 @@ def _target_machine(opt: int = 2) -> llvm.TargetMachine:
     )
 
 
+def _input(values: np.ndarray) -> Any:
+    """Pointer to `values` for C, which reads them as consecutive doubles.
+
+    A view, e.g. `times[::2]`, is copied: its pointer would read the skipped values.
+    """
+    return np.ascontiguousarray(values, dtype=float).ctypes.data_as(_DP)
+
+
 class _Compiled:
     def __init__(self, blob: bytes) -> None:
         self.blob = blob
@@ -281,8 +289,8 @@ class _Compiled:
         y, lam = np.array(y, dtype=float), np.array(lam, dtype=float)
         dlam, dtheta = np.empty(len(y)), np.empty(max(n_theta, 1))
         _ADJOINT_FN(self._ptr)(
-            len(y), t, y.ctypes.data_as(_DP), lam.ctypes.data_as(_DP),
-            pars.ctypes.data_as(_DP), dlam.ctypes.data_as(_DP), dtheta.ctypes.data_as(_DP),
+            len(y), t, _input(y), _input(lam),
+            _input(pars), dlam.ctypes.data_as(_DP), dtheta.ctypes.data_as(_DP),
         )  # fmt: skip
         return dlam, dtheta[:n_theta]
 
@@ -291,9 +299,9 @@ class _Compiled:
         self._fn(
             len(y),
             t,
-            y.ctypes.data_as(_DP),
+            _input(y),
             dydt.ctypes.data_as(_DP),
-            pars.ctypes.data_as(_DP),
+            _input(pars),
         )
         return dydt
 
@@ -303,8 +311,8 @@ class _Compiled:
         t, y = np.array(t, dtype=float), np.array(y, dtype=float, order="C")
         out = np.empty((len(t), n_out))
         self._lib.mxn_eval_rows(
-            self._ptr, y.shape[1], n_out, len(t), t.ctypes.data_as(_DP), y.ctypes.data_as(_DP),
-            out.ctypes.data_as(_DP), pars.ctypes.data_as(_DP),
+            self._ptr, y.shape[1], n_out, len(t), _input(t), _input(y),
+            out.ctypes.data_as(_DP), _input(pars),
         )  # fmt: skip
         return out
 
@@ -326,14 +334,14 @@ class _Compiled:
         out = np.empty((len(t_out), len(y)))
         head = (
             len(y),
-            y.ctypes.data_as(_DP),
-            pars.ctypes.data_as(_DP),
+            _input(y),
+            _input(pars),
             jacobian or None,
             rtol,
             atol,
             nmax,
         )
-        tail = (len(t_out), t_out.ctypes.data_as(_DP), out.ctypes.data_as(_DP))
+        tail = (len(t_out), _input(t_out), out.ctypes.data_as(_DP))
         self._lib.mxn_set_model(self._ptr)
         if method == "LSODA":
             idid = self._lib.mxn_lsoda(*head, *tail)
@@ -369,8 +377,8 @@ class _Compiled:
         out, stats = np.empty((len(t_out), len(y))), np.zeros(6)
         idid = self._lib.mxn_cvode_sens(
             model, jacobian or None, self._ptr, n, len(y) // n - 1,
-            y.ctypes.data_as(_DP), pars.ctypes.data_as(_DP), rtol, atol, nmax,
-            int(adams), ism, len(t_out), t_out.ctypes.data_as(_DP),
+            _input(y), _input(pars), rtol, atol, nmax,
+            int(adams), ism, len(t_out), _input(t_out),
             out.ctypes.data_as(_DP), stats.ctypes.data_as(_DP),
         )  # fmt: skip
         return int(idid), out, stats

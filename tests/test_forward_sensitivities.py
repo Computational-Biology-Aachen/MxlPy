@@ -201,7 +201,8 @@ def test_time_course_matches_analytic(method: str, integrator: str) -> None:
     assert list(sens.simulated.columns) == ["x", "y", "v1", "v2"]
     np.testing.assert_allclose(sens.simulated.index, T)
 
-    tol = 1e-6 if method == "forward" else 1e-5
+    # finite differences amplify the solver's error by 1 / displacement
+    tol = 1e-6 if method == "forward" else 1e-4
     s = sens.derivatives
     np.testing.assert_allclose(s["k1"]["x"], -T * 2.0 * np.exp(-0.5 * T), atol=tol)
     np.testing.assert_allclose(s["x"]["x"], np.exp(-0.5 * T), atol=tol)
@@ -346,7 +347,7 @@ def test_runner_chooses_the_method() -> None:
     sens = runner.time_course_sensitivities(_chain(), T, ["k1"]).unwrap_or_err()
     assert sens.method == "finite_difference"
     np.testing.assert_allclose(
-        sens.derivatives["k1"]["x"], -T * 2.0 * np.exp(-0.5 * T), atol=1e-5
+        sens.derivatives["k1"]["x"], -T * 2.0 * np.exp(-0.5 * T), atol=1e-4
     )
 
 

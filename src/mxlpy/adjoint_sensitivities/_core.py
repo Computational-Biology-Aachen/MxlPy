@@ -29,7 +29,11 @@ from mxlpy.forward_sensitivities._core import (
     _values,
     _warn_once,
 )
-from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators import (
+    DefaultIntegrator,
+    FallbackIntegrator,
+    resolve_integrator,
+)
 from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.simulator import Simulator, _normalise_protocol_index
@@ -821,7 +825,7 @@ def _python_continuous(
     rtol, atol = _tolerances(integrator)
     compiled_integrator = bool(getattr(_unwrap(integrator)[0], "compiles_model", False))
     backward_integrator = (
-        functools.partial(DefaultIntegrator, rtol=rtol, atol=atol)
+        functools.partial(FallbackIntegrator, rtol=rtol, atol=atol)
         if compiled_integrator
         else integrator
     )
@@ -1062,7 +1066,8 @@ def uses_adjoint(
     `PROTOCOL_ADJOINT_THRESHOLD` parameters / initial values on. Models with
     events only have adjoints with `Native`.
     """
-    if integrator is not None and _discrete.supports(integrator):
+    integrator = resolve_integrator(integrator or DefaultIntegrator, model)
+    if _discrete.supports(integrator):
         return True
     if model_events(model):
         return False
@@ -1113,6 +1118,15 @@ def _candidates(
     if method == "finite_difference":
         return ["finite_difference"]
     if uses_adjoint(model, n_wrt, integrator, protocol=protocol):
+        # Where the discrete adjoint of a small problem fails, forward
+        # sensitivities are compiled, while the continuous adjoint runs in Python
+        small = (
+            n_wrt < PROTOCOL_ADJOINT_THRESHOLD
+            if protocol
+            else len(model.get_variable_names()) * n_wrt < ADJOINT_THRESHOLD
+        )
+        if discrete and small and not events:
+            adjoints = ["discrete_adjoint"]
         return [*adjoints, *fallback]
     return fallback
 
@@ -1293,7 +1307,7 @@ def _time_course_pullback(
     method: DerivativeMethod,
     displacement: float,
 ) -> Result[Pullback]:
-    integrator = DefaultIntegrator if integrator is None else integrator
+    integrator = resolve_integrator(integrator or DefaultIntegrator, model)
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)
@@ -1710,7 +1724,7 @@ def steady_state_pullback(
         The steady-state values and their vector-Jacobian product
 
     """
-    integrator = DefaultIntegrator if integrator is None else integrator
+    integrator = resolve_integrator(integrator or DefaultIntegrator, model)
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)

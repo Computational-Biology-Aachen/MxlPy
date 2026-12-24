@@ -626,7 +626,7 @@ def _needed(
     from mxlpy.analysis._ops import SetValues  # noqa: PLC0415
     from mxlpy.forward_sensitivities._core import _chain_factors  # noqa: PLC0415
 
-    free = set(m.get_parameter_values())
+    free = set(m.get_addressable_names())  # parameters and network weights
     needed = set(wrt) & free
     for record in lead:
         if not isinstance(record.op, SetValues):

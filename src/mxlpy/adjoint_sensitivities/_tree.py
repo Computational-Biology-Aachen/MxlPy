@@ -42,7 +42,7 @@ from mxlpy.adjoint_sensitivities._core import (
     _check_columns,
 )
 from mxlpy.forward_sensitivities._core import _check_names, _select_times, _warn_once
-from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators import DefaultIntegrator, resolve_integrator
 from mxlpy.integrators._events import model_events
 from mxlpy.types import Result
 
@@ -1107,6 +1107,20 @@ def _lowered(
     return roots, reported
 
 
+def _resolved(
+    integrator: IntegratorType, model: DynamicModel, roots: list[TreeNode]
+) -> IntegratorType:
+    """`resolve_integrator` for every model structure the trees run."""
+    from mxlpy.analysis._native_tree import _tree_structures  # noqa: PLC0415
+    from mxlpy.analysis._ops import Executor  # noqa: PLC0415
+
+    executor = Executor(model, lambda _: integrator)
+    structures = {s for root in roots for s in _tree_structures(root)}
+    return resolve_integrator(
+        integrator, *(executor.model_for(s) for s in sorted(structures))
+    )
+
+
 def _at_output_times(
     simulated: Mapping[str, pd.DataFrame | pd.Series],
     scenarios: Mapping[str, Scenario],
@@ -1163,7 +1177,7 @@ def _tree_finite_difference(
         name: {} for name in simulated
     }
     states = set(model.get_variable_names())
-    parameters = model.get_parameter_values()
+    parameters = model.get_addressable_values()
     initial = model.get_initial_conditions()
     for k in wrt:
         base = float(initial[k] if k in states else parameters[k])
@@ -1174,7 +1188,7 @@ def _tree_finite_difference(
             if k in states:
                 m.update_variables({k: base + sign * h})
             else:
-                m.update_parameters({k: base + sign * h})
+                m.update_addressable({k: base + sign * h})
             # (a perturbed chain of stages may end before a requested time)
             shifted.append(values(m, extend=True))
         for name, values_0 in simulated.items():
@@ -1262,10 +1276,12 @@ def scenario_pullback(
         The simulated values and their vector-Jacobian product
 
     """
-    integrator = DefaultIntegrator if integrator is None else integrator
     columns = list(model.get_variable_names()) if columns is None else list(columns)
     _check_names(model, wrt)
     _check_columns(model, columns)
+    # expression durations at the model's values (#288 Phase 3b)
+    roots, reported = _lowered(model, scenarios, output_times)
+    integrator = _resolved(integrator or DefaultIntegrator, model, roots)
     events = bool(model_events(model))
     if events and method == "forward":
         # each op would start its events afresh
@@ -1291,8 +1307,6 @@ def scenario_pullback(
         TimeDependent,
     )
 
-    # expression durations at the model's values (#288 Phase 3b)
-    roots, reported = _lowered(model, scenarios, output_times)
     first = candidates[0]
 
     def finite_difference() -> Result[ScenarioPullback]:

@@ -567,7 +567,8 @@ def test_scenario_expression_over_a_fitted_name_is_differentiated(
     jac = np.asarray(joint.jacobian(point), dtype=float)
     fd = np.zeros_like(jac)
     for j, k in enumerate(point):
-        h = 1e-6 * max(1.0, abs(point[k]))
+        # a step of 1e-6 would amplify the solver's error of 1e-8 to 1e-2
+        h = 1e-4 * max(1.0, abs(point[k]))
         up = np.asarray(joint.residuals(point | {k: point[k] + h}), dtype=float)
         down = np.asarray(joint.residuals(point | {k: point[k] - h}), dtype=float)
         fd[:, j] = (up - down) / (2 * h)

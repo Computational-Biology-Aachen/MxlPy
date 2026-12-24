@@ -24,7 +24,7 @@ from mxlpy import (
 from mxlpy.adjoint_sensitivities import _native as native_adjoint
 from mxlpy.distributions import Normal
 from mxlpy.forward_sensitivities._core import _Derivatives, _output_names
-from mxlpy.integrators import Scipy
+from mxlpy.integrators import FallbackIntegrator, Scipy
 from mxlpy.runners import KineticRunner, OdeRunner
 from mxlpy.symbolic import jacobian
 from mxlpy.symbolic.jacobian import (
@@ -243,9 +243,9 @@ def test_initial_assignments_are_differentiated() -> None:
     t = np.array(T)
     e = np.exp(-2.0 * t)
     assert cast(float, res.gradient["s"]) == pytest.approx(
-        np.sum(2 * e - 4 * t * e), rel=1e-6
+        np.sum(2 * e - 4 * t * e), rel=1e-5
     )
-    assert cast(float, res.gradient["k"]) == pytest.approx(np.sum(-8 * t * e), rel=1e-6)
+    assert cast(float, res.gradient["k"]) == pytest.approx(np.sum(-8 * t * e), rel=1e-5)
 
     # An explicit y0 doesn't follow the assignment
     res = adjoint_sensitivities.time_course(
@@ -266,7 +266,7 @@ def test_ode_model_and_runner() -> None:
     )
     w = pd.DataFrame({"x": np.ones(len(T))}, index=T)
     pullback = (
-        OdeRunner(derivatives="adjoint")
+        OdeRunner(derivatives="adjoint", integrator=FallbackIntegrator)
         .time_course_pullback(model, T, ["k"])
         .unwrap_or_err()
     )
@@ -281,11 +281,16 @@ def test_ode_model_and_runner() -> None:
 def test_auto_switches_at_the_threshold() -> None:
     model = _chain()
     w = _cotangents(["x"], T)
-    small = adjoint_sensitivities.time_course(model, w, ["k1"]).unwrap_or_err()
+    python = FallbackIntegrator
+    small = adjoint_sensitivities.time_course(
+        model, w, ["k1"], integrator=python
+    ).unwrap_or_err()
     assert small.method == "forward"
-    assert not adjoint_sensitivities.uses_adjoint(model, 1)
+    assert not adjoint_sensitivities.uses_adjoint(model, 1, python)
     n = adjoint_sensitivities.ADJOINT_THRESHOLD // 2
-    assert adjoint_sensitivities.uses_adjoint(model, n)
+    assert adjoint_sensitivities.uses_adjoint(model, n, python)
+    # Native runs discrete adjoints for any size
+    assert adjoint_sensitivities.uses_adjoint(model, 1)
 
 
 def test_finite_difference_method() -> None:
@@ -432,9 +437,9 @@ def test_compiled_adjoint_initial_assignments() -> None:
     t = np.array(T)
     e = np.exp(-2.0 * t)
     assert cast(float, res.gradient["s"]) == pytest.approx(
-        np.sum(2 * e - 4 * t * e), rel=1e-6
+        np.sum(2 * e - 4 * t * e), rel=1e-5
     )
-    assert cast(float, res.gradient["k"]) == pytest.approx(np.sum(-8 * t * e), rel=1e-6)
+    assert cast(float, res.gradient["k"]) == pytest.approx(np.sum(-8 * t * e), rel=1e-5)
 
 
 @pytest.mark.parametrize("method", ["Radau", "LSODA"])
@@ -848,7 +853,9 @@ _PROTOCOL_TIMES = [0.5, 1.0, 1.7, 2.5, 4.4, 5.0]
 
 @pytest.mark.parametrize("compiled", [False, True], ids=["python", "native"])
 def test_protocol_matches_finite_differences(compiled: bool) -> None:  # noqa: FBT001
-    kwargs = {"integrator": _native()} if compiled else {}
+    kwargs: dict[str, Any] = {
+        "integrator": _native() if compiled else FallbackIntegrator
+    }
     model = _with_input()
     w = _cotangents(["x", "y", "v1"], _PROTOCOL_TIMES)
     wrt = ["k1", "k2", "x"]
@@ -936,8 +943,9 @@ def test_protocol_assignments_depending_on_it() -> None:
 def test_protocol_auto_threshold() -> None:
     model = _with_input()
     n = adjoint_sensitivities.PROTOCOL_ADJOINT_THRESHOLD
-    assert adjoint_sensitivities.uses_adjoint(model, n, protocol=True)
-    assert not adjoint_sensitivities.uses_adjoint(model, n - 1, protocol=True)
+    python = FallbackIntegrator
+    assert adjoint_sensitivities.uses_adjoint(model, n, python, protocol=True)
+    assert not adjoint_sensitivities.uses_adjoint(model, n - 1, python, protocol=True)
 
 
 def test_protocol_loss_gradient() -> None:

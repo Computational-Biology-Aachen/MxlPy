@@ -3,8 +3,9 @@
 """Integrator Package.
 
 This package provides integrators for solving ordinary differential equations (ODEs).
-The default integrator is the first one available of Assimulo (conda only),
-Sundials (`mxlpy[sundials]`) and Scipy. Both Assimulo and Sundials run CVODE.
+The default integrator is `Auto`: `Native` if it can compile the model, else
+`FallbackIntegrator`, the first one available of Assimulo (conda only), Sundials
+(`mxlpy[sundials]`) and Scipy. Native runs CVODE, like Assimulo and Sundials.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import contextlib
 from typing import TYPE_CHECKING
 
 from .abstract import IntegratorProtocol, IntegratorType
+from .int_auto import Auto, resolve_integrator
 from .int_scipy import Scipy
 from .utils import (
     DetectOscillations,
@@ -23,17 +25,19 @@ from .utils import (
     no_oscillation_detection,
 )
 
-DefaultIntegrator: type = Scipy
+FallbackIntegrator: type = Scipy
 
 # Assimulo and sundials4py are optional dependencies
 with contextlib.suppress(ImportError):
     from .int_sundials import Sundials
 
-    DefaultIntegrator = Sundials
+    FallbackIntegrator = Sundials
 with contextlib.suppress(ImportError):
     from .int_assimulo import Assimulo
 
-    DefaultIntegrator = Assimulo
+    FallbackIntegrator = Assimulo
+
+DefaultIntegrator: type = Auto
 
 if TYPE_CHECKING:
     from .int_diffrax import Diffrax
@@ -63,10 +67,12 @@ def __getattr__(name: str) -> object:
 
 __all__ = [
     "Assimulo",
+    "Auto",
     "DefaultIntegrator",
     "DetectOscillations",
     "DetectOscillationsScipY",
     "Diffrax",
+    "FallbackIntegrator",
     "IntegratorProtocol",
     "IntegratorType",
     "Native",
@@ -76,4 +82,5 @@ __all__ = [
     "detect_oscillations",
     "detect_oscillations_scipy",
     "no_oscillation_detection",
+    "resolve_integrator",
 ]

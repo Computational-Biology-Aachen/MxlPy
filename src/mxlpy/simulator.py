@@ -139,7 +139,7 @@ class Simulator(Generic[M]):
             Initial conditions for the model variables.
             If None, the initial conditions are obtained from the model.
         integrator
-            The integrator to use for the simulation.
+            The integrator to use for the simulation. Defaults to `Auto`.
         use_jacobian
             Whether to use the Jacobian for the simulation.
         test_run : bool, optional

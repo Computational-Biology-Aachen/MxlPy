@@ -19,7 +19,7 @@ from mxlpy._computed_names import (
     _free_parameters,
 )
 from mxlpy._kinetic_builder import KineticModelBuilder
-from mxlpy.integrators import DefaultIntegrator
+from mxlpy.integrators import DefaultIntegrator, resolve_integrator
 from mxlpy.integrators._events import event_parameters, model_events
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.parallel import parallelise
@@ -1107,7 +1107,7 @@ def time_course(
 
     """
     time_points = np.asarray(time_points, dtype=float)
-    integrator = DefaultIntegrator if integrator is None else integrator
+    integrator = resolve_integrator(integrator or DefaultIntegrator, model)
     setup, outputs = _resolve(
         model,
         wrt,
@@ -1257,7 +1257,7 @@ def steady_state(
         Steady-state values and their sensitivities (a single row)
 
     """
-    integrator = DefaultIntegrator if integrator is None else integrator
+    integrator = resolve_integrator(integrator or DefaultIntegrator, model)
     setup, outputs = _resolve(
         model,
         wrt,

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from mxlpy.plot import FigAx, FigAxs
     from mxlpy.types import Array, ArrayLike
 
+from mxlpy.integrators import DefaultIntegrator, resolve_integrator
 from mxlpy.integrators._native.compiled import NativeBackendUnusable
 from mxlpy.types import AnyModel
 
@@ -191,7 +192,12 @@ def _forward_response_coefficients(
     try:
         if capped and (
             reason := _native_too_large(
-                cast(Any, model), to_scan, getattr(runner, "integrator", None)
+                cast(Any, model),
+                to_scan,
+                resolve_integrator(
+                    getattr(runner, "integrator", None) or DefaultIntegrator,
+                    cast(Any, model),
+                ),
             )
         ):
             _LOGGER.debug("Response coefficients by finite differences, as %s", reason)

@@ -14,6 +14,7 @@ import pytest
 
 import mxlpy
 from mxlpy import KineticModelBuilder, NNActivation, OdeModelBuilder, Simulator, fns
+from mxlpy.integrators import FallbackIntegrator
 from mxlpy.meta import (
     generate_latex_diff,
     generate_latex_document,
@@ -96,8 +97,11 @@ def _assert_same(model: KineticModelBuilder, copy: KineticModelBuilder) -> None:
         assert other.h0_assignments.keys() == block.h0_assignments.keys()
         for field in ("input_scales", "output_scales", "readout", "h0"):
             np.testing.assert_array_equal(getattr(other, field), getattr(block, field))
-    a = Simulator(model).simulate_time_course(T).get_result().unwrap_or_err()
-    b = Simulator(copy).simulate_time_course(T).get_result().unwrap_or_err()
+    # One integrator for both, as `Auto` can't compile the generated functions
+    python = FallbackIntegrator
+    a = Simulator(model, integrator=python).simulate_time_course(T).get_result()
+    b = Simulator(copy, integrator=python).simulate_time_course(T).get_result()
+    a, b = a.unwrap_or_err(), b.unwrap_or_err()
     expected = a.variables.to_numpy()
     # max absolute error of each variable relative to its largest magnitude
     rel = np.max(np.abs(b.variables.to_numpy() - expected), axis=0) / np.max(

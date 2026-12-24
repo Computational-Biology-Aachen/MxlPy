@@ -17,7 +17,7 @@ Key Features:
 Core Components:
     Model: Core class for metabolic model representation
     Simulator: Handles model simulation and integration
-    DefaultIntegrator: Standard ODE solver implementation
+    DefaultIntegrator: Standard ODE solver, `Auto`
     LabelMapper: Maps between model components and labels
     Cache: Performance optimization through result caching
 
@@ -87,7 +87,7 @@ from ._ode_builder import OdeModelBuilder
 from ._steady_state_builder import SteadyStateModelBuilder
 from .composition import compose
 from .dsl import from_dsl
-from .integrators import DefaultIntegrator, Scipy
+from .integrators import Auto, DefaultIntegrator, Scipy
 from .integrators.abstract import AbstractIntegrator, IntegratorProtocol
 from .label_map import LabelMapper
 from .linear_label_map import LinearLabelMapper
@@ -179,6 +179,7 @@ __all__ = [
     "AbstractSurrogate",
     "Annotation",
     "Assimulo",
+    "Auto",
     "Cache",
     "Conflict",
     "DefaultIntegrator",

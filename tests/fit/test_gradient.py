@@ -1,5 +1,7 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+from dataclasses import replace
+from functools import partial
 from typing import Literal, cast
 
 import numpy as np
@@ -19,6 +21,7 @@ from mxlpy.fit._gradient import GradientResidual, _TransformedGradient, transfor
 from mxlpy.fit.abstract import _Settings
 from mxlpy.fit.residuals import steady_state_residual, time_course_residual
 from mxlpy.forward_sensitivities import ForwardSensitivities
+from mxlpy.integrators import Auto
 from mxlpy.minimizers import FixedNMinimizer, GlobalScipyMinimizer
 from mxlpy.minimizers.abstract import MinimizerProtocol
 from mxlpy.runners import KineticRunner, default_runner
@@ -476,11 +479,14 @@ def test_least_squares_clips_infeasible_start() -> None:
 
 
 def test_gauss_newton_hessian_matches_numeric_close_to_optimum() -> None:
-    residual = GradientResidual(time_course_residual, _settings(fit.mean_squared))
+    # the numeric Hessian differences gradients, which needs a tight solve
+    runner = KineticRunner(integrator=partial(Auto, rtol=1e-11, atol=1e-13))
+    settings = replace(_settings(fit.mean_squared), runner=runner)
+    residual = GradientResidual(time_course_residual, settings)
     at = {k: v * 1.0001 for k, v in TRUE.items()}
     numeric = []
     for k, v in at.items():
-        h = 1e-5 * v
+        h = 1e-4 * v
         numeric.append(
             (residual.gradient(at | {k: v + h}) - residual.gradient(at | {k: v - h}))
             / (2 * h)

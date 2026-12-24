@@ -49,6 +49,7 @@ from mxlpy import adjoint_sensitivities, forward_sensitivities
 from mxlpy._kinetic_builder import KineticModelBuilder
 from mxlpy._ode_builder import OdeModelBuilder
 from mxlpy._steady_state_builder import SteadyStateModelBuilder
+from mxlpy.integrators import DefaultIntegrator, resolve_integrator
 from mxlpy.integrators.utils import OscillationDetector, no_oscillation_detection
 from mxlpy.simulation import Evaluation, OdeSimulation, Simulation
 from mxlpy.simulator import Simulator
@@ -179,7 +180,7 @@ class _IntegratingRunner[
     Parameters
     ----------
     integrator
-        Integrator to use. Defaults to `mxlpy.integrators.DefaultIntegrator`.
+        Integrator to use. Defaults to `mxlpy.integrators.DefaultIntegrator` (`Auto`).
     tolerance
         Tolerance of the steady-state calculation.
     rel_norm
@@ -455,23 +456,24 @@ def default_runner(
 
 
 def precompile(runner: object, model: object) -> None:
-    """Compile a model for a `Native` integrator in this process, if it uses one.
+    """Compile a model for a `Native` (or `Auto`) integrator in this process.
 
     Call this before running the model in parallel: `parallelise` sends the
     compiled code to its workers, so they don't each compile it themselves.
     """
-    if (native := sys.modules.get("mxlpy.integrators.int_native")) is None:
-        return
     if not isinstance(runner, _IntegratingRunner) or not isinstance(
         model, KineticModelBuilder | OdeModelBuilder
     ):
         return
-    if (integrator := runner.integrator) is None:
+    # Errors are left to the workers, which report them like without precompiling.
+    integrator = runner.integrator or DefaultIntegrator
+    with contextlib.suppress(Exception):
+        integrator = resolve_integrator(integrator, model)
+    if (native := sys.modules.get("mxlpy.integrators.int_native")) is None:
         return
     base = integrator.func if isinstance(integrator, partial) else integrator
     if not (isinstance(base, type) and issubclass(base, native.Native)):
         return
     y0 = model.get_initial_conditions()
-    # Errors are left to the workers, which report them like without precompiling.
     with contextlib.suppress(Exception):
         integrator(model, tuple(y0[k] for k in model.get_variable_names()), None)

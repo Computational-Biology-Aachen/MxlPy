@@ -860,7 +860,7 @@ class Settings:
 
 
 def solver_settings(integrator: IntegratorType) -> Settings:
-    """The C executor's settings of a `Native` (or `NativeOrScipy`) integrator.
+    """The C executor's settings of a `Native`, `Auto` or `NativeOrScipy` integrator.
 
     Raises `NativeUnsupported` for other integrators and methods, and without
     a Native backend installed (its install hint).
@@ -870,6 +870,7 @@ def solver_settings(integrator: IntegratorType) -> Settings:
         radau5_tolerances,
     )
     from mxlpy.forward_sensitivities._core import _unwrap  # noqa: PLC0415
+    from mxlpy.integrators import Auto  # noqa: PLC0415
     from mxlpy.integrators._native.compiled import (  # noqa: PLC0415
         native_module,
         native_options,
@@ -880,16 +881,21 @@ def solver_settings(integrator: IntegratorType) -> Settings:
     base, keywords = _unwrap(integrator)
     kwargs = cast("dict[str, Any]", keywords)
     get: Callable[[str], Any]
-    if base is NativeOrScipy:
-        method = str(kwargs["method"])
-        rtol, atol = float(kwargs["rtol"]), float(kwargs["atol"])
+    if base is NativeOrScipy or base is Auto:
+        if base is Auto:
+            method = "CVODE_BDF"
+            rtol = float(kwargs.get("rtol", Auto.rtol))
+            atol = float(kwargs.get("atol", Auto.atol))
+        else:
+            method = str(kwargs["method"])
+            rtol, atol = float(kwargs["rtol"]), float(kwargs["atol"])
         if method == "Radau":
             rtol, atol = radau5_tolerances(rtol, atol)
         try:
             backend = _pick_backend()
         except ImportError as e:
             raise NativeUnsupported(str(e)) from e
-        fallback = True
+        fallback = base is NativeOrScipy
         get = partial(getattr, Native)
     else:
         backend, get = native_options(integrator)

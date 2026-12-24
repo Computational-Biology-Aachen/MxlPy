@@ -26,6 +26,7 @@ import pytest
 
 from mxlpy import InitialAssignment, Model, analysis, fns
 from mxlpy.analysis import _conditions
+from mxlpy.integrators import FallbackIntegrator
 from mxlpy.runners import default_runner
 
 FIXTURE = Path(__file__).parent / "conditions-golden.json"
@@ -175,9 +176,11 @@ def _record() -> dict[str, Any]:
             key = f"{name}{'_assigned' if assigned else ''}"
             t = None if times is None else np.asarray(times)
             m = _model(assigned=assigned)
-            sim = _conditions.simulate(m, scenarios[name], t, default_runner(m))
+            # the golden values are those of this integrator
+            runner = type(default_runner(m))(integrator=FallbackIntegrator)
+            sim = _conditions.simulate(m, scenarios[name], t, runner)
             sens = _conditions.sensitivities(
-                m, scenarios[name], t, WRT, default_runner(m)
+                m, scenarios[name], t, WRT, runner
             ).unwrap_or_err()
             out[key] = {
                 "values": _frame(sim.unwrap_or_err().get_combined()),

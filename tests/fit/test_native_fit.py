@@ -14,6 +14,7 @@ from mxlpy import (
     InitialAssignment,
     KineticModelBuilder,
     OdeModelBuilder,
+    Scipy,
     Simulator,
     fit,
     fns,
@@ -939,16 +940,19 @@ def test_check_failures_are_retried_at_other_start_values(
 
     monkeypatch.setattr(compiled, "check_tangents", failing)
     model, data = _model(), _data()
+    # The scipy fallback would check Native's sensitivities of its own
+    runner = KineticRunner(integrator=Scipy)
+    fit_ = partial(fit.time_course, data=data, minimizer=NATIVE, runner=runner)
     with caplog.at_level(logging.WARNING):
-        fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+        fit_(model, p0=P0).unwrap_or_err()
     assert "not finite at y0" in caplog.text
     # Same start values, same check: its failure is cached
-    fit.time_course(model, p0=P0, data=data, minimizer=NATIVE).unwrap_or_err()
+    fit_(model, p0=P0).unwrap_or_err()
     assert len(calls) == 1
     caplog.clear()
     p0 = {k: v * 1.1 for k, v in P0.items()}
     with caplog.at_level(logging.WARNING):
-        res = fit.time_course(model, p0=p0, data=data, minimizer=NATIVE)
+        res = fit_(model, p0=p0)
     assert len(calls) == 2
     _assert_native(caplog, backend)
     for k, v in TRUE.items():

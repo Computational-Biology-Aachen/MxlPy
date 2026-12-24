@@ -77,6 +77,8 @@ _SHARED_SIZE = 128
 _SHARED_BYTES = 256 * 2**20
 # Central differences of the compiled model agree with an exact Jacobian to ~1e-8
 _JAC_CHECK_RTOL = 1e-5
+# Second step of `derivatives_agree`, relative to `check_step`
+_COARSE_STEP = 100.0
 # Outputs and Jacobian checks (the rhs check uses utils.RHS_CHECK_*)
 _CHECK_RTOL = 1e-8
 _CHECK_STATES = 3
@@ -375,17 +377,23 @@ def checked_entries(got: Array, expected: Array, *, strict: bool) -> NDArray[np.
 
 
 def central_differences(
-    f: Callable[[Array, Array], Array], y: Array, pars: Array, columns: list[int]
+    f: Callable[[Array, Array], Array],
+    y: Array,
+    pars: Array,
+    columns: list[int],
+    *,
+    scale: float = 1.0,
 ) -> Array:
     """Central differences of `f(y, pars)` w.r.t. `z = (y, pars)`.
 
-    One column per index into `z`, with value-relative steps (`check_step`).
+    One column per index into `z`, with value-relative steps (`check_step`) times
+    `scale`.
     """
     n = len(y)
     z = np.concatenate([y, pars])
     out = []
     for j in columns:
-        h = check_step(float(z[j]))
+        h = scale * check_step(float(z[j]))
         dz = np.zeros_like(z)
         dz[j] = h
         up, down = z + dz, z - dz
@@ -394,13 +402,25 @@ def central_differences(
 
 
 def derivatives_agree(
-    got: Array, expected: Array, *, strict: bool, rtol: float
+    got: Array,
+    differences: Callable[[float], Array],
+    *,
+    strict: bool,
+    rtol: float,
 ) -> bool | None:
     """Whether compiled derivatives match central differences, None if none compare.
 
     Compares the entries `checked_entries` selects, with an absolute tolerance
-    relative to the largest expected value.
+    relative to the largest expected value. `differences` takes the factor of the
+    step: entries disagreeing at 1 are differenced again with 100 times the step,
+    where values close to zero (e.g. a hidden state starting at 1e-6) aren't
+    rounding noise. A wrong derivative disagrees with both.
     """
+    expected = differences(1.0)
+    if not np.allclose(got, expected, rtol=rtol, atol=0.0):
+        coarse = differences(_COARSE_STEP)
+        closer = np.abs(coarse - got) < np.abs(expected - got)
+        expected = np.where(closer, coarse, expected)
     mask = checked_entries(got, expected, strict=strict)
     if not mask.any():
         return None

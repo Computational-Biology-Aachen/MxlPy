@@ -139,8 +139,13 @@ def _check_adjoint(
     columns = [*range(n), *(n + k for k in theta)]
     for i, y in enumerate(check_states(y0, 2, seed=0)):
         dlam, dtheta = adjoint.adjoint(0.0, y, lam, pars, len(theta))
-        df = central_differences(lambda x, p: plain.rhs(0.0, x, p), y, pars, columns)
-        expected = -(lam @ df)
+
+        def expected(scale: float, y: Array = y) -> Array:
+            df = central_differences(
+                lambda x, p: plain.rhs(0.0, x, p), y, pars, columns, scale=scale
+            )
+            return -(lam @ df)
+
         got = np.concatenate([dlam, dtheta[: len(theta)]])
         agree = derivatives_agree(got, expected, strict=i == 0, rtol=CHECK_RTOL)
         if agree is None:

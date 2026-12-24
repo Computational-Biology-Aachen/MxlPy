@@ -19,10 +19,21 @@ import sympy
 from scipy.integrate import simpson
 
 import mxlpy
-from mxlpy import InitialAssignment, Model, OdeModelBuilder, Scipy, Simulator, scan
+from mxlpy import (
+    InitialAssignment,
+    Model,
+    Native,
+    OdeModelBuilder,
+    Scipy,
+    Simulator,
+    fns,
+    forward_sensitivities,
+    scan,
+)
 from mxlpy.fns import constant, mass_action_1s, mass_action_2s, twice
 from mxlpy.integrators import int_native
 from mxlpy.integrators._native import differentiate
+from mxlpy.integrators._native.backends import installed
 from mxlpy.integrators._native.lower import content_key, lower
 from mxlpy.integrators.int_native import NativeLoweringError
 from mxlpy.parallel import parallelise
@@ -1112,3 +1123,25 @@ def test_wasm_solve_trap_rebuilds_the_runtime() -> None:
     idid, after = solve()
     assert idid > 0
     np.testing.assert_array_equal(after, before)
+
+
+@pytest.mark.parametrize("backend", installed())
+def test_strided_time_points_of_sensitivities(backend: str) -> None:
+    """`times[::2]` is a view, whose pointer C would read the skipped values from."""
+    model = (
+        Model()
+        .add_variable("x", 1.0)
+        .add_parameter("k", 1.0)
+        .add_reaction("v", fns.mass_action_1s, args=["x", "k"], stoichiometry={"x": -1})
+    )
+    times = np.linspace(0.0, 4.0, 9)[::2]
+    res = forward_sensitivities.time_course(
+        model,
+        times,
+        ["k"],
+        method="forward",
+        integrator=partial(Native, backend=backend),  # type: ignore[arg-type]
+    ).unwrap_or_err()
+    np.testing.assert_allclose(
+        res.derivatives["k"]["x"], -times * np.exp(-times), rtol=1e-5, atol=1e-8
+    )

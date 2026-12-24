@@ -20,6 +20,7 @@ import pytest
 from mxlpy import (
     KineticModelBuilder,
     OdeModelBuilder,
+    Scipy,
     Simulator,
     adjoint_sensitivities,
 )
@@ -28,6 +29,7 @@ from mxlpy.fit._gradient import GradientResidual
 from mxlpy.fit.abstract import _Settings
 from mxlpy.fit.losses import mean_squared
 from mxlpy.fit.residuals import time_course_residual
+from mxlpy.integrators.int_native import derivatives_agree
 from mxlpy.runners import KineticRunner
 from mxlpy.symbolic.jacobian import all_parameter_values
 from tests.test_adjoint_sensitivities import (
@@ -196,7 +198,7 @@ def test_tape_limit() -> None:
 def test_discrete_needs_native() -> None:
     with pytest.raises(ValueError, match="Native"):
         adjoint_sensitivities.time_course_pullback(
-            _chain(), T, ["k1"], method="discrete_adjoint"
+            _chain(), T, ["k1"], method="discrete_adjoint", integrator=Scipy
         )
 
 
@@ -443,3 +445,16 @@ def test_wasm_tape_lost_to_a_rebuild_fails_loudly() -> None:
     got = cast("tuple[Any, Any]", fresh.backward(w))
     for g, e in zip(got, expected, strict=True):
         np.testing.assert_array_equal(g, e)
+
+
+def test_check_accepts_states_close_to_zero() -> None:
+    """A relative step of a state at 1e-6 measures rounding noise only."""
+    point = np.array([1e-6])
+
+    def differences(scale: float) -> np.ndarray:
+        h = scale * 1e-6 * point[0]
+        return (np.exp(point + h) - np.exp(point - h)) / (2 * h)
+
+    exact = np.exp(point)
+    assert derivatives_agree(exact, differences, strict=True, rtol=1e-5)
+    assert not derivatives_agree(1.01 * exact, differences, strict=True, rtol=1e-5)

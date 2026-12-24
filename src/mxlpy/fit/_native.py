@@ -43,6 +43,7 @@ from mxlpy.fit.penalties import (
     _prior_row,
 )
 from mxlpy.fit.residuals import _apply_updates, scenario_residual
+from mxlpy.integrators import Auto, DefaultIntegrator
 from mxlpy.integrators._events import model_events
 from mxlpy.integrators._native.calls import Arg, call_llvm, call_wasm, pointers
 from mxlpy.integrators._native.compiled import (
@@ -704,9 +705,11 @@ def _solver_settings(runner: object) -> tuple[str, int, float, float]:
             backend = _pick_backend()
         except ImportError as e:
             raise NativeUnsupported(str(e)) from e
-        base, keywords = unwrap_integrator(integrator)  # type: ignore[arg-type]
+        base, keywords = unwrap_integrator(integrator or DefaultIntegrator)  # type: ignore[arg-type]
         kwargs = cast(dict[str, Any], keywords)
         defaults: Any = Native
+        if base is Auto:
+            kwargs = {"method": "CVODE_BDF"} | kwargs
         if _is_sundials(cast(Any, base)):
             defaults = base
             method = kwargs.get("method", cast(Any, base).method)

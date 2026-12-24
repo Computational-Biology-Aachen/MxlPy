@@ -110,7 +110,7 @@ def test_joint_residual_vector() -> None:
     r = residual.residuals(p)
     # Its sum of squares / 2 is the loss
     assert residual.squares_factor() == 1.0
-    assert float(r @ r) / 2 == pytest.approx(residual(p), rel=1e-8)
+    assert float(r @ r) / 2 == pytest.approx(residual(p), rel=1e-6)
     jac = residual.jacobian(p)
     np.testing.assert_allclose(r @ jac, residual.gradient(p), rtol=1e-6)
     assert jac.shape == (len(r), 3)

@@ -906,7 +906,9 @@ class ForwardCarrier:
             _resume,
             _steady_state_sensitivities,
         )
+        from mxlpy.integrators import resolve_integrator  # noqa: PLC0415
 
+        integrator = resolve_integrator(integrator, model)
         names = self.setup.var_names
         x0 = np.array([cp.variables[k] for k in names], dtype=float)
         s0 = self.s if self.s is not None else self.setup.s0
@@ -1308,7 +1310,7 @@ class AdjointRecorder:
         self._clock = dict(clock)
 
     def _parameters(self, model: DynamicModel) -> list[str]:
-        free = model.get_parameter_values()
+        free = model.get_addressable_names()  # parameters and network weights
         wanted = [*self.wrt, *sorted(self.relevant - set(self.wrt))]
         return [k for k in wanted if k in free]
 

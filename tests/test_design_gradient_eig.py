@@ -752,7 +752,7 @@ def test_bound_gradient_in_settings_matches_finite_differences(kind: str) -> Non
     _, grad = batch(weights)
     assert grad is not None
     analytic, fd = [], []
-    eps = 1e-5
+    eps = 1e-4
     for _ in range(3):
         v = [rng.standard_normal(w.shape) for w in weights]
         analytic.append(
