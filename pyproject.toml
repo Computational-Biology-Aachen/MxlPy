@@ -9,6 +9,7 @@ dev = [
     "httpx2>=2.16.2",                   # starlette's TestClient
     "jupyter>=1.1.1",
     "line-profiler>=5.0.0",
+    "mike>=2.1.3",
     "mkdocs-jupyter>=0.25.1",
     "mkdocs-material>=9.5.42",
     "mkdocs>=1.6.1,<2.0.0",
@@ -38,11 +39,12 @@ classifiers = [
     "Operating System :: POSIX",
     "Operating System :: Unix",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: Software Development",
 ]
 dependencies = [
@@ -51,7 +53,6 @@ dependencies = [
     "latexify-py>=0.4.4",
     "loky>=3.4",
     "matplotlib>=3.9.2",
-    "mike>=2.1.3",
     "more-itertools>=10.5.0",
     "networkx>=3.0",
     "numpy>=2.1.2",
@@ -72,8 +73,22 @@ dependencies = [
     "typing-extensions>=4.12.2",
     "wadler-lindig>=0.1.7",
 ]
-description = "A package to build metabolic models"
-keywords = ["metabolic", "modelling", "ode"]
+description = "Build, simulate, fit and analyse ODE and kinetic models in Python, and combine them with machine learning"
+keywords = [
+    "ode",
+    "kinetic-modeling",
+    "systems-biology",
+    "parameter-estimation",
+    "parameter-fitting",
+    "metabolic-modeling",
+    "metabolic-control-analysis",
+    "sensitivity-analysis",
+    "identifiability",
+    "sbml",
+    "mechanistic-learning",
+    "hybrid-modeling",
+    "universal-differential-equations",
+]
 license = "MIT"
 # Solvers compiled into src/mxlpy/integrators/_native/assets/solvers.wasm.
 license-files = ["LICENSE", "src/mxlpy/integrators/_native/assets/*.txt"]
@@ -105,6 +120,12 @@ sundials = [
 ]
 tensorflow = ["tensorflow>=2.19.0"]
 torch = ["torch>=2.5.1"]
+
+[project.urls]
+Documentation = "https://cpbl.rwth-aachen.de/MxlPy/latest/"
+Repository = "https://github.com/Computational-Biology-Aachen/MxlPy"
+Issues = "https://github.com/Computational-Biology-Aachen/MxlPy/issues"
+Paper = "https://doi.org/10.1093/bioadv/vbaf294"
 
 [project.scripts]
 mxlpy = "mxlpy.cli:main"

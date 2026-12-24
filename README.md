@@ -18,7 +18,31 @@
 [![PyPI Downloads](https://static.pepy.tech/badge/mxlpy)](https://pepy.tech/projects/mxlpy)
 [![mxl-e2e](https://img.shields.io/github/actions/workflow/status/Computational-Biology-Aachen/MxlPy/e2e.yml?branch=main&label=mxl-e2e&style=flat-square)](https://github.com/Computational-Biology-Aachen/MxlPy/actions/workflows/e2e.yml)
 
-MxlPy (pronounced "em axe el pie") is a Python package for mechanistic learning (Mxl) - the combination of mechanistic modeling and machine learning to deliver explainable, data-informed solutions.
+MxlPy (pronounced "em axe el pie") is a Python package to build, simulate, fit and analyse ODE and kinetic models, and to combine them with machine learning (mechanistic learning, Mxl) for explainable, data-informed solutions.
+
+```python
+from mxlpy import Model, Simulator, fns
+
+model = (
+    Model()
+    .add_variables({"S": 10.0, "P": 0.0})
+    .add_parameters({"k": 0.5})
+    .add_reaction(
+        "v", fns.mass_action_1s, args=["S", "k"], stoichiometry={"S": -1, "P": 1}
+    )
+)
+
+concentrations, fluxes = Simulator(model).simulate(10).get_result().unwrap_or_err()
+concentrations.plot()
+```
+
+Use it to
+[fit parameters to data](https://cpbl.rwth-aachen.de/MxlPy/latest/fitting.html),
+[scan parameters](https://cpbl.rwth-aachen.de/MxlPy/latest/scans.html),
+run [metabolic control analysis](https://cpbl.rwth-aachen.de/MxlPy/latest/mca.html) and
+[sensitivity analysis](https://cpbl.rwth-aachen.de/MxlPy/latest/sensitivity.html),
+check [identifiability](https://cpbl.rwth-aachen.de/MxlPy/latest/parameter_identifiability.html)
+or train [universal differential equations](https://cpbl.rwth-aachen.de/MxlPy/latest/mxl-ude.html).
 
 ## Documentation
 

@@ -1525,7 +1525,7 @@ dependencies = [
     { name = "nbformat" },
     { name = "packaging" },
     { name = "prometheus-client" },
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "pyzmq" },
     { name = "send2trash" },
     { name = "terminado" },
@@ -1543,7 +1543,7 @@ name = "jupyter-server-terminals"
 version = "0.5.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "terminado" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f4/a7/bcd0a9b0cbba88986fe944aaaf91bfda603e5a50bda8ed15123f381a3b2f/jupyter_server_terminals-0.5.4.tar.gz", hash = "sha256:bbda128ed41d0be9020349f9f1f2a4ab9952a73ed5f5ac9f1419794761fb87f5", size = 31770, upload-time = "2026-01-14T16:53:20.213Z" }
@@ -2433,7 +2433,6 @@ dependencies = [
     { name = "latexify-py" },
     { name = "loky" },
     { name = "matplotlib" },
-    { name = "mike" },
     { name = "more-itertools" },
     { name = "networkx" },
     { name = "numpy" },
@@ -2470,8 +2469,8 @@ lab = [
     { name = "uvicorn" },
 ]
 native = [
-    { name = "mxlpy-native", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'ARM64' and sys_platform == 'win32')" },
-    { name = "wasmtime", marker = "(platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64') or (platform_machine == 'AMD64' and sys_platform == 'darwin') or (platform_machine == 'ARM64' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and sys_platform == 'darwin') or (platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine == 'AMD64' and sys_platform == 'linux') or (platform_machine == 'ARM64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32'" },
+    { name = "wasmtime", marker = "platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and (sys_platform == 'darwin' or sys_platform == 'linux') or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and (sys_platform == 'darwin' or sys_platform == 'win32') or platform_machine == 'arm64' and (sys_platform == 'linux' or sys_platform == 'win32') or sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'" },
 ]
 native-wasm = [
     { name = "wasmtime" },
@@ -2480,7 +2479,7 @@ sr = [
     { name = "pysr" },
 ]
 sundials = [
-    { name = "sundials4py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86' and sys_platform == 'win32') or sys_platform == 'darwin'" },
+    { name = "sundials4py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'x86') and sys_platform == 'win32' or sys_platform == 'darwin'" },
 ]
 tensorflow = [
     { name = "tensorflow" },
@@ -2497,6 +2496,7 @@ dev = [
     { name = "httpx2" },
     { name = "jupyter" },
     { name = "line-profiler" },
+    { name = "mike" },
     { name = "mkdocs" },
     { name = "mkdocs-jupyter" },
     { name = "mkdocs-material" },
@@ -2522,9 +2522,8 @@ requires-dist = [
     { name = "latexify-py", specifier = ">=0.4.4" },
     { name = "loky", specifier = ">=3.4" },
     { name = "matplotlib", specifier = ">=3.9.2" },
-    { name = "mike", specifier = ">=2.1.3" },
     { name = "more-itertools", specifier = ">=10.5.0" },
-    { name = "mxlpy-native", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'native')", specifier = ">=0.21.0" },
+    { name = "mxlpy-native", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'native' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and sys_platform == 'win32' and extra == 'native'", specifier = ">=0.21.0" },
     { name = "networkx", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.1.2" },
     { name = "optax", marker = "extra == 'jax'", specifier = ">=0.2.5" },
@@ -2539,7 +2538,7 @@ requires-dist = [
     { name = "scipy", specifier = ">=1.14.1" },
     { name = "seaborn", specifier = ">=0.13.2" },
     { name = "starlette", marker = "extra == 'lab'", specifier = ">=0.46" },
-    { name = "sundials4py", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sundials') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'sundials') or (platform_machine == 'x86' and sys_platform == 'win32' and extra == 'sundials') or (sys_platform == 'darwin' and extra == 'sundials')", specifier = ">=7.9.0" },
+    { name = "sundials4py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'sundials' or (platform_machine == 'AMD64' or platform_machine == 'x86') and sys_platform == 'win32' and extra == 'sundials' or sys_platform == 'darwin' and extra == 'sundials'", specifier = ">=7.9.0" },
     { name = "symbtools", specifier = ">=0.4.0" },
     { name = "sympy", specifier = ">=1.13.1" },
     { name = "sympy2jax", marker = "extra == 'jax'", specifier = ">=0.0.7" },
@@ -2552,7 +2551,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12.2" },
     { name = "uvicorn", marker = "extra == 'lab'", specifier = ">=0.34" },
     { name = "wadler-lindig", specifier = ">=0.1.7" },
-    { name = "wasmtime", marker = "(platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'native') or (platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'ARM64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'arm64' and sys_platform == 'linux' and extra == 'native') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'native') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'native') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'native')", specifier = ">=30" },
+    { name = "wasmtime", marker = "platform_machine != 'AMD64' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'x86_64' and extra == 'native' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and ((sys_platform == 'darwin' and extra == 'native') or (sys_platform == 'linux' and extra == 'native')) or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and ((sys_platform == 'darwin' and extra == 'native') or (sys_platform == 'win32' and extra == 'native')) or platform_machine == 'arm64' and ((sys_platform == 'linux' and extra == 'native') or (sys_platform == 'win32' and extra == 'native')) or sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'native'", specifier = ">=30" },
     { name = "wasmtime", marker = "extra == 'native-wasm'", specifier = ">=30" },
 ]
 provides-extras = ["jax", "keras", "lab", "native", "native-wasm", "sr", "sundials", "tensorflow", "torch"]
@@ -2564,6 +2563,7 @@ dev = [
     { name = "httpx2", specifier = ">=2.16.2" },
     { name = "jupyter", specifier = ">=1.1.1" },
     { name = "line-profiler", specifier = ">=5.0.0" },
+    { name = "mike", specifier = ">=2.1.3" },
     { name = "mkdocs", specifier = ">=1.6.1,<2.0.0" },
     { name = "mkdocs-jupyter", specifier = ">=0.25.1" },
     { name = "mkdocs-material", specifier = ">=9.5.42" },
@@ -4301,7 +4301,7 @@ version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ptyprocess", marker = "os_name != 'nt'" },
-    { name = "pywinpty", marker = "os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "pywinpty", marker = "os_name == 'nt'" },
     { name = "tornado" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/80/1f/d0c49992ee34a211110ff0e1b3fbfbea52dac0a43774bf54690375fdf102/terminado-0.19.0.tar.gz", hash = "sha256:735bfd8122589505f79e3a4f4145b980bbcc2217fe8355afb07f157507e549a4", size = 46854, upload-time = "2026-12-09T19:03:55.263Z" }
@@ -4577,7 +4577,7 @@ version = "0.35.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt' and sys_platform != 'linux'" },
+    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt'" },
     { name = "idna" },
     { name = "outcome" },
     { name = "sniffio" },

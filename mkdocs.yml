@@ -108,6 +108,10 @@ markdown_extensions:
 
 plugins:
   - search
+  # Canonical URLs and the sitemap point at latest/, not at a version that the
+  # release workflow later prunes
+  - mike:
+      canonical_version: latest
   - mkdocs-jupyter:
       ignore_h1_titles: True
       # CI pre-executes the notebooks (scripts/execute_docs.py) and sets this to false
