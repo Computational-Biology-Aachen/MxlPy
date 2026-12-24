@@ -14,6 +14,14 @@ Targets Python 3.12–3.13. Part of a tool family with [MxlBricks](https://githu
 - **DataFrames everywhere.** Simulations, scans, MCA and MC return `pandas` objects, which feed directly into the `plot` and `fit` modules.
 - **Special name `time`.** Use `"time"` in `args` to make a reaction depend on integration time.
 
+## Guides
+
+Complete answers to common questions, each with runnable code:
+
+- [Fit ODE parameters to time-course data](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/fit-ode-parameters.html)
+- [Build a kinetic model of a reaction network](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/build-kinetic-model.html)
+- [SciPy solve_ivp or MxlPy?](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/scipy-solve-ivp-vs-mxlpy.html)
+
 ## Reference map
 
 Each file is a self-contained reference for one topic area:

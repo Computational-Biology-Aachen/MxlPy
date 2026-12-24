@@ -17,6 +17,10 @@ hooks:
 
 nav:
   - About: index.md
+  - Guides:
+      - Fit ODE parameters to data: guides/fit-ode-parameters.ipynb
+      - Build a kinetic model: guides/build-kinetic-model.ipynb
+      - SciPy solve_ivp or MxlPy?: guides/scipy-solve-ivp-vs-mxlpy.ipynb
   - ODE features:
       - Basics: basics.ipynb
       - Model composition: composition.ipynb

@@ -214,7 +214,9 @@ def main() -> int:
 
     cache_dir: Path = args.cache_dir.resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    notebooks = args.notebooks or sorted(args.docs.glob("*.ipynb"))
+    notebooks = args.notebooks or sorted(
+        [*args.docs.glob("*.ipynb"), *args.docs.glob("guides/*.ipynb")]
+    )
     used: set[str] = set()
     failed: list[str] = []
     total = time.perf_counter()

@@ -36,6 +36,11 @@ concentrations, fluxes = Simulator(model).simulate(10).get_result().unwrap_or_er
 concentrations.plot()
 ```
 
+Guides:
+[fit ODE parameters to data](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/fit-ode-parameters.html),
+[build a kinetic model](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/build-kinetic-model.html),
+[SciPy `solve_ivp` or MxlPy?](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/scipy-solve-ivp-vs-mxlpy.html)
+
 Use it to
 [fit parameters to data](https://cpbl.rwth-aachen.de/MxlPy/latest/fitting.html),
 [scan parameters](https://cpbl.rwth-aachen.de/MxlPy/latest/scans.html),
