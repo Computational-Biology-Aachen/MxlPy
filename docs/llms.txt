@@ -29,6 +29,8 @@ Complete answers to common questions, each with runnable code:
 - [Load, simulate and fit an SBML model](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/sbml-simulate-and-fit.html)
 - [Solve the same model many times faster](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/speed-up-ode-solving.html)
 
+Comparisons with other tools: [Tellurium](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/tellurium.html), [COPASI](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/copasi.html), [PySB](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pysb.html), [pyPESTO](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pypesto.html)
+
 ## Reference map
 
 Each file is a self-contained reference for one topic area:

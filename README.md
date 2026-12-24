@@ -49,6 +49,8 @@ Guides:
 - [Load, simulate and fit an SBML model](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/sbml-simulate-and-fit.html)
 - [Solve the same model many times faster](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/speed-up-ode-solving.html)
 
+Comparisons: [Tellurium](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/tellurium.html), [COPASI](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/copasi.html), [PySB](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pysb.html), [pyPESTO](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pypesto.html)
+
 Use it to
 [fit parameters to data](https://cpbl.rwth-aachen.de/MxlPy/latest/fitting.html),
 [scan parameters](https://cpbl.rwth-aachen.de/MxlPy/latest/scans.html),

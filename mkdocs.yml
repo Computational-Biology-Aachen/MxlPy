@@ -20,7 +20,6 @@ nav:
   - Guides:
       - Fit ODE parameters to data: guides/fit-ode-parameters.ipynb
       - Build a kinetic model: guides/build-kinetic-model.ipynb
-      - SciPy solve_ivp or MxlPy?: guides/scipy-solve-ivp-vs-mxlpy.ipynb
       - Steady states and scans: guides/steady-states-and-scans.ipynb
       - Metabolic control analysis: guides/metabolic-control-analysis.ipynb
       - Sensitivity analysis: guides/sensitivity-analysis.ipynb
@@ -28,6 +27,12 @@ nav:
       - ODE plus neural network (UDE): guides/hybrid-ode-neural-network.ipynb
       - SBML models: guides/sbml-simulate-and-fit.ipynb
       - Faster ODE solving: guides/speed-up-ode-solving.ipynb
+  - MxlPy or ...?:
+      - SciPy solve_ivp: guides/scipy-solve-ivp-vs-mxlpy.ipynb
+      - Tellurium: comparisons-with/tellurium.md
+      - COPASI: comparisons-with/copasi.md
+      - PySB: comparisons-with/pysb.md
+      - pyPESTO: comparisons-with/pypesto.md
   - ODE features:
       - Basics: basics.ipynb
       - Model composition: composition.ipynb
