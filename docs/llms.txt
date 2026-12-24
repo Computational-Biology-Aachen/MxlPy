@@ -21,6 +21,13 @@ Complete answers to common questions, each with runnable code:
 - [Fit ODE parameters to time-course data](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/fit-ode-parameters.html)
 - [Build a kinetic model of a reaction network](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/build-kinetic-model.html)
 - [SciPy solve_ivp or MxlPy?](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/scipy-solve-ivp-vs-mxlpy.html)
+- [Steady states over a range of parameters](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/steady-states-and-scans.html)
+- [Metabolic control analysis](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/metabolic-control-analysis.html)
+- [Global and local sensitivity analysis](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/sensitivity-analysis.html)
+- [Check parameter identifiability](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/parameter-identifiability.html)
+- [Combine an ODE model with a neural network](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/hybrid-ode-neural-network.html)
+- [Load, simulate and fit an SBML model](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/sbml-simulate-and-fit.html)
+- [Solve the same model many times faster](https://cpbl.rwth-aachen.de/MxlPy/latest/guides/speed-up-ode-solving.html)
 
 ## Reference map
 
