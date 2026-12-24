@@ -148,6 +148,14 @@ def test_heatmap_from_2d_idx(multiindex_dataframe: pd.DataFrame) -> None:
     plt.close(fig)
 
 
+def test_heatmap_from_2d_idx_labels_match_ticks() -> None:
+    idx = pd.MultiIndex.from_product([[1.0, 2.0], [3.0, 4.0, 5.0]], names=["a", "b"])
+    _, ax, _ = heatmap_from_2d_idx(pd.DataFrame({"v": range(6)}, index=idx), "v")
+    assert ax.get_xlabel() == "a"
+    assert [t.get_text() for t in ax.get_xticklabels()] == ["1.00", "2.00"]
+    assert ax.get_ylabel() == "b"
+
+
 def test_heatmaps_from_2d_idx(multiindex_dataframe: pd.DataFrame) -> None:
     fig, axs = heatmaps_from_2d_idx(multiindex_dataframe)
     assert isinstance(fig, Figure)

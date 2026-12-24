@@ -1361,8 +1361,8 @@ def heatmap(
         ax=ax,
         df=df,
         title=title,
-        xlabel=df.index.name,  # type: ignore
-        ylabel=df.columns.name,  # type: ignore
+        xlabel=df.columns.name,  # type: ignore
+        ylabel=df.index.name,  # type: ignore
         xticklabels=cast(list, df.columns),
         yticklabels=cast(list, df.index),
         annotate=annotate,
@@ -1430,8 +1430,8 @@ def heatmap_from_2d_idx(
 
     return _create_heatmap(
         df=df2d,
-        xlabel=df2d.index.name,  # type: ignore
-        ylabel=df2d.columns.name,  # type: ignore
+        xlabel=df2d.columns.name,  # type: ignore
+        ylabel=df2d.index.name,  # type: ignore
         xticklabels=[f"{i:.2f}" for i in df2d.columns],
         yticklabels=[f"{i:.2f}" for i in df2d.index],
         ax=ax,
