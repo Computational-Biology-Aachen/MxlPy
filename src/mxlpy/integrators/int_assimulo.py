@@ -1,6 +1,15 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Assimulo integrator for solving ODEs."""
+"""Assimulo integrator for solving ODEs.
+
+References
+----------
+- Assimulo: Andersson, Führer & Åkesson (2015). Assimulo: a unified framework for ODE
+  solvers. Math. Comput. Simul. 116. https://doi.org/10.1016/j.matcom.2015.04.007
+- CVODE (SUNDIALS): Hindmarsh et al. (2005). SUNDIALS: suite of nonlinear and
+  differential/algebraic equation solvers. ACM Trans. Math. Softw. 31(3).
+  https://doi.org/10.1145/1089014.1089020
+"""
 
 from __future__ import annotations
 

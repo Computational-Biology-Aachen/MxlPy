@@ -15,11 +15,16 @@ to central finite differences.
 
 For global sensitivity analysis (Morris, Sobol) see `mxlpy.sensitivity`.
 
+References
+----------
+- Sensitivity equations: Dickinson & Gelinas (1976). Sensitivity analysis of ordinary
+  differential equation systems - a direct method. J. Comput. Phys. 21(2).
+  https://doi.org/10.1016/0021-9991(76)90007-3
+
 Examples
 --------
     >>> sens = forward_sensitivities.time_course(model, [1, 2, 5], ["k1", "k2"])
     >>> sens.unwrap_or_err().derivatives["k1"]
-
 """
 
 from __future__ import annotations

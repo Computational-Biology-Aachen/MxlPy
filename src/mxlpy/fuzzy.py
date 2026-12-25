@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Fuzzy / bayesian fitting methods."""
+"""Fuzzy / bayesian fitting methods.
+
+References
+----------
+- Thompson sampling: Thompson (1933). On the likelihood that one unknown probability
+  exceeds another in view of the evidence of two samples. Biometrika 25(3-4).
+  https://doi.org/10.1093/biomet/25.3-4.285
+"""
 
 from __future__ import annotations
 

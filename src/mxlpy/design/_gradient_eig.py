@@ -15,6 +15,17 @@ trained on the sequential PCE bound by Adam, with gradients through the
 simulations of every rollout (`adjoint_sensitivities` pullbacks for free
 initial values, parameters, protocol cells and step durations, finite
 differences on the same simulation for free times).
+
+References
+----------
+- Prior contrastive estimation: Foster, Jankowiak, O'Meara, Teh & Rainforth (2020). A
+  unified stochastic gradient approach to designing Bayesian-optimal experiments.
+  AISTATS. https://arxiv.org/abs/1911.00294
+- Deep adaptive design: Foster, Ivanova, Malik & Rainforth (2021). Deep adaptive design:
+  amortizing sequential Bayesian experimental design. ICML.
+  https://arxiv.org/abs/2103.02438
+- Adam: Kingma & Ba (2015). Adam: a method for stochastic optimization. ICLR.
+  https://arxiv.org/abs/1412.6980
 """
 
 from __future__ import annotations

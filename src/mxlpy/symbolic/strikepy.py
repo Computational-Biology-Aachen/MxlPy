@@ -8,6 +8,16 @@ STRIKE-GOLDD: https://github.com/afvillaverde/strike-goldd
 FIXME:
 - no handling of derived variables
 - performance issues of generic_rank
+
+References
+----------
+- STRIKE-GOLDD: Villaverde, Barreiro & Papachristodoulou (2016). Structural
+  identifiability of dynamic systems biology models. PLoS Comput. Biol. 12(10),
+  e1005153. https://doi.org/10.1371/journal.pcbi.1005153
+- Observability with unknown inputs: Villaverde, Tsiantis & Banga (2019). Full
+  observability and estimation of unknown inputs, states and parameters of nonlinear
+  biological models. J. R. Soc. Interface 16(156), 20190043.
+  https://doi.org/10.1098/rsif.2019.0043
 """
 
 from __future__ import annotations

@@ -24,6 +24,13 @@ This requires a latent mapper that keeps the observation in ``z[:n_obs]``:
 :class:`~._latent.HardLatentMapper` is the interpretable choice (decoded
 observations equal the mechanistic state), and the annealed mappers
 converge to it as ``alpha -> 0``.
+
+References
+----------
+- Universal differential equations: Rackauckas et al. (2020). Universal differential
+  equations for scientific machine learning. https://arxiv.org/abs/2001.04385
+- Augmented neural ODEs: Dupont, Doucet & Teh (2019). Augmented neural ODEs. NeurIPS.
+  https://arxiv.org/abs/1904.01681
 """
 
 from collections.abc import Callable

@@ -12,6 +12,15 @@ Both backends run the same C with the same call sequence. Problems the compiled
 loop can't express fall back to the scipy backend.
 
 The backend of `LeastSquaresMinimizer(method="lm", backend="native")`.
+
+References
+----------
+- Levenberg-Marquardt: Levenberg (1944). A method for the solution of certain non-linear
+  problems in least squares. Q. Appl. Math. 2(2). https://doi.org/10.1090/qam/10666
+- Levenberg-Marquardt: Marquardt (1963). An algorithm for least-squares estimation of
+  nonlinear parameters. J. Soc. Ind. Appl. Math. 11(2). https://doi.org/10.1137/0111030
+- MINPACK `lmder`: Moré (1978). The Levenberg-Marquardt algorithm: implementation and
+  theory. Lect. Notes Math. 630. https://doi.org/10.1007/BFb0067700
 """
 
 from __future__ import annotations

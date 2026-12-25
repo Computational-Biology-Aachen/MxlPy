@@ -31,6 +31,12 @@ Factories (fixed times, fitted values)
 Smooth shapes are preferred over hard steps, which make the right-hand side
 discontinuous and force integrators into tiny steps. Hard steps whose levels
 aren't fitted are better expressed as a protocol.
+
+References
+----------
+- Monotone spline slopes: Fritsch & Butland (1984). A method for constructing local
+  monotone piecewise cubic interpolants. SIAM J. Sci. Stat. Comput. 5(2).
+  https://doi.org/10.1137/0905021
 """
 
 from __future__ import annotations

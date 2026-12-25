@@ -1,10 +1,18 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+"""Multi-start fits: one model, one data set, several initial guesses.
+
+References
+----------
+- Multi-start optimisation: Raue et al. (2013). Lessons learned from quantitative
+  dynamical modeling in systems biology. PLoS ONE 8(9), e74335.
+  https://doi.org/10.1371/journal.pone.0074335
+"""
+
 ###############################################################################
 # Group
 # This is single-model, single data fitting, multiple initial parameter guesses
 ###############################################################################
-
 
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from functools import partial

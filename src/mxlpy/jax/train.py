@@ -1,6 +1,18 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Training loop utilities for JAX ODE and neural ODE models."""
+"""Training loop utilities for JAX ODE and neural ODE models.
+
+References
+----------
+- Curriculum learning: Bengio, Louradour, Collobert & Weston (2009). Curriculum
+  learning. Proc. ICML. https://doi.org/10.1145/1553374.1553380
+- AdaBelief (default optimiser): Zhuang et al. (2020). AdaBelief optimizer: adapting
+  stepsizes by the belief in observed gradients. NeurIPS.
+  https://arxiv.org/abs/2010.07468
+- Adaptive gradient clipping: Brock, De, Smith & Simonyan (2021). High-performance
+  large-scale image recognition without normalization. ICML.
+  https://arxiv.org/abs/2102.06171
+"""
 
 import logging
 import math

@@ -8,6 +8,20 @@ solvers from mxlpy-native, where wheels exist, otherwise the WASM backend) or
 `mxlpy[native-wasm]` (wasmtime only, works everywhere but slower). If a backend is
 installed but broken, the error says how to fix it; `python -m mxlpy_native` diagnoses
 the llvm backend.
+
+References
+----------
+- RADAU5: Hairer & Wanner (1996). Solving ordinary differential equations II: stiff and
+  differential-algebraic problems. Springer. https://doi.org/10.1007/978-3-642-05221-7
+- LSODA: Petzold (1983). Automatic selection of methods for solving stiff and nonstiff
+  systems of ordinary differential equations. SIAM J. Sci. Stat. Comput. 4(1).
+  https://doi.org/10.1137/0904010
+- CVODE (SUNDIALS): Hindmarsh et al. (2005). SUNDIALS: suite of nonlinear and
+  differential/algebraic equation solvers. ACM Trans. Math. Softw. 31(3).
+  https://doi.org/10.1145/1089014.1089020
+- CVODE (SUNDIALS): Gardner, Reynolds, Woodward & Balos (2022). Enabling new flexibility
+  in the SUNDIALS suite of nonlinear and differential/algebraic equation solvers. ACM
+  Trans. Math. Softw. 48(3). https://doi.org/10.1145/3539801
 """
 
 from __future__ import annotations

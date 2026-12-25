@@ -21,13 +21,24 @@ Mathematical Background:
     A conservation relation is a row vector `g` with `g · N = 0`: the
     weighted sum `g · x` of the variables is constant in time.
 
+References
+----------
+- Elementary flux modes: Schuster & Hilgetag (1994). On elementary flux modes in
+  biochemical reaction systems at steady state. J. Biol. Syst. 2(2).
+  https://doi.org/10.1142/S0218339094000131
+- Nullspace algorithm: Wagner (2004). Nullspace approach to determine the elementary
+  modes of chemical reaction systems. J. Phys. Chem. B 108(7).
+  https://doi.org/10.1021/jp034523f
+- Nullspace algorithm, binary supports: Gagneur & Klamt (2004). Computation of
+  elementary modes: a unifying framework and the new binary approach. BMC Bioinformatics
+  5, 175. https://doi.org/10.1186/1471-2105-5-175
+
 Examples
 --------
     >>> from mxlpy import structural
     >>> efms = structural.elementary_flux_modes(model, reversible=["v_pgi"])
     >>> efms.involving("v_uptake").max_yield("v_export", "v_uptake")
     >>> structural.conservation_laws(model)
-
 """
 
 from __future__ import annotations

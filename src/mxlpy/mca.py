@@ -15,6 +15,24 @@ Mathematical Background:
     MCA quantifies how changes in system parameters affect metabolic variables
     through elasticity and control coefficients. These describe the sensitivity
     of reaction rates and steady state variables to perturbations.
+
+References
+----------
+- Control analysis: Kacser & Burns (1973), reprinted as Kacser, Burns & Fell (1995). The
+  control of flux. Biochem. Soc. Trans. 23(2). https://doi.org/10.1042/bst0230341
+- Control analysis: Heinrich & Rapoport (1974). A linear steady-state treatment of
+  enzymatic chains. General properties, control and effector strength. Eur. J. Biochem.
+  42(1). https://doi.org/10.1111/j.1432-1033.1974.tb03318.x
+- Structural reduction by conservation laws: Reder (1988). Metabolic control theory: a
+  structural approach. J. Theor. Biol. 135(2).
+  https://doi.org/10.1016/S0022-5193(88)80073-0
+- Time-dependent response coefficients: Ingalls & Sauro (2003). Sensitivity analysis of
+  stoichiometric networks: an extension of metabolic control analysis to non-steady
+  state trajectories. J. Theor. Biol. 222(1).
+  https://doi.org/10.1016/S0022-5193(03)00011-0
+- Supply-demand rate characteristics: Hofmeyr & Cornish-Bowden (2000). Regulating the
+  cellular economy of supply and demand. FEBS Lett. 476(1-2).
+  https://doi.org/10.1016/S0014-5793(00)01668-9
 """
 
 from __future__ import annotations

@@ -12,6 +12,24 @@ to a one-dimensional array of scalar outputs.  This contract lets the reduction
 re-use :mod:`mxlpy.scan`, which evaluates the samples in parallel, caches
 results, and already returns ``NaN`` for samples whose integration failed.
 
+References
+----------
+- Morris screening: Morris (1991). Factorial sampling plans for preliminary
+  computational experiments. Technometrics 33(2).
+  https://doi.org/10.1080/00401706.1991.10484804
+- `mu_star`: Campolongo, Cariboni & Saltelli (2007). An effective screening design for
+  sensitivity analysis of large models. Environ. Model. Softw. 22(10).
+  https://doi.org/10.1016/j.envsoft.2006.10.004
+- Sobol indices: Sobol' (2001). Global sensitivity indices for nonlinear mathematical
+  models and their Monte Carlo estimates. Math. Comput. Simul. 55(1-3).
+  https://doi.org/10.1016/S0378-4754(00)00270-6
+- Sobol estimators and sampling design: Saltelli et al. (2010). Variance based
+  sensitivity analysis of model output. Design and estimator for the total sensitivity
+  index. Comput. Phys. Commun. 181(2). https://doi.org/10.1016/j.cpc.2009.09.018
+- Implementation: Herman & Usher (2017). SALib: an open-source Python library for
+  sensitivity analysis. J. Open Source Softw. 2(9), 97.
+  https://doi.org/10.21105/joss.00097
+
 Examples
 --------
     >>> import numpy as np
@@ -29,7 +47,6 @@ Examples
     ...     n_trajectories=20,
     ...     seed=0,
     ... )
-
 """
 
 from __future__ import annotations

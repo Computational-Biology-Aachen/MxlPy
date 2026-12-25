@@ -12,6 +12,12 @@ isotopomers in metabolic models. It handles:
 Classes:
     LabelMapper: Maps between labeled and unlabeled metabolites to their isotopomers
 
+References
+----------
+- Isotopomer mapping: Schmidt, Carlsen, Nielsen & Villadsen (1997). Modeling isotopomer
+  distributions in biochemical networks using isotopomer mapping matrices. Biotechnol.
+  Bioeng. 55(6).
+  https://doi.org/10.1002/(SICI)1097-0290(19970920)55:6%3C831::AID-BIT2%3E3.0.CO;2-H
 """
 
 from __future__ import annotations

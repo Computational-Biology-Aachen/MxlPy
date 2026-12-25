@@ -1,6 +1,12 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Loss functions and the measurement noise model of likelihood losses."""
+"""Loss functions and the measurement noise model of likelihood losses.
+
+References
+----------
+- Likelihood of censored data: Tobin (1958). Estimation of relationships for limited
+  dependent variables. Econometrica 26(1). https://doi.org/10.2307/1907382
+"""
 
 from __future__ import annotations
 

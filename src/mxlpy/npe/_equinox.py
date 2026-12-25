@@ -9,6 +9,11 @@ time-series data.
 Functions:
     train_torch_surrogate: Train a PyTorch surrogate model
     train_torch_time_course_estimator: Train a PyTorch time course estimator
+
+References
+----------
+- AdamW (default optimiser): Loshchilov & Hutter (2019). Decoupled weight decay
+  regularization. ICLR. https://arxiv.org/abs/1711.05101
 """
 
 from __future__ import annotations

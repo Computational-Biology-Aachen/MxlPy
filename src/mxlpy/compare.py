@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Docstring."""
+"""Compare simulations of two or more models.
+
+References
+----------
+- Leaf order of the clustered trajectories: Bar-Joseph, Gifford & Jaakkola (2001). Fast
+  optimal leaf ordering for hierarchical clustering. Bioinformatics 17(suppl. 1).
+  https://doi.org/10.1093/bioinformatics/17.suppl_1.S22
+"""
 
 from __future__ import annotations
 

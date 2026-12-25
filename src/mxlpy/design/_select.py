@@ -1,6 +1,13 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Selection of experiments: greedy + Fedorov exchange under a budget (#260)."""
+"""Selection of experiments: greedy + Fedorov exchange under a budget (#260).
+
+References
+----------
+- Fedorov exchange: Cook & Nachtsheim (1980). A comparison of algorithms for
+  constructing exact D-optimal designs. Technometrics 22(3).
+  https://doi.org/10.1080/00401706.1980.10486162
+"""
 
 from __future__ import annotations
 

@@ -3,6 +3,18 @@
 """Profile-likelihood based designs (frequentist, valid for non-identifiable models) (#263).
 
 Design notes: `docs/design/profile-design.md`.
+
+References
+----------
+- Width of prediction profiles: Steiert, Raue, Timmer & Kreutz (2012). Experimental
+  design for parameter estimation of gene regulatory networks. PLoS ONE 7(7), e40052.
+  https://doi.org/10.1371/journal.pone.0040052
+- Expected shrinkage of profile intervals: Litwin, Timmer & Kreutz (2022). Optimal
+  experimental design based on two-dimensional likelihood profiles. Front. Mol. Biosci.
+  9, 800856. https://doi.org/10.3389/fmolb.2022.800856
+- Prediction profiles: Kreutz, Raue & Timmer (2012). Likelihood based observability
+  analysis and confidence intervals for predictions of dynamic models. BMC Syst. Biol.
+  6, 120. https://doi.org/10.1186/1752-0509-6-120
 """
 
 from __future__ import annotations

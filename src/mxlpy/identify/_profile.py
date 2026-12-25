@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Profile likelihoods, confidence intervals and identifiability."""
+"""Profile likelihoods, confidence intervals and identifiability.
+
+References
+----------
+- Profile likelihood: Raue et al. (2009). Structural and practical identifiability
+  analysis of partially observed dynamical models by exploiting the profile likelihood.
+  Bioinformatics 25(15). https://doi.org/10.1093/bioinformatics/btp358
+"""
 
 from __future__ import annotations
 

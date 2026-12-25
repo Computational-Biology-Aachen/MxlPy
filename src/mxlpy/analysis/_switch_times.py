@@ -34,6 +34,12 @@ transpose on the rows' cotangents (`_tree.OpVjp.offset`).
 An observation exactly on a switch keeps MxlPy's convention: a time point on
 a step's end belongs to that step (left limit; AMICI uses the right limit).
 The objective is non-smooth where τ crosses an observation time.
+
+References
+----------
+- Sensitivities across events (AMICI): Fröhlich, Theis, Rädler & Hasenauer (2017).
+  Parameter estimation for dynamical systems with discrete events and logical
+  operations. Bioinformatics 33(7). https://doi.org/10.1093/bioinformatics/btw764
 """
 
 from __future__ import annotations

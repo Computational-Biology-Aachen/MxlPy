@@ -1,6 +1,23 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Scipy integrator for solving ODEs."""
+"""Scipy integrator for solving ODEs.
+
+References
+----------
+- LSODA: Petzold (1983). Automatic selection of methods for solving stiff and nonstiff
+  systems of ordinary differential equations. SIAM J. Sci. Stat. Comput. 4(1).
+  https://doi.org/10.1137/0904010
+- RK45: Dormand & Prince (1980). A family of embedded Runge-Kutta formulae. J. Comput.
+  Appl. Math. 6(1). https://doi.org/10.1016/0771-050X(80)90013-3
+- RK23: Bogacki & Shampine (1989). A 3(2) pair of Runge-Kutta formulas. Appl. Math.
+  Lett. 2(4). https://doi.org/10.1016/0893-9659(89)90079-7
+- DOP853: Hairer, Nørsett & Wanner (1993). Solving ordinary differential equations I:
+  nonstiff problems. Springer. https://doi.org/10.1007/978-3-540-78862-1
+- Radau: Hairer & Wanner (1996). Solving ordinary differential equations II: stiff and
+  differential-algebraic problems. Springer. https://doi.org/10.1007/978-3-642-05221-7
+- BDF: Shampine & Reichelt (1997). The MATLAB ODE suite. SIAM J. Sci. Comput. 18(1).
+  https://doi.org/10.1137/S1064827594276424
+"""
 
 from __future__ import annotations
 

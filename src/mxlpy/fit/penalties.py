@@ -15,6 +15,22 @@ parameters have to differ between conditions (`mxlpy.select.condition_specific`)
 
 Custom penalties implement the `Penalty` protocol, e.g. penalties coupling
 several parameters.
+
+References
+----------
+- Lasso: Tibshirani (1996). Regression shrinkage and selection via the lasso. J. R.
+  Stat. Soc. B 58(1). https://doi.org/10.1111/j.2517-6161.1996.tb02080.x
+- Adaptive lasso: Zou (2006). The adaptive lasso and its oracle properties. J. Am. Stat.
+  Assoc. 101(476). https://doi.org/10.1198/016214506000000735
+- Elastic net: Zou & Hastie (2005). Regularization and variable selection via the
+  elastic net. J. R. Stat. Soc. B 67(2).
+  https://doi.org/10.1111/j.1467-9868.2005.00503.x
+- Fused lasso: Tibshirani, Saunders, Rosset, Zhu & Knight (2005). Sparsity and
+  smoothness via the fused lasso. J. R. Stat. Soc. B 67(1).
+  https://doi.org/10.1111/j.1467-9868.2005.00490.x
+- Group lasso: Yuan & Lin (2006). Model selection and estimation in regression with
+  grouped variables. J. R. Stat. Soc. B 68(1).
+  https://doi.org/10.1111/j.1467-9868.2005.00532.x
 """
 
 from __future__ import annotations

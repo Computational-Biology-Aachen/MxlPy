@@ -25,6 +25,11 @@ Data sets measured in an analysis scenario (`fit.Condition(scenario=...)`)
 run it with the scenario executor, for the scales as for the fits: their
 `from` chain, `pre` runs and root edits included. Their fitted h(0)
 belongs to the chain's root (see `augmented_time_course`).
+
+References
+----------
+- Neural terms in mechanistic ODEs: Rackauckas et al. (2020). Universal differential
+  equations for scientific machine learning. https://arxiv.org/abs/2001.04385
 """
 
 from __future__ import annotations

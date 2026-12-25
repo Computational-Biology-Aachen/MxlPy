@@ -9,6 +9,19 @@ measurement variances sigma_a², sigma_b² of the noise at each model's predicti
 for `BuzziFerraris` / `BoxHill` the parameter uncertainty of each model from
 its prior information P_m (the information of the data it was fitted to, in
 the design's units). The model-weighted sum over all pairs is the score.
+
+References
+----------
+- `HunterReiner`: Hunter & Reiner (1965). Designs for discriminating between two rival
+  models. Technometrics 7(3). https://doi.org/10.1080/00401706.1965.10490265
+- `BuzziFerraris`: Buzzi-Ferraris, Forzatti & Canu (1990). An improved version of a
+  sequential design criterion for discriminating among rival multiresponse models. Chem.
+  Eng. Sci. 45(2). https://doi.org/10.1016/0009-2509(90)87034-P
+- `BoxHill`: Box & Hill (1967). Discrimination among mechanistic models. Technometrics
+  9(1). https://doi.org/10.1080/00401706.1967.10490441
+- `RobustMaxMin`: Stegmaier, Skanda & Lebiedz (2013). Robust optimal design of
+  experiments for model discrimination using an interactive software tool. PLoS ONE
+  8(2), e55723. https://doi.org/10.1371/journal.pone.0055723
 """
 
 from __future__ import annotations

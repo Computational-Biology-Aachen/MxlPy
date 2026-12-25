@@ -9,6 +9,11 @@ time-series data.
 Functions:
     train_torch_surrogate: Train a PyTorch surrogate model
     train_torch_time_course_estimator: Train a PyTorch time course estimator
+
+References
+----------
+- Adam (default optimiser): Kingma & Ba (2015). Adam: a method for stochastic
+  optimization. ICLR. https://arxiv.org/abs/1412.6980
 """
 
 from __future__ import annotations

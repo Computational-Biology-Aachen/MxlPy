@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Model selection: multistart fits of candidate models and structure search."""
+"""Model selection: multistart fits of candidate models and structure search.
+
+References
+----------
+- Adaptive search: Gabel, Hohl, Imle, Fackler & Graw (2019). FAMoS: a flexible and
+  dynamic algorithm for model selection to analyse complex systems dynamics. PLoS
+  Comput. Biol. 15(8), e1007230. https://doi.org/10.1371/journal.pcbi.1007230
+"""
 
 from __future__ import annotations
 

@@ -1,6 +1,15 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Design criteria: the general protocol and the local FIM criteria (#260)."""
+"""Design criteria: the general protocol and the local FIM criteria (#260).
+
+References
+----------
+- D-, A-, E- and modified E-optimality: Franceschini & Macchietto (2008). Model-based
+  design of experiments for parameter precision: state of the art. Chem. Eng. Sci.
+  63(19). https://doi.org/10.1016/j.ces.2007.11.034
+- Bayesian D-optimality: Chaloner & Verdinelli (1995). Bayesian experimental design: a
+  review. Stat. Sci. 10(3). https://doi.org/10.1214/ss/1177009939
+"""
 
 from __future__ import annotations
 

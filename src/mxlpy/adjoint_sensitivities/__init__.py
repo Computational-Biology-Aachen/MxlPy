@@ -37,12 +37,24 @@ neural-network weights in hybrid models). There are two kinds:
 
 Steady states use the adjoint of the implicit function theorem.
 
+References
+----------
+- Continuous adjoints: Cao, Li, Petzold & Serban (2003). Adjoint sensitivity analysis
+  for differential-algebraic equations: the adjoint DAE system and its numerical
+  solution. SIAM J. Sci. Comput. 24(3). https://doi.org/10.1137/S1064827501380630
+- Continuous adjoints of data-fitting objectives: Fröhlich, Kaltenbacher, Theis &
+  Hasenauer (2017). Scalable parameter estimation for genome-scale biochemical reaction
+  networks. PLoS Comput. Biol. 13(1), e1005331.
+  https://doi.org/10.1371/journal.pcbi.1005331
+- Discrete adjoints: Zhang & Sandu (2014). FATODE: a library for forward, adjoint, and
+  tangent linear integration of ODEs. SIAM J. Sci. Comput. 36(5).
+  https://doi.org/10.1137/130912335
+
 Examples
 --------
     >>> pullback = adjoint_sensitivities.time_course_pullback(model, [1.0, 2.0], ["k1", "k2"]).unwrap_or_err()
     >>> loss = (pullback.simulated["x"] ** 2).sum()
     >>> pullback(2 * pullback.simulated[["x"]]).unwrap_or_err().gradient
-
 """
 
 from __future__ import annotations

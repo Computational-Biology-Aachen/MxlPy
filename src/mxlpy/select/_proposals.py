@@ -36,6 +36,14 @@ instead of one of its products y, plus z → y with rate k_z·z.
 Proposals are hypotheses: the structure search used the same data as the
 refit, so their criteria overstate the evidence. Designs
 (`design.discriminate`) decide between them.
+
+References
+----------
+- Sequentially thresholded least squares (STLSQ): Brunton, Proctor & Kutz (2016).
+  Discovering governing equations from data by sparse identification of nonlinear
+  dynamical systems. PNAS 113(15). https://doi.org/10.1073/pnas.1517384113
+- AICc: Hurvich & Tsai (1989). Regression and time series model selection in small
+  samples. Biometrika 76(2). https://doi.org/10.1093/biomet/76.2.297
 """
 
 from __future__ import annotations

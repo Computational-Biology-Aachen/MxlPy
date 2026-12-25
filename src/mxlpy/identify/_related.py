@@ -1,6 +1,16 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Functionally related parameters from the parameter paths along profiles."""
+"""Functionally related parameters from the parameter paths along profiles.
+
+References
+----------
+- Profile likelihood: Raue et al. (2009). Structural and practical identifiability
+  analysis of partially observed dynamical models by exploiting the profile likelihood.
+  Bioinformatics 25(15). https://doi.org/10.1093/bioinformatics/btp358
+- Similar approach (MOTA): Hengl, Kreutz, Timmer & Maiwald (2007). Data-based
+  identifiability analysis of non-linear dynamical models. Bioinformatics 23(19).
+  https://doi.org/10.1093/bioinformatics/btm382
+"""
 
 from __future__ import annotations
 

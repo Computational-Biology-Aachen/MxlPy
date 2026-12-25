@@ -1,6 +1,12 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Bayesian model comparison from SMC evidences (#265)."""
+"""Bayesian model comparison from SMC evidences (#265).
+
+References
+----------
+- Bayes factors: Kass & Raftery (1995). Bayes factors. J. Am. Stat. Assoc. 90(430).
+  https://doi.org/10.1080/01621459.1995.10476572
+"""
 
 from __future__ import annotations
 

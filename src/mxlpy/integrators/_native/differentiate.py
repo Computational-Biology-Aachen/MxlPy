@@ -6,6 +6,12 @@ The derivatives are new outputs (and assignments) of a `Lowered`, so every
 backend compiles them like a model: forward sensitivities and derived-target
 gradients for the compiled Levenberg-Marquardt loop, the adjoint function for
 compiled adjoint gradients.
+
+References
+----------
+- Forward- and reverse-mode differentiation: Griewank & Walther (2008). Evaluating
+  derivatives: principles and techniques of algorithmic differentiation, 2nd ed. SIAM.
+  https://doi.org/10.1137/1.9780898717761
 """
 
 from __future__ import annotations

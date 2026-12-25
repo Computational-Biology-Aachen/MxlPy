@@ -1,6 +1,16 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Two-dimensional profile likelihoods and joint confidence regions."""
+"""Two-dimensional profile likelihoods and joint confidence regions.
+
+References
+----------
+- Profile likelihood: Raue et al. (2009). Structural and practical identifiability
+  analysis of partially observed dynamical models by exploiting the profile likelihood.
+  Bioinformatics 25(15). https://doi.org/10.1093/bioinformatics/btp358
+- Two-dimensional profiles: Litwin, Timmer & Kreutz (2022). Optimal experimental design
+  based on two-dimensional likelihood profiles. Front. Mol. Biosci. 9, 800856.
+  https://doi.org/10.3389/fmolb.2022.800856
+"""
 
 from __future__ import annotations
 

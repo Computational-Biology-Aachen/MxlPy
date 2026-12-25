@@ -1,6 +1,19 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""SUNDIALS (CVODES) integrator for solving ODEs, via the official sundials4py bindings."""
+"""SUNDIALS (CVODES) integrator for solving ODEs, via the official sundials4py bindings.
+
+References
+----------
+- CVODE (SUNDIALS): Hindmarsh et al. (2005). SUNDIALS: suite of nonlinear and
+  differential/algebraic equation solvers. ACM Trans. Math. Softw. 31(3).
+  https://doi.org/10.1145/1089014.1089020
+- CVODE (SUNDIALS): Gardner, Reynolds, Woodward & Balos (2022). Enabling new flexibility
+  in the SUNDIALS suite of nonlinear and differential/algebraic equation solvers. ACM
+  Trans. Math. Softw. 48(3). https://doi.org/10.1145/3539801
+- Forward sensitivities (CVODES): Serban & Hindmarsh (2005). CVODES: the
+  sensitivity-enabled ODE solver in SUNDIALS. Proc. ASME IDETC/CIE, vol. 6.
+  https://doi.org/10.1115/DETC2005-85597
+"""
 
 from __future__ import annotations
 

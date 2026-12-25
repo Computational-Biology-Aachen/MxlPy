@@ -17,6 +17,11 @@ element-wise via ``op``:
 ``(ode, nn) -> combined`` callable. Readouts are always the mechanistic
 component's. For a neural component with hidden dimensions see
 :mod:`._aug_ude`.
+
+References
+----------
+- Universal differential equations: Rackauckas et al. (2020). Universal differential
+  equations for scientific machine learning. https://arxiv.org/abs/2001.04385
 """
 
 import operator

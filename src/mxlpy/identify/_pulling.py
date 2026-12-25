@@ -1,6 +1,12 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Numerical identifiability test by pulling the parameters away from the optimum."""
+"""Numerical identifiability test by pulling the parameters away from the optimum.
+
+References
+----------
+- Radial penalty test: Kreutz (2018). An easy and efficient approach for testing
+  identifiability. Bioinformatics 34(11). https://doi.org/10.1093/bioinformatics/bty035
+"""
 
 from __future__ import annotations
 

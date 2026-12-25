@@ -8,6 +8,19 @@ sigma), plus the log density of each parameter's prior.
 Parameters whose prior lives on (0, inf) are sampled as their logarithm, which
 mixes much better across orders of magnitude; all results are reported in
 natural units.
+
+References
+----------
+- Adaptive Metropolis: Haario, Saksman & Tamminen (2001). An adaptive Metropolis
+  algorithm. Bernoulli 7(2). https://doi.org/10.2307/3318737
+- Proposal scaling 2.38² / d: Roberts, Gelman & Gilks (1997). Weak convergence and
+  optimal scaling of random walk Metropolis algorithms. Ann. Appl. Probab. 7(1).
+  https://doi.org/10.1214/aoap/1034625254
+- R-hat and bulk ESS: Vehtari, Gelman, Simpson, Carpenter & Bürkner (2021).
+  Rank-normalization, folding, and localization: an improved R-hat for assessing
+  convergence of MCMC. Bayesian Anal. 16(2). https://doi.org/10.1214/20-BA1221
+- Initial monotone sequence of the ESS: Geyer (1992). Practical Markov chain Monte
+  Carlo. Stat. Sci. 7(4). https://doi.org/10.1214/ss/1177011137
 """
 
 from __future__ import annotations

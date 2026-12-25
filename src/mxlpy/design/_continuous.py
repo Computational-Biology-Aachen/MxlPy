@@ -15,6 +15,14 @@ The n free times of a candidate use stick-breaking,
 
 so every u in the box gives strictly increasing times at least
 m = `min_spacing` (else 1e-6 of the window) apart within the bounds.
+
+References
+----------
+- Latin hypercube starts: McKay, Beckman & Conover (1979). A comparison of three methods
+  for selecting values of input variables in the analysis of output from a computer
+  code. Technometrics 21(2). https://doi.org/10.1080/00401706.1979.10489755
+- L-BFGS-B: Byrd, Lu, Nocedal & Zhu (1995). A limited memory algorithm for bound
+  constrained optimization. SIAM J. Sci. Comput. 16(5). https://doi.org/10.1137/0916069
 """
 
 from __future__ import annotations

@@ -17,6 +17,11 @@ linear combination with the (numeric) chain-rule factors. It's checked
 against Native's compiled model and shared with parallel workers by content
 (`integrators._native.compiled.shared_augmented`, which the compiled fit uses
 too).
+
+References
+----------
+- CVODES: Serban & Hindmarsh (2005). CVODES: the sensitivity-enabled ODE solver in
+  SUNDIALS. Proc. ASME IDETC/CIE, vol. 6. https://doi.org/10.1115/DETC2005-85597
 """
 
 from __future__ import annotations

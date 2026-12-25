@@ -14,6 +14,12 @@ gradients are compiled by Native's backend (see `_native`); the Jacobian is the
 one Native compiles for `jacobian_method="analytic"`, where it passes this
 module's check.
 Problems that can't be compiled raise `NativeUnsupported`.
+
+References
+----------
+- Discrete adjoints of Runge-Kutta methods: Zhang & Sandu (2014). FATODE: a library for
+  forward, adjoint, and tangent linear integration of ODEs. SIAM J. Sci. Comput. 36(5).
+  https://doi.org/10.1137/130912335
 """
 
 from __future__ import annotations

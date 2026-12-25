@@ -27,6 +27,20 @@ Shared conventions:
   out every sample whose parameter row equals the one it was simulated
   from (SMC resampling makes exact duplicates). A model whose samples are
   one distinct row (a point estimate) keeps it: its predictive is exact.
+
+References
+----------
+- Expected information gain: Lindley (1956). On a measure of the information provided by
+  an experiment. Ann. Math. Stat. 27(4). https://doi.org/10.1214/aoms/1177728069
+- Nested Monte Carlo estimator: Ryan (2003). Estimating expected information gains for
+  experimental designs with application to the random fatigue-limit model. J. Comput.
+  Graph. Stat. 12(3). https://doi.org/10.1198/1061860032012
+- Mutual information with the model index: Cavagnaro, Myung, Pitt & Kujala (2010).
+  Adaptive design optimization: a mutual information-based approach to model
+  discrimination in cognitive science. Neural Comput. 22(4).
+  https://doi.org/10.1162/neco.2009.02-09-959
+- Jensen-Shannon divergence: Lin (1991). Divergence measures based on the Shannon
+  entropy. IEEE Trans. Inf. Theory 37(1). https://doi.org/10.1109/18.61115
 """
 
 from __future__ import annotations

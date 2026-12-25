@@ -5,6 +5,12 @@
 Solves `N·v(x, p) = 0` together with the conservation laws of the model
 symbolically, either for the states or for a set of parameters (Rosenblatt et
 al. 2016, Front. Cell Dev. Biol. 4:41, as D2D's `arSteadyStateAnalytical`).
+
+References
+----------
+- Analytical steady states: Rosenblatt, Timmer & Kaschek (2016). Customized steady-state
+  constraints for parameter estimation in non-linear ordinary differential equation
+  models. Front. Cell Dev. Biol. 4, 41. https://doi.org/10.3389/fcell.2016.00041
 """
 
 from __future__ import annotations

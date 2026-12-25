@@ -20,6 +20,16 @@ Also defined here: the structural :class:`JaxModel`/:class:`FluxModel`
 protocols that training and ensemble code accept, the ``Rhs``/``Nv``/
 ``ReadoutFn`` callable types, the :data:`CombineOp` names used by the UDEs,
 and :func:`boundaries_to_ts` for building protocol time grids.
+
+References
+----------
+- Diffrax: Kidger (2022). On neural differential equations. PhD thesis, University of
+  Oxford. https://arxiv.org/abs/2202.02435
+- Tsit5 (default solver): Tsitouras (2011). Runge-Kutta pairs of order 5(4) satisfying
+  only the first column simplifying assumption. Comput. Math. Appl. 62(2).
+  https://doi.org/10.1016/j.camwa.2011.06.002
+- Checkpointed reverse mode: Stumm & Walther (2010). New algorithms for optimal online
+  checkpointing. SIAM J. Sci. Comput. 32(2). https://doi.org/10.1137/080742439
 """
 
 import functools

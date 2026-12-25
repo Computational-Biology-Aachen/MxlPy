@@ -1,5 +1,39 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+"""Local, global and least-squares minimizers based on scipy.
+
+References
+----------
+- Nelder-Mead: Nelder & Mead (1965). A simplex method for function minimization. Comput.
+  J. 7(4). https://doi.org/10.1093/comjnl/7.4.308
+- L-BFGS-B: Byrd, Lu, Nocedal & Zhu (1995). A limited memory algorithm for bound
+  constrained optimization. SIAM J. Sci. Comput. 16(5). https://doi.org/10.1137/0916069
+- Levenberg-Marquardt: Levenberg (1944). A method for the solution of certain non-linear
+  problems in least squares. Q. Appl. Math. 2(2). https://doi.org/10.1090/qam/10666
+- Levenberg-Marquardt: Marquardt (1963). An algorithm for least-squares estimation of
+  nonlinear parameters. J. Soc. Ind. Appl. Math. 11(2). https://doi.org/10.1137/0111030
+- MINPACK `lmder`: Moré (1978). The Levenberg-Marquardt algorithm: implementation and
+  theory. Lect. Notes Math. 630. https://doi.org/10.1007/BFb0067700
+- Trust region reflective (`trf`): Branch, Coleman & Li (1999). A subspace, interior,
+  and conjugate gradient method for large-scale bound-constrained minimization problems.
+  SIAM J. Sci. Comput. 21(1). https://doi.org/10.1137/S1064827595289108
+- Basin-hopping: Wales & Doye (1997). Global optimization by basin-hopping and the
+  lowest energy structures of Lennard-Jones clusters containing up to 110 atoms. J.
+  Phys. Chem. A 101(28). https://doi.org/10.1021/jp970984n
+- Differential evolution: Storn & Price (1997). Differential evolution - a simple and
+  efficient heuristic for global optimization over continuous spaces. J. Glob. Optim.
+  11(4). https://doi.org/10.1023/A:1008202821328
+- SHGO: Endres, Sandrock & Focke (2018). A simplicial homology algorithm for Lipschitz
+  optimisation. J. Glob. Optim. 72(2). https://doi.org/10.1007/s10898-018-0645-y
+- Dual annealing: Xiang, Sun, Fan & Gong (1997). Generalized simulated annealing
+  algorithm and its application to the Thomson model. Phys. Lett. A 233(3).
+  https://doi.org/10.1016/S0375-9601(97)00474-X
+- DIRECT: Jones, Perttunen & Stuckman (1993). Lipschitzian optimization without the
+  Lipschitz constant. J. Optim. Theory Appl. 79(1). https://doi.org/10.1007/BF00941892
+- DIRECT, locally biased: Gablonsky & Kelley (2001). A locally-biased form of the DIRECT
+  algorithm. J. Glob. Optim. 21(1). https://doi.org/10.1023/A:1017930332101
+"""
+
 from __future__ import annotations
 
 import logging

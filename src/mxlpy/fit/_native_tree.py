@@ -46,6 +46,15 @@ alone is differenced, along the exact sensitivities of what it takes). A
 node of it that `run_forward` refuses runs on the Python carrier, with a
 warning (or by finite differences, if its model has events). Conditions
 without exact sensitivities (`_inexact`) stay Python hosts.
+
+References
+----------
+- Levenberg-Marquardt: Levenberg (1944). A method for the solution of certain non-linear
+  problems in least squares. Q. Appl. Math. 2(2). https://doi.org/10.1090/qam/10666
+- Levenberg-Marquardt: Marquardt (1963). An algorithm for least-squares estimation of
+  nonlinear parameters. J. Soc. Ind. Appl. Math. 11(2). https://doi.org/10.1137/0111030
+- MINPACK `lmder`: Moré (1978). The Levenberg-Marquardt algorithm: implementation and
+  theory. Lect. Notes Math. 630. https://doi.org/10.1007/BFb0067700
 """
 
 from __future__ import annotations

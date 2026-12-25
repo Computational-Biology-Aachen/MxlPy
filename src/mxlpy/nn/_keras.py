@@ -1,5 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+"""Neural network architectures for keras.
+
+References
+----------
+- LSTM: Hochreiter & Schmidhuber (1997). Long short-term memory. Neural Comput. 9(8).
+  https://doi.org/10.1162/neco.1997.9.8.1735
+"""
+
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, cast

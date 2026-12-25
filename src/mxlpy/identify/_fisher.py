@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Fisher information and asymptotic parameter uncertainty."""
+"""Fisher information and asymptotic parameter uncertainty.
+
+References
+----------
+- Sloppy parameter combinations: Gutenkunst et al. (2007). Universally sloppy parameter
+  sensitivities in systems biology models. PLoS Comput. Biol. 3(10), e189.
+  https://doi.org/10.1371/journal.pcbi.0030189
+"""
 
 from __future__ import annotations
 

@@ -1,5 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+"""Surrogate models based on keras.
+
+References
+----------
+- Adam (default optimiser): Kingma & Ba (2015). Adam: a method for stochastic
+  optimization. ICLR. https://arxiv.org/abs/1412.6980
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -15,6 +15,14 @@ file's tolerances.
 
 Native never fails a solve by itself: a model it can't compile runs on Scipy,
 and a solve it fails is repeated by Scipy from the same state.
+
+References
+----------
+- RADAU5: Hairer & Wanner (1996). Solving ordinary differential equations II: stiff and
+  differential-algebraic problems. Springer. https://doi.org/10.1007/978-3-642-05221-7
+- LSODA: Petzold (1983). Automatic selection of methods for solving stiff and nonstiff
+  systems of ordinary differential equations. SIAM J. Sci. Stat. Comput. 4(1).
+  https://doi.org/10.1137/0904010
 """
 
 from __future__ import annotations

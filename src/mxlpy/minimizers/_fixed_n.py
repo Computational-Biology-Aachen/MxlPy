@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Fixed-N minimizer: run exactly N optimizer iterations."""
+"""Fixed-N minimizer: run exactly N optimizer iterations.
+
+References
+----------
+- L-BFGS-B (default method): Byrd, Lu, Nocedal & Zhu (1995). A limited memory algorithm
+  for bound constrained optimization. SIAM J. Sci. Comput. 16(5).
+  https://doi.org/10.1137/0916069
+"""
 
 from __future__ import annotations
 

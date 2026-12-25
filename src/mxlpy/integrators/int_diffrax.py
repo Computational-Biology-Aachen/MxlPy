@@ -5,6 +5,14 @@
 Models that `generate_model_code_jax` can lower are compiled once per model
 structure, with all parameters and weights as runtime arguments, so parameter
 changes and protocol steps reuse the compiled solve. Everything runs in float64.
+
+References
+----------
+- Diffrax: Kidger (2022). On neural differential equations. PhD thesis, University of
+  Oxford. https://arxiv.org/abs/2202.02435
+- Kvaerno5 (default solver): Kværnø (2004). Singly diagonally implicit Runge-Kutta
+  methods with an explicit first stage. BIT 44(3).
+  https://doi.org/10.1023/B:BITN.0000046811.70614.38
 """
 
 from __future__ import annotations

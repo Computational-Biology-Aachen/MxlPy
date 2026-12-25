@@ -6,6 +6,16 @@
 - `chi2_test`: χ² goodness of fit from standardised (Pearson) residuals
 - `check_residuals`: runs and Ljung-Box tests per data set and observable
   (structured residuals point to missing dynamics)
+
+References
+----------
+- Noise from neighbouring points: Gasser, Sroka & Jennen-Steinmetz (1986). Residual
+  variance and residual pattern in nonlinear regression. Biometrika 73(3).
+  https://doi.org/10.1093/biomet/73.3.625
+- Runs test: Wald & Wolfowitz (1940). On a test whether two samples are from the same
+  population. Ann. Math. Stat. 11(2). https://doi.org/10.1214/aoms/1177731909
+- Ljung-Box test: Ljung & Box (1978). On a measure of lack of fit in time series models.
+  Biometrika 65(2). https://doi.org/10.1093/biomet/65.2.297
 """
 
 from __future__ import annotations

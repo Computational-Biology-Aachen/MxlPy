@@ -1,6 +1,17 @@
 # Copyright 2026 Marvin van Aalst, Anna Matuszyńska
 
-"""Robust / pseudo-Bayesian criteria over parameter uncertainty (#262)."""
+"""Robust / pseudo-Bayesian criteria over parameter uncertainty (#262).
+
+References
+----------
+- Unscented transform: Julier & Uhlmann (2004). Unscented filtering and nonlinear
+  estimation. Proc. IEEE 92(3). https://doi.org/10.1109/JPROC.2003.823141
+- Sigma points in experimental design: Schenkendorf, Kremling & Mangold (2009). Optimal
+  experimental design with the sigma point method. IET Syst. Biol. 3(1).
+  https://doi.org/10.1049/iet-syb:20080094
+- CVaR: Rockafellar & Uryasev (2000). Optimization of conditional value-at-risk. J. Risk
+  2(3). https://doi.org/10.21314/JOR.2000.038
+"""
 
 from __future__ import annotations
 

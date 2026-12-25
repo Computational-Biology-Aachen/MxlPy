@@ -1,5 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
+"""Surrogate models based on equinox.
+
+References
+----------
+- AdamW (default optimiser): Loshchilov & Hutter (2019). Decoupled weight decay
+  regularization. ICLR. https://arxiv.org/abs/1711.05101
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

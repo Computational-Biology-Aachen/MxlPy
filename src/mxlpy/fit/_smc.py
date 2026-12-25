@@ -11,6 +11,24 @@ gives its standard error (Lee & Whiteley 2018). `SmcResult.update` adds data
 the same way, tempering the new data's likelihood with the old data kept in
 the target (IBIS), so its evidence increment is the predictive likelihood of
 the new data. Design notes: `docs/design/smc-design.md`.
+
+References
+----------
+- SMC samplers: Del Moral, Doucet & Jasra (2006). Sequential Monte Carlo samplers. J. R.
+  Stat. Soc. B 68(3). https://doi.org/10.1111/j.1467-9868.2006.00553.x
+- Adaptive tempering by the ESS: Jasra, Stephens, Doucet & Tsagaris (2011). Inference
+  for Lévy-driven stochastic volatility models via adaptive sequential Monte Carlo.
+  Scand. J. Stat. 38(1). https://doi.org/10.1111/j.1467-9469.2010.00723.x
+- Data tempering (IBIS): Chopin (2002). A sequential particle filter method for static
+  models. Biometrika 89(3). https://doi.org/10.1093/biomet/89.3.539
+- Number of move steps: Drovandi & Pettitt (2011). Estimation of parameters for
+  macroparasite population evolution using approximate Bayesian computation. Biometrics
+  67(1). https://doi.org/10.1111/j.1541-0420.2010.01410.x
+- Standard error of the evidence: Lee & Whiteley (2018). Variance estimation in the
+  particle filter. Biometrika 105(3). https://doi.org/10.1093/biomet/asy028
+- Target acceptance rate 0.234: Roberts, Gelman & Gilks (1997). Weak convergence and
+  optimal scaling of random walk Metropolis algorithms. Ann. Appl. Probab. 7(1).
+  https://doi.org/10.1214/aoap/1034625254
 """
 
 from __future__ import annotations

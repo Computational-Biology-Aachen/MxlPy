@@ -20,6 +20,11 @@ observations, the latent state stays internal.
 
 Readouts are evaluated on the decoded observations. Both serve as the
 neural component of the augmented UDEs in :mod:`._aug_ude`.
+
+References
+----------
+- Augmented neural ODEs: Dupont, Doucet & Teh (2019). Augmented neural ODEs. NeurIPS.
+  https://arxiv.org/abs/1904.01681
 """
 
 from typing import Self

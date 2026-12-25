@@ -10,6 +10,12 @@ point of the prediction profile for any `sigma`. Stepping `z` traces the
 profile, `sigma` only sets how closely the prediction follows `z`. With the
 measurement error of a new data point as `sigma`, the objective including the
 pseudo data point is its validation profile.
+
+References
+----------
+- Prediction and validation profiles: Kreutz, Raue & Timmer (2012). Likelihood based
+  observability analysis and confidence intervals for predictions of dynamic models. BMC
+  Syst. Biol. 6, 120. https://doi.org/10.1186/1752-0509-6-120
 """
 
 from __future__ import annotations

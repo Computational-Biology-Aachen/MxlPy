@@ -16,6 +16,11 @@ dynamics. Being autonomous ODEs on the observed variables, these models
 can't represent trajectories that cross in state space; the augmented
 variants in :mod:`._aug_node` lift that restriction. Used on their own or
 as the neural component of :class:`~._ude.Ude`/:class:`~._ude.FluxUde`.
+
+References
+----------
+- Neural ODEs: Chen, Rubanova, Bettencourt & Duvenaud (2018). Neural ordinary
+  differential equations. NeurIPS. https://arxiv.org/abs/1806.07366
 """
 
 from typing import Self

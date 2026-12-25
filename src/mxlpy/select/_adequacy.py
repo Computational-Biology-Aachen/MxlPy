@@ -27,6 +27,17 @@ the fewest effective degrees of freedom wins; without candidates, `"base"`.
 With fewer than three folds the held-out NLL is reported but not used (the
 p-value alone makes a candidate), without bootstrap replicates the
 p-value isn't used. There is no correction for testing several corrections.
+
+References
+----------
+- Ljung-Box test: Ljung & Box (1978). On a measure of lack of fit in time series models.
+  Biometrika 65(2). https://doi.org/10.1093/biomet/65.2.297
+- Parametric bootstrap of the likelihood ratio: McLachlan (1987). On bootstrapping the
+  likelihood ratio test statistic for the number of components in a normal mixture.
+  Appl. Stat. 36(3). https://doi.org/10.2307/2347790
+- Cross-validation, one-standard-error rule and effective degrees of freedom: Hastie,
+  Tibshirani & Friedman (2009). The elements of statistical learning, 2nd ed. Springer.
+  https://doi.org/10.1007/978-0-387-84858-7
 """
 
 from __future__ import annotations

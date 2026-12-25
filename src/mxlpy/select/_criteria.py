@@ -4,6 +4,20 @@
 
 Shared by the structure search in `mxlpy.select` and any other code that
 compares fitted models, e.g. selecting condition-specific parameters.
+
+References
+----------
+- AIC: Akaike (1974). A new look at the statistical model identification. IEEE Trans.
+  Autom. Control 19(6). https://doi.org/10.1109/TAC.1974.1100705
+- AICc: Hurvich & Tsai (1989). Regression and time series model selection in small
+  samples. Biometrika 76(2). https://doi.org/10.1093/biomet/76.2.297
+- BIC: Schwarz (1978). Estimating the dimension of a model. Ann. Stat. 6(2).
+  https://doi.org/10.1214/aos/1176344136
+- Akaike weights: Burnham & Anderson (2002). Model selection and multimodel inference.
+  Springer. https://doi.org/10.1007/b97636
+- Likelihood-ratio test: Wilks (1938). The large-sample distribution of the likelihood
+  ratio for testing composite hypotheses. Ann. Math. Stat. 9(1).
+  https://doi.org/10.1214/aoms/1177732360
 """
 
 from __future__ import annotations

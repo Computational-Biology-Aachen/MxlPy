@@ -1,6 +1,16 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Path of lowest objective between two optima of a fit."""
+"""Path of lowest objective between two optima of a fit.
+
+References
+----------
+- String method: E, Ren & Vanden-Eijnden (2007). Simplified and improved string method
+  for computing the minimum energy paths in barrier-crossing events. J. Chem. Phys.
+  126(16). https://doi.org/10.1063/1.2720838
+- Upwind tangents: Henkelman & Jónsson (2000). Improved tangent estimate in the nudged
+  elastic band method for finding minimum energy paths and saddle points. J. Chem. Phys.
+  113(22). https://doi.org/10.1063/1.1323224
+"""
 
 from __future__ import annotations
 

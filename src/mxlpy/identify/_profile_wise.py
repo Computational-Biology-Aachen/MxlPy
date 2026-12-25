@@ -3,6 +3,13 @@
 """Profile-wise prediction sets (Simpson & Maclaren 2023) (#264).
 
 Design notes: `docs/design/profile-design.md`.
+
+References
+----------
+- Profile-wise prediction sets: Simpson & Maclaren (2023). Profile-Wise Analysis: a
+  profile likelihood-based workflow for identifiability analysis, estimation, and
+  prediction with mechanistic mathematical models. PLoS Comput. Biol. 19(9), e1011515.
+  https://doi.org/10.1371/journal.pcbi.1011515
 """
 
 from __future__ import annotations

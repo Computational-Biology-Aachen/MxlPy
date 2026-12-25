@@ -1,6 +1,13 @@
 # Copyright 2025 Marvin van Aalst, Anna Matuszyńska
 
-"""Step 1: rank parameters by their sensitivities and drop collinear ones."""
+"""Step 1: rank parameters by their sensitivities and drop collinear ones.
+
+References
+----------
+- Sensitivity ranking and collinearity of parameters: Brun, Reichert & Künsch (2001).
+  Practical identifiability analysis of large environmental simulation models. Water
+  Resour. Res. 37(4). https://doi.org/10.1029/2000WR900350
+"""
 
 from __future__ import annotations
 

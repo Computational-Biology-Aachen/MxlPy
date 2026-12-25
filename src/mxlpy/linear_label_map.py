@@ -9,6 +9,11 @@ through metabolic networks. It provides utilities for:
 - Mapping labels between substrates and products
 - Processing stoichiometric coefficients for label transfer
 
+References
+----------
+- Atom mapping of positional labels: Zupke & Stephanopoulos (1994). Modeling of isotope
+  distributions and intracellular fluxes in metabolic networks using atom mapping
+  matrices. Biotechnol. Prog. 10(5). https://doi.org/10.1021/bp00029a006
 """
 
 from __future__ import annotations

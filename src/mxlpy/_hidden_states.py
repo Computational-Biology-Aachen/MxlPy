@@ -23,6 +23,13 @@ addressed by name (mxlweb-core's convention, identifier-safe):
 `{block}_w{l}_{i}_{j}` / `{block}_b{l}_{i}` for layer `l` of `nn_h`,
 `{block}_W_{k}_{i}` for the readout of target `k`. The states are
 `{block}_h{i}`, their initial values `h(0)` the block's `h0`.
+
+References
+----------
+- Neural terms in mechanistic ODEs: Rackauckas et al. (2020). Universal differential
+  equations for scientific machine learning. https://arxiv.org/abs/2001.04385
+- Hidden (augmented) states: Dupont, Doucet & Teh (2019). Augmented neural ODEs.
+  NeurIPS. https://arxiv.org/abs/1904.01681
 """
 
 from __future__ import annotations

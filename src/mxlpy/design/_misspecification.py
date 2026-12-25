@@ -29,6 +29,17 @@ learn_output
     ½ log(V_k(0) / V_k(F)) in nats, V_k(F) the mean over the samples of the
     `region` experiments of the variance diag(C_k (F + P)⁻¹ C_kᵀ) of the
     target's term, C_k its total derivatives w.r.t. `wrt` there, P as in learn.
+
+References
+----------
+- T-optimality: Atkinson & Fedorov (1975). The design of experiments for discriminating
+  between two rival models. Biometrika 62(1). https://doi.org/10.1093/biomet/62.1.57
+- Profiled nuisance parameters: Atkinson (1972). Planning experiments to detect
+  inadequate regression models. Biometrika 59(2).
+  https://doi.org/10.1093/biomet/59.2.275
+- Prior on the terms of an assumed misfit: DuMouchel & Jones (1994). A simple Bayesian
+  modification of D-optimal designs to reduce dependence on an assumed model.
+  Technometrics 36(1). https://doi.org/10.1080/00401706.1994.10485399
 """
 
 from __future__ import annotations

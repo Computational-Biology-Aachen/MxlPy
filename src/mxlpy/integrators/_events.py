@@ -27,6 +27,13 @@ integrations of a simulation, so one can continue where the other stopped.
   the last integration (the user changed a variable or parameter) fires at the
   start.
 - Parameters events assign are kept in the state, over the model's own values.
+
+References
+----------
+- Event location: Shampine & Thompson (2000). Event location for ordinary differential
+  equations. Comput. Math. Appl. 39(5-6). https://doi.org/10.1016/S0898-1221(00)00045-6
+- Illinois method: Dowell & Jarratt (1971). A modified regula falsi method for computing
+  the root of an equation. BIT 11(2). https://doi.org/10.1007/BF01934364
 """
 
 from __future__ import annotations
