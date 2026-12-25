@@ -5,7 +5,7 @@ requires = ["hatchling"]
 [dependency-groups]
 dev = [
     "coverage>=7.6.4",
-    "griffe>=2.4.1",
+    "griffe>=2.5.0",
     "httpx2>=2.16.2",                   # starlette's TestClient
     "jupyter>=1.1.1",
     "line-profiler>=5.0.0",
@@ -118,7 +118,7 @@ sr = ["pysr>=1.5.9"]
 sundials = [
     "sundials4py>=7.9.0; (sys_platform == 'linux' and platform_machine == 'x86_64') or sys_platform == 'darwin' or (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'x86'))",
 ]
-tensorflow = ["tensorflow>=2.19.0"]
+tensorflow = ["tensorflow>=2.22.1"]
 torch = ["torch>=2.5.1"]
 
 [project.urls]
