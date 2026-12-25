@@ -215,7 +215,11 @@ def main() -> int:
     cache_dir: Path = args.cache_dir.resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     notebooks = args.notebooks or sorted(
-        [*args.docs.glob("*.ipynb"), *args.docs.glob("guides/*.ipynb")]
+        [
+            *args.docs.glob("*.ipynb"),
+            *args.docs.glob("guides/*.ipynb"),
+            *args.docs.glob("examples/*.ipynb"),
+        ]
     )
     used: set[str] = set()
     failed: list[str] = []

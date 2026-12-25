@@ -69,7 +69,19 @@ nav:
   - Metaprogramming: metaprogramming.ipynb
   - Serialization: serialization.ipynb
   - Analysis files: analyses.ipynb
-  - Examples: examples.ipynb
+  - Examples:
+      - Overview: examples/index.md
+      - Epidemiology: examples/epidemiology.ipynb
+      - Neurobiology: examples/neurobiology.ipynb
+      - Immunology: examples/immunology.ipynb
+      - Pharmacology: examples/pharmacology.ipynb
+      - Ecology: examples/ecology.ipynb
+      - Plant biology: examples/plant-biology.ipynb
+      - Synthetic biology: examples/synthetic-biology.ipynb
+      - Biotechnology: examples/biotechnology.ipynb
+      - Physical chemistry: examples/physical-chemistry.ipynb
+      - Climate science: examples/climate.ipynb
+      - Economics: examples/economics.ipynb
   - Reporting: report.ipynb
   - Other model builders:
       - ODE models: ode-model-builder.ipynb

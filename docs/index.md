@@ -24,6 +24,12 @@ This will allow you to create time courses and do steady-state analysis as shown
 
 [Start learning](basics.ipynb){ .md-button }
 
+## Examples by field
+
+From epidemiology and neurobiology to climate science and economics: short notebooks that each build a standard model of a field and extend it.
+
+[Browse the examples](examples/index.md){ .md-button }
+
 ## Other model builders
 
 Not every model is best described as a reaction network.

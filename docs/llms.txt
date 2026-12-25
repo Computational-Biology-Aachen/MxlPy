@@ -31,6 +31,22 @@ Complete answers to common questions, each with runnable code:
 
 Comparisons with other tools: [Tellurium](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/tellurium.html), [COPASI](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/copasi.html), [PySB](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pysb.html), [pyPESTO](https://cpbl.rwth-aachen.de/MxlPy/latest/comparisons-with/pypesto.html)
 
+## Examples by field
+
+Standard models, each built, simulated and extended in a short notebook:
+
+- [Epidemiology: SIR and SIRD](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/epidemiology.html)
+- [Neurobiology: Hodgkin-Huxley and FitzHugh-Nagumo](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/neurobiology.html)
+- [Immunology: Target-cell-limited infection](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/immunology.html)
+- [Pharmacology: One and two compartments](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/pharmacology.html)
+- [Ecology: Lotka-Volterra](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/ecology.html)
+- [Plant biology: Photorespiration](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/plant-biology.html)
+- [Synthetic biology: Repressilator](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/synthetic-biology.html)
+- [Biotechnology: Monod chemostat](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/biotechnology.html)
+- [Physical chemistry: Consecutive reactions, Brusselator](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/physical-chemistry.html)
+- [Climate science: Energy balance model](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/climate.html)
+- [Economics: Solow-Swan](https://cpbl.rwth-aachen.de/MxlPy/latest/examples/economics.html)
+
 ## Reference map
 
 Each file is a self-contained reference for one topic area:
