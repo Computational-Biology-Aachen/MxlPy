@@ -4,7 +4,7 @@ requires = ["hatchling"]
 
 [dependency-groups]
 dev = [
-    "coverage>=7.6.4",
+    "coverage>=7.18.1",
     "griffe>=2.5.0",
     "httpx2>=2.16.2",                   # starlette's TestClient
     "jupyter>=1.1.1",
@@ -61,7 +61,7 @@ dependencies = [
     "pillow>=12.1.1",            # only to get 3.14 build to work
     "pysbml>=0.3.0",
     "python-libsbml>=5.20.4",
-    "rpds-py>=0.30.0",           # only to get 3.14 build to work
+    "rpds-py>=2026.12.2",           # only to get 3.14 build to work
     "salib>=1.5.1",
     "scipy>=1.14.1",
     "seaborn>=0.13.2",
